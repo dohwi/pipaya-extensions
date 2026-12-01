@@ -37,6 +37,58 @@ export function gaugesFromSnapshot(snapshot) {
     const m = /^AGY\s*\((.+)\)\s*·/.exec(s) || /^AGY\s*\((.+)\)$/.exec(s);
     return m?.[1]?.trim() || '';
   };
+  const normalizeAgPlanType = raw => {
+    const value = String(raw || '').toLowerCase().trim().replace(/[\s-]+/g, '_');
+    if (!value) return '';
+    if (/(^|_)ultra(_|$)/.test(value)) return 'ultra';
+    if (/(^|_)pro(_|$)/.test(value)) return 'pro';
+    if (/(^|_)free(_|$)/.test(value)) return 'free';
+    if (/(^|_)plus(_|$)/.test(value)) return 'plus';
+    return value;
+  };
+  const isLiteAgPool = (entry, hasClaude) => {
+    if (!entry || typeof entry !== 'object') return false;
+    if (String(entry.short || '').trim().toUpperCase() === 'AGT') return true;
+    const tag = extractAgPoolTag(entry.label);
+    if (tag && !/\bultra\b/i.test(tag)) {
+      if (/\b(trial|free)\b/i.test(tag)) return true;
+      if (!hasClaude && /^ai\s+pro(?:\s*\([^)]*\))?$/i.test(tag)) return true;
+    }
+    const rawTiers = Array.isArray(entry.tiers) ? entry.tiers.filter(item => item && typeof item === 'object') : [];
+    if (rawTiers.length > 0) {
+      return rawTiers.every(item => {
+        const tier = normalizeAgPlanType(item.tier);
+        const label = String(item.label ?? '').toLowerCase().trim();
+        if (tier === 'free' || /\b(trial|free)\b/.test(label)) return true;
+        if (!hasClaude && tier === 'pro') return true;
+        return false;
+      });
+    }
+    return false;
+  };
+  const extractAgPlanTypes = (...entries) => {
+    const plans = new Set();
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object') continue;
+      const rawTiers = Array.isArray(entry.tiers) ? entry.tiers : [];
+      for (const item of rawTiers) {
+        if (!item || typeof item !== 'object') continue;
+        const p = normalizeAgPlanType(item.tier || item.label);
+        if (p) plans.add(p);
+      }
+    }
+    if (plans.size) return plans;
+    for (const entry of entries) {
+      const tag = extractAgPoolTag(entry?.label);
+      if (!tag) continue;
+      if (/\bultra\b/i.test(tag)) plans.add('ultra');
+      if (/\bpro\b/i.test(tag)) plans.add('pro');
+      if (/\bfree\b/i.test(tag)) plans.add('free');
+      if (/\bplus\b/i.test(tag)) plans.add('plus');
+      if (/\btrial\b/i.test(tag)) plans.add('pro');
+    }
+    return plans;
+  };
   const tierLabelOf = (item, restricted) => {
     const tier = String(item?.tier ?? '').toLowerCase().trim();
     const raw = String(item?.label ?? item?.tier ?? '').trim().slice(0, 32);
@@ -156,15 +208,28 @@ export function gaugesFromSnapshot(snapshot) {
   const hasLite = hasKey('antigravity_lite_gemini') || hasKey('antigravity_lite_claude');
   const isSplitAg = has4 || has38 || hasLite || dynamicAgPools.length > 0;
   const antigravityGauge = (id, label, brand, group, geminiKey, claudeKey, { restricted = false, deriveLabel = false } = {}) => {
-    const hasGemini = hasKey(geminiKey);
-    const hasClaude = hasKey(claudeKey);
+    const geminiEntry = availability.find(item => item?.key === geminiKey) || null;
+    const claudeEntry = availability.find(item => item?.key === claudeKey) || null;
+    const hasGemini = geminiEntry !== null;
+    const hasClaude = claudeEntry !== null;
     const isRestricted = restricted || (deriveLabel && hasGemini && !hasClaude);
+    const poolPlans = extractAgPlanTypes(geminiEntry, claudeEntry);
+    const narrowByPlan = list => {
+      if (!isSplitAg || !poolPlans.size) return list;
+      const matched = list.filter(account => {
+        const p = normalizeAgPlanType(account.plan_type);
+        return p && poolPlans.has(p);
+      });
+      return matched.length ? matched : list;
+    };
     const claudeCapable = group.filter(account => account.claude_supported !== false);
     const geminiOnly = group.filter(account => account.claude_supported === false);
-    const outerGroup = hasClaude
+    const baseOuterGroup = hasClaude
       ? (isSplitAg && claudeCapable.length ? claudeCapable : group)
       : (hasGemini && geminiOnly.length ? geminiOnly : group);
-    const innerGroup = claudeCapable.length ? claudeCapable : group;
+    const baseInnerGroup = claudeCapable.length ? claudeCapable : group;
+    const outerGroup = narrowByPlan(baseOuterGroup);
+    const innerGroup = narrowByPlan(baseInnerGroup);
 
     const outer = gauge(id, label, brand, outerGroup, geminiKey, isRestricted);
     delete outer.singleTier;
@@ -204,22 +269,67 @@ export function gaugesFromSnapshot(snapshot) {
     }
     return stripTiers(outer);
   };
+  const pushDynamicAgPools = () => {
+    const agFullGeminiOnly = agFull.filter(account => account.claude_supported === false);
+    for (const pool of dynamicAgPools) {
+      const gemKey = `${pool.id}_gemini`;
+      const claudeKey = `${pool.id}_claude`;
+      const gemEntry = availability.find(item => item?.key === gemKey) || null;
+      const claudeEntry = availability.find(item => item?.key === claudeKey) || null;
+      const poolIsLite = isLiteAgPool(gemEntry || claudeEntry, claudeEntry !== null);
+      const poolPlans = extractAgPlanTypes(gemEntry, claudeEntry);
+      let poolGroup = agFull.length ? agFull : ag;
+      if (poolIsLite && agLite.length) {
+        const hasFullMatch = poolPlans.size
+          ? agFullGeminiOnly.some(account => poolPlans.has(normalizeAgPlanType(account.plan_type)))
+          : agFullGeminiOnly.length > 0;
+        if (!hasFullMatch) poolGroup = agLite;
+      }
+      gauges.push(antigravityGauge(
+        pool.id,
+        pool.label,
+        poolIsLite ? 'antigravity_lite' : 'antigravity_full',
+        poolGroup,
+        gemKey,
+        claudeKey,
+        { restricted: poolIsLite, deriveLabel: true }
+      ));
+    }
+  };
   if (has4 || has38) {
     if (has4) gauges.push(antigravityGauge('antigravity_4', 'AGY (4)', 'antigravity_4', ag4, 'antigravity_4_gemini', 'antigravity_4_claude'));
     if (has38) gauges.push(antigravityGauge('antigravity_3_8', 'AGY (3.8)', 'antigravity_3_8', ag38, 'antigravity_3_8_gemini', 'antigravity_3_8_claude'));
     if (hasUnified) gauges.push(antigravityGauge('antigravity', 'Antigravity', 'antigravity', agLegacy.length ? agLegacy : ag, 'antigravity_gemini', 'antigravity_claude', { deriveLabel: true }));
-    for (const pool of dynamicAgPools) {
-      gauges.push(antigravityGauge(pool.id, pool.label, 'antigravity_full', agFull.length ? agFull : ag, `${pool.id}_gemini`, `${pool.id}_claude`, { deriveLabel: true }));
-    }
+    pushDynamicAgPools();
     if (hasLite) gauges.push(antigravityGauge('antigravity_lite', 'Antigravity · Trial/Free', 'antigravity_lite', agLite.length ? agLite : ag, 'antigravity_lite_gemini', 'antigravity_lite_claude', { restricted: true, deriveLabel: true }));
   } else if (hasLite || dynamicAgPools.length > 0) {
-    if (hasUnified) gauges.push(antigravityGauge('antigravity', 'Antigravity', 'antigravity_full', agFull.length ? agFull : ag, 'antigravity_gemini', 'antigravity_claude', { deriveLabel: true }));
-    for (const pool of dynamicAgPools) {
-      gauges.push(antigravityGauge(pool.id, pool.label, 'antigravity_full', agFull.length ? agFull : ag, `${pool.id}_gemini`, `${pool.id}_claude`, { deriveLabel: true }));
+    if (hasUnified) {
+      const unifiedGem = availability.find(item => item?.key === 'antigravity_gemini') || null;
+      const unifiedIsLite = isLiteAgPool(unifiedGem, hasKey('antigravity_claude'));
+      gauges.push(antigravityGauge(
+        'antigravity',
+        unifiedIsLite ? 'Antigravity · Trial/Free' : 'Antigravity',
+        unifiedIsLite ? 'antigravity_lite' : 'antigravity_full',
+        unifiedIsLite ? (agLite.length ? agLite : ag) : (agFull.length ? agFull : ag),
+        'antigravity_gemini',
+        'antigravity_claude',
+        { restricted: unifiedIsLite, deriveLabel: true }
+      ));
     }
+    pushDynamicAgPools();
     if (hasLite) gauges.push(antigravityGauge('antigravity_lite', 'Antigravity · Trial/Free', 'antigravity_lite', agLite.length ? agLite : ag, 'antigravity_lite_gemini', 'antigravity_lite_claude', { restricted: true, deriveLabel: true }));
   } else {
-    gauges.push(antigravityGauge('antigravity', 'Antigravity', 'antigravity', ag, 'antigravity_gemini', 'antigravity_claude', { deriveLabel: true }));
+    const unifiedGem = availability.find(item => item?.key === 'antigravity_gemini') || null;
+    const standaloneLite = unifiedGem !== null && !hasKey('antigravity_claude') && isLiteAgPool(unifiedGem, false);
+    gauges.push(antigravityGauge(
+      'antigravity',
+      standaloneLite ? 'Antigravity · Trial/Free' : 'Antigravity',
+      standaloneLite ? 'antigravity_lite' : 'antigravity',
+      ag,
+      'antigravity_gemini',
+      'antigravity_claude',
+      { restricted: standaloneLite, deriveLabel: true }
+    ));
   }
   return { label: t('title'), gauges };
 }

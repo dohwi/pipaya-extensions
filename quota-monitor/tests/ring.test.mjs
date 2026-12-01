@@ -110,15 +110,50 @@ test('Ring.svelte evaluates without ReferenceError across unknown, dual-window, 
   assert.equal(rAg.rows[0].groupAccountsText, '4계정');
   assert.equal(rAg.rows[2].groupAccountsText, '2계정');
 
-  // 3) Single-ring Gemini-only Antigravity Trial pool evaluates with 1 column and Gemini-only popover rows
-  const trialSnap = gaugesFromSnapshot({
+  // 3) Single-ring Gemini-only Antigravity pools (non-self AI Ultra purple & AI Pro Trial blue) evaluate with 1 column and Gemini-only popover rows
+  const famAndTrialSnap = gaugesFromSnapshot({
     configured: true,
     snapshot_complete: true,
-    accounts: [{ provider: 'antigravity', model_tier: 'full', claude_supported: false, status: 'known', windows: [] }],
+    accounts: [
+      { provider: 'antigravity', model_tier: 'full', plan_type: 'ultra', claude_supported: true, status: 'known', windows: [] },
+      { provider: 'antigravity', model_tier: 'full', plan_type: 'ultra', claude_supported: false, status: 'known', windows: [] },
+      { provider: 'antigravity', model_tier: 'lite', plan_type: 'pro', claude_supported: false, status: 'known', windows: [] }
+    ],
     availability: [
       {
-        key: 'antigravity_pool_trial_gemini',
+        key: 'antigravity_gemini',
+        label: 'AGY (AI Ultra) · Gemini',
+        short: 'AG',
+        remaining_percent: 96,
+        short_remaining_percent: 96,
+        weekly_remaining_percent: 98,
+        accounts: 1,
+        tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 96 }]
+      },
+      {
+        key: 'antigravity_claude',
+        label: 'AGY (AI Ultra) · Claude',
+        short: 'AG',
+        remaining_percent: 84,
+        short_remaining_percent: 84,
+        weekly_remaining_percent: 90,
+        accounts: 1,
+        tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 84 }]
+      },
+      {
+        key: 'antigravity_pool_fam01_gemini',
+        label: 'AGY (AI Ultra (Gemini)) · Gemini',
+        short: 'AG',
+        remaining_percent: 78,
+        short_remaining_percent: 85,
+        weekly_remaining_percent: 78,
+        accounts: 1,
+        tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 78 }]
+      },
+      {
+        key: 'antigravity_lite_gemini',
         label: 'AGY (AI Pro Trial) · Gemini',
+        short: 'AGT',
         remaining_percent: 82,
         short_remaining_percent: 90,
         weekly_remaining_percent: 82,
@@ -127,10 +162,26 @@ test('Ring.svelte evaluates without ReferenceError across unknown, dual-window, 
       }
     ]
   });
-  const trialView = gaugeData(trialSnap.gauges.find(g => g.id === 'antigravity_pool_trial'));
-  const rTrial = evaluateRing({ gauge: trialView, strings: s });
+  const rSelfUltra = evaluateRing({ gauge: gaugeData(famAndTrialSnap.gauges.find(g => g.id === 'antigravity')), strings: s });
+  assert.equal(rSelfUltra.columns.length, 2);
+  assert.equal(rSelfUltra.multiCol, true);
+  assert.equal(rSelfUltra.columns[0].hex, '#8b7cf6');
+  assert.equal(rSelfUltra.columns[1].hex, '#d97757');
+
+  const rFamUltra = evaluateRing({ gauge: gaugeData(famAndTrialSnap.gauges.find(g => g.id === 'antigravity_pool_fam01')), strings: s });
+  assert.equal(rFamUltra.columns.length, 1);
+  assert.equal(rFamUltra.multiCol, false);
+  assert.equal(rFamUltra.columns[0].hex, '#8b7cf6');
+  assert.equal(rFamUltra.columns[0].dual, true);
+  assert.equal(rFamUltra.columns[0].text, '5시간 85% / 주간 78%');
+  assert.equal(rFamUltra.rows.length, 2);
+  assert.equal(rFamUltra.rows[0].heading, 'Gemini');
+  assert.doesNotMatch(rFamUltra.description, /Claude/);
+
+  const rTrial = evaluateRing({ gauge: gaugeData(famAndTrialSnap.gauges.find(g => g.id === 'antigravity_lite')), strings: s });
   assert.equal(rTrial.columns.length, 1);
   assert.equal(rTrial.multiCol, false);
+  assert.equal(rTrial.columns[0].hex, '#4b8be8');
   assert.equal(rTrial.columns[0].dual, true);
   assert.equal(rTrial.columns[0].text, '5시간 90% / 주간 82%');
   assert.equal(rTrial.rows.length, 2);

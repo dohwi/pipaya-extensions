@@ -458,13 +458,49 @@ test('bundled worker renders Gemini-only Trial/Free pools as single-ring without
     ['antigravity_lite', 'Antigravity · Free', 1]
   ]);
   assert.deepEqual(list[2].details.rows, [
-    { label: 'Gemini', value: 72, color: '#8b7cf6', group: 'Gemini', summary: true }
+    { label: 'Gemini', value: 72, color: '#4b8be8', group: 'Gemini', summary: true }
   ]);
   assert.deepEqual(list[3].details.rows, [
     { label: 'Gemini', value: 55, color: '#4b8be8', group: 'Gemini', summary: true }
   ]);
+  assert.equal(list[2].icon.paths[0].fill, '#4b8be8');
+  assert.equal(list[3].icon.paths[0].fill, '#4b8be8');
   assert.equal(list[2].hint, '');
   assert.equal(list[3].hint, '');
+});
+
+test('bundled worker renders self AI Ultra, non-self AI Ultra (Gemini-only), and AI Pro Trial with distinct colors and columns', async () => {
+  const snap = {
+    configured: true,
+    snapshot_complete: true,
+    availability: [
+      { key: 'claude', remaining_percent: 80, accounts: 1 },
+      { key: 'antigravity_gemini', label: 'AGY (AI Ultra) · Gemini', short: 'AG', remaining_percent: 96, accounts: 1, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 96 }] },
+      { key: 'antigravity_claude', label: 'AGY (AI Ultra) · Claude', short: 'AG', remaining_percent: 84, accounts: 1, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 84 }] },
+      { key: 'antigravity_pool_fam01_gemini', label: 'AGY (AI Ultra (Gemini)) · Gemini', short: 'AG', remaining_percent: 78, accounts: 1, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 78 }] },
+      { key: 'antigravity_lite_gemini', label: 'AGY (AI Pro Trial) · Gemini', short: 'AGT', remaining_percent: 62, accounts: 1, tiers: [{ tier: 'pro', label: 'AI Pro Trial', remaining_percent: 62 }] }
+    ],
+    accounts: [
+      { provider: 'claude', status: 'known', windows: [] },
+      { provider: 'antigravity', model_tier: 'full', plan_type: 'ultra', claude_supported: true, status: 'known', windows: [] },
+      { provider: 'antigravity', model_tier: 'full', plan_type: 'ultra', claude_supported: false, status: 'known', windows: [] },
+      { provider: 'antigravity', model_tier: 'lite', plan_type: 'pro', claude_supported: false, status: 'known', windows: [] }
+    ]
+  };
+  const ko = await boot(async () => snap, { httpToken: 'k', language: 'ko' });
+  const list = ko.calls.at(-1).gauges;
+  assert.deepEqual(list.map(g => [g.id, g.label, g.icon.paths[0].fill, g.rings.length]), [
+    ['claude', 'Claude', '#d97757', 1],
+    ['antigravity', 'Antigravity · AI Ultra', '#8b7cf6', 2],
+    ['antigravity_pool_fam01', 'Antigravity · AI Ultra (Gemini)', '#8b7cf6', 1],
+    ['antigravity_lite', 'Antigravity · AI Pro Trial', '#4b8be8', 1]
+  ]);
+  assert.deepEqual(list[2].details.rows, [
+    { label: 'Gemini', value: 78, color: '#8b7cf6', group: 'Gemini', summary: true }
+  ]);
+  assert.deepEqual(list[3].details.rows, [
+    { label: 'Gemini', value: 62, color: '#4b8be8', group: 'Gemini', summary: true }
+  ]);
 });
 
 test('bundled worker forwards dual-window (5h + 7d) availability into popover rows', async () => {

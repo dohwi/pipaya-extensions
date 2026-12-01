@@ -781,8 +781,9 @@ test('dynamic Gemini-only AI Pro Trial pool in agFull isolates stale/updatedAt f
   assert.equal('innerRemainingPercent' in trial1, false);
   const trial1Node = gaugeData(trial1);
   assert.equal(trial1Node.rings.length, 1);
+  assert.equal(trial1Node.icon.paths[0].fill, '#4b8be8');
   assert.deepEqual(trial1Node.details.rows, [
-    { label: 'Gemini', value: 75, color: '#8b7cf6', group: 'Gemini', summary: true }
+    { label: 'Gemini', value: 75, color: '#4b8be8', group: 'Gemini', summary: true }
   ]);
 
   // Reverse: Paid Ultra is healthy (T1), AI Pro Trial is stale (T2).
@@ -869,4 +870,139 @@ test('present antigravity_claude with null remaining_percent keeps 2 rings, unkn
   const downgraded = mergeWithPrevious(healthy, geminiOnly, {});
   assert.equal('innerRemainingPercent' in downgraded.find(g => g.id === 'antigravity'), false);
   assert.equal(gaugeData(downgraded.find(g => g.id === 'antigravity')).rings.length, 1);
+});
+
+test('v0.9.6: self AI Ultra + non-self AI Ultra (Gemini-only) + AI Pro Trial coexist with distinct icons, columns, and per-plan stale/updatedAt', () => {
+  // Case 1: 3-pool coexistence (Self Ultra 2-col purple, Non-self Ultra 1-col purple, AI Pro Trial 1-col blue)
+  const threePools = gaugesFromSnapshot(snapshot([
+    account('antigravity', [], { model_tier: 'full', plan_type: 'ultra', claude_supported: true, status: 'known', observed_at: '2026-12-01T00:01:00Z' }),
+    account('antigravity', [], { model_tier: 'full', plan_type: 'ultra', claude_supported: false, status: 'stale', observed_at: '2026-12-01T00:00:20Z' }),
+    account('antigravity', [], { model_tier: 'lite', plan_type: 'pro', claude_supported: false, status: 'known', observed_at: '2026-12-01T00:00:45Z' })
+  ], [
+    { key: 'antigravity_gemini', label: 'AGY (AI Ultra) · Gemini', short: 'AG', remaining_percent: 96, short_remaining_percent: 96, weekly_remaining_percent: 98, accounts: 1, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 96 }] },
+    { key: 'antigravity_claude', label: 'AGY (AI Ultra) · Claude', short: 'AG', remaining_percent: 84, short_remaining_percent: 84, weekly_remaining_percent: 90, accounts: 1, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 84 }] },
+    { key: 'antigravity_pool_fam01_gemini', label: 'AGY (AI Ultra (Gemini)) · Gemini', short: 'AG', remaining_percent: 78, short_remaining_percent: 80, weekly_remaining_percent: 78, accounts: 1, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 78 }] },
+    { key: 'antigravity_lite_gemini', label: 'AGY (AI Pro Trial) · Gemini', short: 'AGT', remaining_percent: 62, short_remaining_percent: 70, weekly_remaining_percent: 62, accounts: 1, tiers: [{ tier: 'pro', label: 'AI Pro Trial', remaining_percent: 62 }] }
+  ]));
+
+  const selfUltra = threePools.gauges.find(g => g.id === 'antigravity');
+  const familyUltra = threePools.gauges.find(g => g.id === 'antigravity_pool_fam01');
+  const trialLite = threePools.gauges.find(g => g.id === 'antigravity_lite');
+
+  assert.equal(selfUltra.brand, 'antigravity_full');
+  assert.equal(selfUltra.label, 'Antigravity · AI Ultra');
+  assert.equal(selfUltra.stale, false);
+  assert.equal(selfUltra.updatedAt, Date.parse('2026-12-01T00:01:00Z'));
+
+  assert.equal(familyUltra.brand, 'antigravity_full');
+  assert.equal(familyUltra.label, 'Antigravity · AI Ultra (Gemini)');
+  assert.equal('innerRemainingPercent' in familyUltra, false);
+  assert.equal('innerRows' in familyUltra, false);
+  assert.equal(familyUltra.stale, true);
+  assert.equal(familyUltra.updatedAt, Date.parse('2026-12-01T00:00:20Z'));
+  assert.equal(familyUltra.hint, '이전 관측값');
+
+  assert.equal(trialLite.brand, 'antigravity_lite');
+  assert.equal(trialLite.label, 'Antigravity · AI Pro Trial');
+  assert.equal('innerRemainingPercent' in trialLite, false);
+  assert.equal('innerRows' in trialLite, false);
+  assert.equal(trialLite.stale, false);
+  assert.equal(trialLite.updatedAt, Date.parse('2026-12-01T00:00:45Z'));
+  assert.equal(trialLite.hint, '');
+
+  const selfNode = gaugeData(selfUltra);
+  const famNode = gaugeData(familyUltra);
+  const trialNode = gaugeData(trialLite);
+
+  assert.equal(selfNode.icon.paths[0].fill, '#8b7cf6');
+  assert.equal(selfNode.rings.length, 2);
+  assert.equal(selfNode.rings[0].color, '#8b7cf6');
+  assert.equal(selfNode.rings[1].color, '#d97757');
+
+  assert.equal(famNode.icon.paths[0].fill, '#8b7cf6');
+  assert.equal(famNode.rings.length, 1);
+  assert.equal(famNode.rings[0].color, '#8b7cf6');
+  assert.equal(famNode.details.title, 'Antigravity · AI Ultra (Gemini) 잔량');
+  assert.deepEqual(famNode.details.rows, [
+    { label: '5시간', value: 80, color: '#8b7cf6', window: 'short', group: 'Gemini' },
+    { label: '주간', value: 78, color: '#8b7cf6', window: 'weekly', group: 'Gemini' }
+  ]);
+
+  assert.equal(trialNode.icon.paths[0].fill, '#4b8be8');
+  assert.equal(trialNode.rings.length, 1);
+  assert.equal(trialNode.rings[0].color, '#4b8be8');
+  assert.deepEqual(trialNode.details.rows, [
+    { label: '5시간', value: 70, color: '#4b8be8', window: 'short', group: 'Gemini' },
+    { label: '주간', value: 62, color: '#4b8be8', window: 'weekly', group: 'Gemini' }
+  ]);
+
+  // Multiple Gemini-only full pools (non-self AI Ultra + Neon AI Pro Trial) narrow outerGroup by plan_type.
+  const twoGeminiFullPools = gaugesFromSnapshot(snapshot([
+    account('antigravity', [], { model_tier: 'full', plan_type: 'ultra', claude_supported: true, status: 'known', observed_at: '2026-12-01T00:01:00Z' }),
+    account('antigravity', [], { model_tier: 'full', plan_type: 'ultra', claude_supported: false, status: 'stale', observed_at: '2026-12-01T00:00:15Z' }),
+    account('antigravity', [], { model_tier: 'full', plan_type: 'pro', claude_supported: false, status: 'known', observed_at: '2026-12-01T00:00:55Z' })
+  ], [
+    { key: 'antigravity_gemini', label: 'AGY (AI Ultra) · Gemini', short: 'AG', remaining_percent: 95, accounts: 1, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 95 }] },
+    { key: 'antigravity_claude', label: 'AGY (AI Ultra) · Claude', short: 'AG', remaining_percent: 88, accounts: 1, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 88 }] },
+    { key: 'antigravity_pool_fam01_gemini', label: 'AGY (AI Ultra (Gemini)) · Gemini', short: 'AG', remaining_percent: 76, accounts: 1, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 76 }] },
+    { key: 'antigravity_pool_neon1_gemini', label: 'AGY (AI Pro Trial) · Gemini', short: 'AGT', remaining_percent: 54, accounts: 1, tiers: [{ tier: 'pro', label: 'AI Pro Trial', remaining_percent: 54 }] }
+  ]));
+  const famPool = twoGeminiFullPools.gauges.find(g => g.id === 'antigravity_pool_fam01');
+  const neonTrialPool = twoGeminiFullPools.gauges.find(g => g.id === 'antigravity_pool_neon1');
+  assert.equal(famPool.brand, 'antigravity_full');
+  assert.equal(famPool.stale, true, 'non-self Ultra isolates its own stale status from healthy Neon Trial');
+  assert.equal(famPool.updatedAt, Date.parse('2026-12-01T00:00:15Z'));
+  assert.equal(neonTrialPool.brand, 'antigravity_lite');
+  assert.equal(neonTrialPool.stale, false, 'Neon AI Pro Trial isolates its fresh status from stale non-self Ultra');
+  assert.equal(neonTrialPool.updatedAt, Date.parse('2026-12-01T00:00:55Z'));
+
+  // Case 2: Non-self AI Ultra only (antigravity_gemini, no _claude) + AI Pro Trial (antigravity_lite_gemini)
+  const familyPlusTrial = gaugesFromSnapshot(snapshot([
+    account('antigravity', [], { model_tier: 'full', plan_type: 'ultra', claude_supported: false, status: 'known', observed_at: '2026-12-01T00:00:50Z' }),
+    account('antigravity', [], { model_tier: 'lite', plan_type: 'pro', claude_supported: false, status: 'known', observed_at: '2026-12-01T00:00:30Z' })
+  ], [
+    { key: 'antigravity_gemini', label: 'AGY · Gemini', short: 'AG', remaining_percent: 90, accounts: 1, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 90 }] },
+    { key: 'antigravity_lite_gemini', label: 'AGY (AI Pro Trial) · Gemini', short: 'AGT', remaining_percent: 60, accounts: 1, tiers: [{ tier: 'pro', label: 'AI Pro Trial', remaining_percent: 60 }] }
+  ]));
+  const famPrimary = gaugeData(familyPlusTrial.gauges.find(g => g.id === 'antigravity'));
+  const liteSecondary = gaugeData(familyPlusTrial.gauges.find(g => g.id === 'antigravity_lite'));
+  assert.equal(famPrimary.label, 'Antigravity · AI Ultra');
+  assert.equal(famPrimary.icon.paths[0].fill, '#8b7cf6');
+  assert.equal(famPrimary.rings.length, 1);
+  assert.deepEqual(famPrimary.details.rows, [{ label: 'Gemini', value: 90, color: '#8b7cf6', group: 'Gemini', summary: true }]);
+  assert.equal(liteSecondary.label, 'Antigravity · AI Pro Trial');
+  assert.equal(liteSecondary.icon.paths[0].fill, '#4b8be8');
+  assert.equal(liteSecondary.rings.length, 1);
+  assert.deepEqual(liteSecondary.details.rows, [{ label: 'Gemini', value: 60, color: '#4b8be8', group: 'Gemini', summary: true }]);
+
+  // Standalone (unsplit) Gemini-only Trial/Free/AGT pool uses antigravity_lite (blue) 1-col,
+  // while standalone Gemini-only AI Ultra keeps default non-lite brand.
+  const standaloneTrial = gaugesFromSnapshot(snapshot([
+    account('antigravity', [], { model_tier: 'lite', plan_type: 'pro', claude_supported: false })
+  ], [
+    { key: 'antigravity_gemini', label: 'AGY · Gemini', short: 'AGT', remaining_percent: 71, accounts: 1, tiers: [{ tier: 'pro', label: 'AI Pro Trial', remaining_percent: 71 }] }
+  ])).gauges.find(g => g.id === 'antigravity');
+  assert.equal(standaloneTrial.brand, 'antigravity_lite');
+  assert.equal(standaloneTrial.label, 'Antigravity · AI Pro Trial');
+  assert.equal(gaugeData(standaloneTrial).icon.paths[0].fill, '#4b8be8');
+  assert.equal(gaugeData(standaloneTrial).rings.length, 1);
+
+  const standaloneFree = gaugesFromSnapshot(snapshot([
+    account('antigravity', [], { model_tier: 'lite', plan_type: 'free', claude_supported: false })
+  ], [
+    { key: 'antigravity_gemini', remaining_percent: 55, accounts: 1, tiers: [{ tier: 'free', label: 'Free', remaining_percent: 55 }] }
+  ])).gauges.find(g => g.id === 'antigravity');
+  assert.equal(standaloneFree.brand, 'antigravity_lite');
+  assert.equal(standaloneFree.label, 'Antigravity · Free');
+  assert.equal(gaugeData(standaloneFree).rings.length, 1);
+
+  const standaloneFamilyUltra = gaugesFromSnapshot(snapshot([
+    account('antigravity', [], { model_tier: 'full', plan_type: 'ultra', claude_supported: false })
+  ], [
+    { key: 'antigravity_gemini', label: 'AGY · Gemini', short: 'AG', remaining_percent: 88, accounts: 1, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 88 }] }
+  ])).gauges.find(g => g.id === 'antigravity');
+  assert.equal(standaloneFamilyUltra.brand, 'antigravity');
+  assert.equal(standaloneFamilyUltra.label, 'Antigravity · AI Ultra');
+  assert.equal(gaugeData(standaloneFamilyUltra).rings.length, 1);
+  assert.equal('innerRemainingPercent' in standaloneFamilyUltra, false);
 });
