@@ -129,43 +129,6 @@ export function gaugesFromSnapshot(snapshot) {
   }
 
   if (gemini.length) gauges.push(stripTiers(gauge('gemini', 'Gemini', 'gemini', gemini)));
-  const antigravityGauge = (id, label, brand, group, geminiKey, claudeKey, { restricted = false, deriveLabel = false } = {}) => {
-    const outer = gauge(id, label, brand, group, geminiKey, restricted);
-    delete outer.singleTier;
-    const inner = fleetSummary(claudeKey, group, restricted);
-    const outerAccounts = outer.accounts ?? null;
-    const innerAccounts = inner.accounts;
-    if (outerAccounts !== null || innerAccounts !== null) {
-      outer.accounts = Math.max(outerAccounts ?? 0, innerAccounts ?? 0);
-      if (outerAccounts !== null) outer.outerAccounts = outerAccounts;
-      if (innerAccounts !== null) outer.innerAccounts = innerAccounts;
-    }
-    outer.innerRemainingPercent = inner.remaining;
-    if (inner.short !== null) outer.innerShortPercent = inner.short;
-    if (inner.weekly !== null) outer.innerWeeklyPercent = inner.weekly;
-    outer.innerRows = inner.rows;
-    outer.stale ||= inner.stale;
-    outer.updatedAt = Math.max(outer.updatedAt ?? 0, inner.updatedAt ?? 0) || null;
-    outer.hint = [outer.hint ? `Gemini: ${outer.hint}` : '', inner.hint ? `Claude/GPT: ${inner.hint}` : ''].filter(Boolean).join(' · ');
-    if (deriveLabel) {
-      const explicitTag = extractAgPoolTag(outer.entryLabel) || extractAgPoolTag(inner.entryLabel);
-      const uniqueTiers = [...new Set([...outer.tiers, ...inner.tiers])];
-      if (explicitTag) {
-        const normalizedTag = restricted && explicitTag === 'AI Pro' ? 'AI Pro Trial' : explicitTag;
-        outer.label = `Antigravity · ${normalizedTag}`;
-        if (uniqueTiers.length === 1) {
-          outer.rows = outer.rows.map(({ tier, ...row }) => row);
-          outer.innerRows = outer.innerRows.map(({ tier, ...row }) => row);
-        }
-      } else if (uniqueTiers.length === 1) {
-        outer.label = `Antigravity · ${uniqueTiers[0]}`;
-        // Plan name is now in the title, so avoid repeating "Gemini · <plan>" on every row.
-        outer.rows = outer.rows.map(({ tier, ...row }) => row);
-        outer.innerRows = outer.innerRows.map(({ tier, ...row }) => row);
-      }
-    }
-    return stripTiers(outer);
-  };
   const ag4 = ag.filter(account => normalizeModelTier(account.model_tier) === '4');
   const ag38 = ag.filter(account => normalizeModelTier(account.model_tier) === '3.8');
   const agLite = ag.filter(account => normalizeModelTier(account.model_tier) === 'lite');
@@ -186,10 +149,61 @@ export function gaugesFromSnapshot(snapshot) {
   // Server v0.8.1+ auto-splits Antigravity into full (antigravity_gemini/claude), optional
   // dynamic extra pools (antigravity_pool_*_gemini/claude), and lite (antigravity_lite_gemini/claude)
   // when accounts have different model pools, and unifies when all share one pool.
+  // Gemini-only pools (Trial/Free without third-party Claude access) omit *_claude entries.
   const has4 = hasKey('antigravity_4_gemini') || hasKey('antigravity_4_claude');
   const has38 = hasKey('antigravity_3_8_gemini') || hasKey('antigravity_3_8_claude');
   const hasUnified = hasKey('antigravity_gemini') || hasKey('antigravity_claude');
   const hasLite = hasKey('antigravity_lite_gemini') || hasKey('antigravity_lite_claude');
+  const isSplitAg = has4 || has38 || hasLite || dynamicAgPools.length > 0;
+  const antigravityGauge = (id, label, brand, group, geminiKey, claudeKey, { restricted = false, deriveLabel = false } = {}) => {
+    const hasGemini = hasKey(geminiKey);
+    const hasClaude = hasKey(claudeKey);
+    const isRestricted = restricted || (deriveLabel && hasGemini && !hasClaude);
+    const claudeCapable = group.filter(account => account.claude_supported !== false);
+    const geminiOnly = group.filter(account => account.claude_supported === false);
+    const outerGroup = hasClaude
+      ? (isSplitAg && claudeCapable.length ? claudeCapable : group)
+      : (hasGemini && geminiOnly.length ? geminiOnly : group);
+    const innerGroup = claudeCapable.length ? claudeCapable : group;
+
+    const outer = gauge(id, label, brand, outerGroup, geminiKey, isRestricted);
+    delete outer.singleTier;
+    const inner = hasClaude ? fleetSummary(claudeKey, innerGroup, isRestricted) : null;
+    if (inner) {
+      const outerAccounts = outer.accounts ?? null;
+      const innerAccounts = inner.accounts;
+      if (outerAccounts !== null || innerAccounts !== null) {
+        outer.accounts = Math.max(outerAccounts ?? 0, innerAccounts ?? 0);
+        if (outerAccounts !== null) outer.outerAccounts = outerAccounts;
+        if (innerAccounts !== null) outer.innerAccounts = innerAccounts;
+      }
+      outer.innerRemainingPercent = inner.remaining;
+      if (inner.short !== null) outer.innerShortPercent = inner.short;
+      if (inner.weekly !== null) outer.innerWeeklyPercent = inner.weekly;
+      outer.innerRows = inner.rows;
+      outer.stale ||= inner.stale;
+      outer.updatedAt = Math.max(outer.updatedAt ?? 0, inner.updatedAt ?? 0) || null;
+      outer.hint = [outer.hint ? `Gemini: ${outer.hint}` : '', inner.hint ? `Claude: ${inner.hint}` : ''].filter(Boolean).join(' · ');
+    }
+    if (deriveLabel) {
+      const explicitTag = extractAgPoolTag(outer.entryLabel) || (inner ? extractAgPoolTag(inner.entryLabel) : '');
+      const uniqueTiers = [...new Set([...outer.tiers, ...(inner ? inner.tiers : [])])];
+      if (explicitTag) {
+        const normalizedTag = isRestricted && explicitTag === 'AI Pro' ? 'AI Pro Trial' : explicitTag;
+        outer.label = `Antigravity · ${normalizedTag}`;
+        if (uniqueTiers.length === 1) {
+          outer.rows = outer.rows.map(({ tier, ...row }) => row);
+          if (inner) outer.innerRows = outer.innerRows.map(({ tier, ...row }) => row);
+        }
+      } else if (uniqueTiers.length === 1) {
+        outer.label = `Antigravity · ${uniqueTiers[0]}`;
+        // Plan name is now in the title, so avoid repeating "Gemini · <plan>" on every row.
+        outer.rows = outer.rows.map(({ tier, ...row }) => row);
+        if (inner) outer.innerRows = outer.innerRows.map(({ tier, ...row }) => row);
+      }
+    }
+    return stripTiers(outer);
+  };
   if (has4 || has38) {
     if (has4) gauges.push(antigravityGauge('antigravity_4', 'AGY (4)', 'antigravity_4', ag4, 'antigravity_4_gemini', 'antigravity_4_claude'));
     if (has38) gauges.push(antigravityGauge('antigravity_3_8', 'AGY (3.8)', 'antigravity_3_8', ag38, 'antigravity_3_8_gemini', 'antigravity_3_8_claude'));
@@ -254,7 +268,7 @@ export function mergeWithPrevious(previousGauges = [], nextGauges = [], missingC
     }
     const hasInner = isFiniteNumber(out.innerRemainingPercent) || isFiniteNumber(out.innerShortPercent) || isFiniteNumber(out.innerWeeklyPercent);
     const prevInner = isFiniteNumber(prev.innerRemainingPercent) || isFiniteNumber(prev.innerShortPercent) || isFiniteNumber(prev.innerWeeklyPercent);
-    if ('innerRemainingPercent' in out && !hasInner && prevInner) {
+    if (out.innerRemainingPercent !== undefined && !hasInner && prevInner) {
       out.innerRemainingPercent = prev.innerRemainingPercent;
       if (isFiniteNumber(prev.innerShortPercent)) out.innerShortPercent = prev.innerShortPercent;
       if (isFiniteNumber(prev.innerWeeklyPercent)) out.innerWeeklyPercent = prev.innerWeeklyPercent;

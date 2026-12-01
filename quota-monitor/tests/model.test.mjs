@@ -23,7 +23,7 @@ test('fixed order is Claude, GPT, Antigravity; missing availability stays unknow
 test('Antigravity families and native Claude never merge', () => {
   const view = gaugesFromSnapshot(snapshot([
     account('claude', [win('five-hour', 12), win('weekly', 24)]),
-    account('antigravity', [win('Gemini five hour', 35), win('Gemini weekly', 42), win('Claude/GPT five hour', 61), win('Claude/GPT weekly', 73)]),
+    account('antigravity', [win('Gemini five hour', 35), win('Gemini weekly', 42), win('Claude five hour', 61), win('Claude weekly', 73)]),
     account('codex', [win('primary', 8)])
   ], [fleet('claude', 76), fleet('codex', 92), fleet('antigravity_gemini', 58), fleet('antigravity_claude', 27)]));
   assert.deepEqual(rem(view), [['claude', 76], ['gpt', 92], ['antigravity', 58]]);
@@ -97,7 +97,7 @@ test('a missing Antigravity family never borrows the other family availability',
   for (const key of ['antigravity_gemini', 'antigravity_claude']) {
     const view = gaugesFromSnapshot(snapshot([account('antigravity', [win('Gemini five hour', 0), win('Claude five hour', 0)])], [fleet(key, 61.3)]));
     assert.equal(view.gauges.at(-1).remainingPercent, key === 'antigravity_gemini' ? 61.3 : null);
-    assert.equal(view.gauges.at(-1).innerRemainingPercent, key === 'antigravity_claude' ? 61.3 : null);
+    assert.equal(view.gauges.at(-1).innerRemainingPercent, key === 'antigravity_claude' ? 61.3 : undefined);
   }
 });
 
@@ -164,7 +164,7 @@ test('mixed split and legacy Antigravity accounts keep legacy fallback separate 
   ]));
   assert.deepEqual(view.gauges.map(g => g.id), ['claude', 'antigravity_4', 'antigravity']);
   assert.equal(view.gauges[1].remainingPercent, 95);
-  assert.equal(view.gauges[1].innerRemainingPercent, null);
+  assert.equal(view.gauges[1].innerRemainingPercent, undefined);
   assert.equal(view.gauges[2].remainingPercent, 50);
 });
 
@@ -315,7 +315,7 @@ test('availability tiers expand into weighted overall plus tier sub-rows and han
   assert.equal(ag.details.accounts, 4);
   assert.deepEqual(ag.details.rows, [
     { label: 'Gemini', value: 96.4, color: '#6b8de9', group: 'Gemini', groupAccounts: 4, summary: true },
-    { label: 'Claude/GPT', value: 15, color: 'warn', group: 'Claude/GPT', groupAccounts: 2, summary: true }
+    { label: 'Claude', value: 15, color: 'warn', group: 'Claude', groupAccounts: 2, summary: true }
   ]);
 
   // Single matching tier across both Antigravity pools lifts into the title so rows stay clean;
@@ -328,7 +328,7 @@ test('availability tiers expand into weighted overall plus tier sub-rows and han
   assert.equal(sameAgTier.details.title, 'Antigravity · AI Pro 잔량');
   assert.deepEqual(sameAgTier.details.rows, [
     { label: 'Gemini', value: 90, color: '#6b8de9', group: 'Gemini', summary: true },
-    { label: 'Claude/GPT', value: 80, color: '#d97757', group: 'Claude/GPT', summary: true }
+    { label: 'Claude', value: 80, color: '#d97757', group: 'Claude', summary: true }
   ]);
 
   const mixedSingleAgTier = gaugeData(gaugesFromSnapshot(snapshot([account('antigravity', [], { model_tier: '4' })], [
@@ -338,7 +338,7 @@ test('availability tiers expand into weighted overall plus tier sub-rows and han
   assert.equal(mixedSingleAgTier.label, 'Antigravity');
   assert.deepEqual(mixedSingleAgTier.details.rows, [
     { label: 'Gemini · AI Pro', value: 90, color: '#6b8de9', group: 'Gemini', summary: true },
-    { label: 'Claude/GPT · AI Ultra', value: 80, color: '#d97757', group: 'Claude/GPT', summary: true }
+    { label: 'Claude · AI Ultra', value: 80, color: '#d97757', group: 'Claude', summary: true }
   ]);
 });
 
@@ -376,7 +376,7 @@ test('v0.8.1 Full + Trial/Free split uses official Antigravity plan names with i
   assert.equal(fullNode.details.title, 'Antigravity · AI Ultra 잔량');
   assert.deepEqual(fullNode.details.rows, [
     { label: 'Gemini', value: 99, color: '#8b7cf6', group: 'Gemini', summary: true },
-    { label: 'Claude/GPT', value: 88, color: '#d97757', group: 'Claude/GPT', summary: true }
+    { label: 'Claude', value: 88, color: '#d97757', group: 'Claude', summary: true }
   ]);
   assert.equal(liteNode.icon.paths[0].fill, '#4b8be8');
   assert.equal(liteNode.rings[0].color, '#4b8be8');
@@ -384,18 +384,28 @@ test('v0.8.1 Full + Trial/Free split uses official Antigravity plan names with i
   assert.equal(liteNode.details.title, 'Antigravity · AI Pro Trial 잔량');
   assert.deepEqual(liteNode.details.rows, [
     { label: 'Gemini', value: 70, color: '#4b8be8', group: 'Gemini', summary: true },
-    { label: 'Claude/GPT', value: 15, color: 'warn', group: 'Claude/GPT', summary: true }
+    { label: 'Claude', value: 15, color: 'warn', group: 'Claude', summary: true }
   ]);
 
-  // Free-only restricted pool labels directly as "Antigravity · Free".
+  // Free-only restricted pool without Claude entry renders single-ring Gemini only with no fake Claude hint.
   const freeOnly = gaugesFromSnapshot(snapshot([
-    account('antigravity', [], { model_tier: 'lite' })
+    account('antigravity', [], { model_tier: 'lite', claude_supported: false })
   ], [
     { key: 'antigravity_lite_gemini', remaining_percent: 65, accounts: 1, tiers: [{ tier: 'free', label: 'Free', remaining_percent: 65 }] }
   ]));
   assert.deepEqual(freeOnly.gauges.map(g => [g.id, g.label, g.remainingPercent, g.innerRemainingPercent ?? null]), [
     ['claude', 'Claude', null, null],
     ['antigravity_lite', 'Antigravity · Free', 65, null]
+  ]);
+  const freeGauge = freeOnly.gauges.at(-1);
+  assert.equal('innerRemainingPercent' in freeGauge, false);
+  assert.equal('innerRows' in freeGauge, false);
+  assert.equal(freeGauge.hint, '');
+  assert.equal(freeGauge.stale, false);
+  const freeNode = gaugeData(freeGauge);
+  assert.equal(freeNode.rings.length, 1);
+  assert.deepEqual(freeNode.details.rows, [
+    { label: 'Gemini', value: 65, color: '#4b8be8', group: 'Gemini', summary: true }
   ]);
 
   // Restricted pool without tiers falls back to "Antigravity · Trial/Free".
@@ -490,10 +500,10 @@ test('dual-window (5h + 7d) availability renders 5h/7d bars plus compact tier ro
   assert.deepEqual(ag5hOnly.rings.map(r => [r.value, r.color, 'short' in r]), [[90, '#6b8de9', false], [17, 'warn', false]]);
   assert.deepEqual(ag5hOnly.details.rows, [
     { label: '5시간', value: 90, color: '#6b8de9', window: 'short', group: 'Gemini' },
-    { label: '5시간', value: 17, color: 'warn', window: 'short', group: 'Claude/GPT' }
+    { label: '5시간', value: 17, color: 'warn', window: 'short', group: 'Claude' }
   ]);
 
-  // Antigravity tile carries two columns (Gemini & Claude/GPT), each with short=5h and weekly=7d bars.
+  // Antigravity tile carries two columns (Gemini & Claude), each with short=5h and weekly=7d bars.
   assert.equal(ag.rings[0].value, 50);
   assert.equal(ag.rings[0].short, 70);
   assert.equal(ag.rings[0].weekly, 50);
@@ -505,8 +515,8 @@ test('dual-window (5h + 7d) availability renders 5h/7d bars plus compact tier ro
   assert.deepEqual(ag.details.rows, [
     { label: '5시간', value: 70, color: '#6b8de9', window: 'short', group: 'Gemini', groupAccounts: 2 },
     { label: '주간', value: 50, color: '#6b8de9', window: 'weekly', group: 'Gemini' },
-    { label: '5시간', value: 0, color: 'danger', window: 'short', group: 'Claude/GPT', groupAccounts: 1 },
-    { label: '주간', value: 0, color: 'danger', window: 'weekly', group: 'Claude/GPT' }
+    { label: '5시간', value: 0, color: 'danger', window: 'short', group: 'Claude', groupAccounts: 1 },
+    { label: '주간', value: 0, color: 'danger', window: 'weekly', group: 'Claude' }
   ]);
 
   // Single-tier dual-window gauge promotes its plan name into the popover title so only 2 window bars appear.
@@ -535,11 +545,10 @@ test('dynamic model-set pools split Codex/Claude/Antigravity into separate tiles
     { key: 'codex', label: 'GPT · Pro 200', remaining_percent: 80, short_remaining_percent: 90, weekly_remaining_percent: 80, accounts: 2, tiers: [{ tier: 'pro_200', label: 'Pro 200', remaining_percent: 80, short_remaining_percent: 90, weekly_remaining_percent: 80 }] },
     { key: 'codex_pool_aabbccdd', label: 'GPT · Pro 100/Plus', remaining_percent: 40, short_remaining_percent: 55, weekly_remaining_percent: 40, accounts: 3, tiers: [{ tier: 'pro_100', label: 'Pro 100', remaining_percent: 45, short_remaining_percent: 60, weekly_remaining_percent: 45 }, { tier: 'plus', label: 'Plus', remaining_percent: 20, short_remaining_percent: 30, weekly_remaining_percent: 20 }] },
     { key: 'antigravity_gemini', label: 'AGY · Gemini', remaining_percent: 90, short_remaining_percent: 95, weekly_remaining_percent: 90, accounts: 2, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 90 }] },
-    { key: 'antigravity_claude', label: 'AGY · Claude/GPT', remaining_percent: 95, short_remaining_percent: 95, weekly_remaining_percent: 95, accounts: 2, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 95 }] },
+    { key: 'antigravity_claude', label: 'AGY · Claude', remaining_percent: 95, short_remaining_percent: 95, weekly_remaining_percent: 95, accounts: 2, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 95 }] },
     { key: 'antigravity_pool_deadbeef_gemini', label: 'AGY (AI Pro) · Gemini', remaining_percent: 60, short_remaining_percent: 70, weekly_remaining_percent: 60, accounts: 2, tiers: [{ tier: 'pro', label: 'AI Pro', remaining_percent: 60 }] },
-    { key: 'antigravity_pool_deadbeef_claude', label: 'AGY (AI Pro) · Claude/GPT', remaining_percent: 65, short_remaining_percent: 75, weekly_remaining_percent: 65, accounts: 2, tiers: [{ tier: 'pro', label: 'AI Pro', remaining_percent: 65 }] },
-    { key: 'antigravity_lite_gemini', label: 'AGY (Free) · Gemini', remaining_percent: 20, short_remaining_percent: 30, weekly_remaining_percent: 20, accounts: 1, tiers: [{ tier: 'free', label: 'Free', remaining_percent: 20 }] },
-    { key: 'antigravity_lite_claude', label: 'AGY (Free) · Claude/GPT', remaining_percent: 10, short_remaining_percent: 15, weekly_remaining_percent: 10, accounts: 1, tiers: [{ tier: 'free', label: 'Free', remaining_percent: 10 }] }
+    { key: 'antigravity_pool_deadbeef_claude', label: 'AGY (AI Pro) · Claude', remaining_percent: 65, short_remaining_percent: 75, weekly_remaining_percent: 65, accounts: 2, tiers: [{ tier: 'pro', label: 'AI Pro', remaining_percent: 65 }] },
+    { key: 'antigravity_lite_gemini', label: 'AGY (Free) · Gemini', remaining_percent: 20, short_remaining_percent: 30, weekly_remaining_percent: 20, accounts: 1, tiers: [{ tier: 'free', label: 'Free', remaining_percent: 20 }] }
   ]));
 
   assert.deepEqual(split.gauges.map(g => g.id), [
@@ -577,7 +586,7 @@ test('nested-paren Antigravity pool labels and Pool 0 explicit tags are preserve
     },
     {
       key: 'antigravity_claude',
-      label: 'AGY (AI Ultra/AI Pro (15)) · Claude/GPT',
+      label: 'AGY (AI Ultra/AI Pro (15)) · Claude',
       remaining_percent: 100, short_remaining_percent: 100, weekly_remaining_percent: 100,
       accounts: 4,
       tiers: [
@@ -597,7 +606,7 @@ test('nested-paren Antigravity pool labels and Pool 0 explicit tags are preserve
     },
     {
       key: 'antigravity_pool_deadbeef_claude',
-      label: 'AGY (AI Ultra/AI Pro (12)) · Claude/GPT',
+      label: 'AGY (AI Ultra/AI Pro (12)) · Claude',
       remaining_percent: 80, short_remaining_percent: 85, weekly_remaining_percent: 80,
       accounts: 3,
       tiers: [
@@ -623,9 +632,9 @@ test('nested-paren Antigravity pool labels and Pool 0 explicit tags are preserve
     account('antigravity', [], { model_tier: 'full' })
   ], [
     { key: 'antigravity_gemini', label: 'AGY (AI Pro (15)) · Gemini', remaining_percent: 90, accounts: 2, tiers: [{ tier: 'pro', label: 'AI Pro', remaining_percent: 90, accounts: 2 }] },
-    { key: 'antigravity_claude', label: 'AGY (AI Pro (15)) · Claude/GPT', remaining_percent: 95, accounts: 2, tiers: [{ tier: 'pro', label: 'AI Pro', remaining_percent: 95, accounts: 2 }] },
+    { key: 'antigravity_claude', label: 'AGY (AI Pro (15)) · Claude', remaining_percent: 95, accounts: 2, tiers: [{ tier: 'pro', label: 'AI Pro', remaining_percent: 95, accounts: 2 }] },
     { key: 'antigravity_pool_cafe1234_gemini', label: 'AGY (AI Pro (12)) · Gemini', remaining_percent: 50, accounts: 1, tiers: [{ tier: 'pro', label: 'AI Pro', remaining_percent: 50, accounts: 1 }] },
-    { key: 'antigravity_pool_cafe1234_claude', label: 'AGY (AI Pro (12)) · Claude/GPT', remaining_percent: 55, accounts: 1, tiers: [{ tier: 'pro', label: 'AI Pro', remaining_percent: 55, accounts: 1 }] }
+    { key: 'antigravity_pool_cafe1234_claude', label: 'AGY (AI Pro (12)) · Claude', remaining_percent: 55, accounts: 1, tiers: [{ tier: 'pro', label: 'AI Pro', remaining_percent: 55, accounts: 1 }] }
   ]));
   const singleViews = sameSingleTier.gauges.filter(g => g.id.startsWith('antigravity')).map(g => gaugeData(g));
   assert.deepEqual(singleViews.map(g => g.label), [
@@ -680,18 +689,18 @@ test('mergeWithPrevious holds transiently omitted dynamic Antigravity pool while
   const misses = {};
   const threePools = gaugesFromSnapshot(snapshot([account('antigravity', [])], [
     { key: 'antigravity_gemini', label: 'AGY (AI Ultra) · Gemini', remaining_percent: 90, accounts: 2 },
-    { key: 'antigravity_claude', label: 'AGY (AI Ultra) · Claude/GPT', remaining_percent: 95, accounts: 2 },
+    { key: 'antigravity_claude', label: 'AGY (AI Ultra) · Claude', remaining_percent: 95, accounts: 2 },
     { key: 'antigravity_pool_aaaa1111_gemini', label: 'AGY (AI Pro (15)) · Gemini', remaining_percent: 80, accounts: 2 },
-    { key: 'antigravity_pool_aaaa1111_claude', label: 'AGY (AI Pro (15)) · Claude/GPT', remaining_percent: 85, accounts: 2 },
+    { key: 'antigravity_pool_aaaa1111_claude', label: 'AGY (AI Pro (15)) · Claude', remaining_percent: 85, accounts: 2 },
     { key: 'antigravity_pool_bbbb2222_gemini', label: 'AGY (AI Pro (12)) · Gemini', remaining_percent: 50, accounts: 1 },
-    { key: 'antigravity_pool_bbbb2222_claude', label: 'AGY (AI Pro (12)) · Claude/GPT', remaining_percent: 55, accounts: 1 }
+    { key: 'antigravity_pool_bbbb2222_claude', label: 'AGY (AI Pro (12)) · Claude', remaining_percent: 55, accounts: 1 }
   ])).gauges;
 
   const twoPools = gaugesFromSnapshot(snapshot([account('antigravity', [])], [
     { key: 'antigravity_gemini', label: 'AGY (AI Ultra) · Gemini', remaining_percent: 88, accounts: 2 },
-    { key: 'antigravity_claude', label: 'AGY (AI Ultra) · Claude/GPT', remaining_percent: 94, accounts: 2 },
+    { key: 'antigravity_claude', label: 'AGY (AI Ultra) · Claude', remaining_percent: 94, accounts: 2 },
     { key: 'antigravity_pool_aaaa1111_gemini', label: 'AGY (AI Pro (15)) · Gemini', remaining_percent: 78, accounts: 2 },
-    { key: 'antigravity_pool_aaaa1111_claude', label: 'AGY (AI Pro (15)) · Claude/GPT', remaining_percent: 82, accounts: 2 }
+    { key: 'antigravity_pool_aaaa1111_claude', label: 'AGY (AI Pro (15)) · Claude', remaining_percent: 82, accounts: 2 }
   ])).gauges;
 
   const m1 = mergeWithPrevious(threePools, twoPools, misses);
@@ -700,4 +709,164 @@ test('mergeWithPrevious holds transiently omitted dynamic Antigravity pool while
   assert.deepEqual(m2.map(g => g.id), ['claude', 'antigravity', 'antigravity_pool_aaaa1111', 'antigravity_pool_bbbb2222']);
   const m3 = mergeWithPrevious(m2, twoPools, misses);
   assert.deepEqual(m3.map(g => g.id), ['claude', 'antigravity', 'antigravity_pool_aaaa1111']);
+});
+
+test('2026-12-01 Antigravity policy: Gemini-only Trial/Free pools omit Claude ring, rows and hint', () => {
+  // 1) Trial/Lite pool (antigravity_lite_gemini only, no _claude), including falsy 0%
+  for (const pct of [72, 0]) {
+    const view = gaugesFromSnapshot(snapshot([
+      account('antigravity', [], { model_tier: 'lite', claude_supported: false, observed_at: '2026-12-01T00:00:30Z' })
+    ], [
+      { key: 'antigravity_lite_gemini', label: 'AGY (AI Pro Trial) · Gemini', remaining_percent: pct, short_remaining_percent: pct, weekly_remaining_percent: pct, accounts: 2, tiers: [{ tier: 'pro', label: 'AI Pro Trial', remaining_percent: pct }] }
+    ]));
+    const lite = view.gauges.find(g => g.id === 'antigravity_lite');
+    assert.equal(lite.label, 'Antigravity · AI Pro Trial');
+    assert.equal(lite.remainingPercent, pct);
+    assert.equal('innerRemainingPercent' in lite, false);
+    assert.equal('innerRows' in lite, false);
+    assert.equal(lite.stale, false);
+    assert.equal(lite.hint, '');
+    const node = gaugeData(lite);
+    assert.equal(node.rings.length, 1);
+    assert.equal(node.rings[0].value, pct);
+    assert.equal(node.rings[0].color, pct === 0 ? 'danger' : '#4b8be8');
+    assert.equal(node.stale, undefined);
+    assert.equal(node.hint, '');
+    assert.deepEqual(node.details.rows, [
+      { label: '5시간', value: pct, color: pct === 0 ? 'danger' : '#4b8be8', window: 'short', group: 'Gemini' },
+      { label: '주간', value: pct, color: pct === 0 ? 'danger' : '#4b8be8', window: 'weekly', group: 'Gemini' }
+    ]);
+  }
+
+  // 2) Paid Ultra (2 rings: Gemini + Claude) coexisting with Trial Lite (1 ring: Gemini only)
+  const mixed = gaugesFromSnapshot(snapshot([
+    account('antigravity', [], { model_tier: 'full', claude_supported: true, observed_at: '2026-12-01T00:01:00Z' }),
+    account('antigravity', [], { model_tier: 'lite', claude_supported: false, observed_at: '2026-12-01T00:00:20Z' })
+  ], [
+    { key: 'antigravity_gemini', label: 'AGY (AI Ultra) · Gemini', remaining_percent: 95, accounts: 1, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 95 }] },
+    { key: 'antigravity_claude', label: 'AGY (AI Ultra) · Claude', remaining_percent: 80, accounts: 1, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 80 }] },
+    { key: 'antigravity_lite_gemini', label: 'AGY (AI Pro Trial) · Gemini', remaining_percent: 60, accounts: 2, tiers: [{ tier: 'pro', label: 'AI Pro Trial', remaining_percent: 60 }] }
+  ]));
+  const ultraNode = gaugeData(mixed.gauges.find(g => g.id === 'antigravity'));
+  const trialNode = gaugeData(mixed.gauges.find(g => g.id === 'antigravity_lite'));
+  assert.equal(ultraNode.rings.length, 2);
+  assert.deepEqual(ultraNode.details.rows.map(r => [r.group, r.label, r.value]), [
+    ['Gemini', 'Gemini', 95],
+    ['Claude', 'Claude', 80]
+  ]);
+  assert.equal(trialNode.rings.length, 1);
+  assert.equal(trialNode.label, 'Antigravity · AI Pro Trial');
+  assert.deepEqual(trialNode.details.rows, [
+    { label: 'Gemini', value: 60, color: '#4b8be8', group: 'Gemini', summary: true }
+  ]);
+});
+
+test('dynamic Gemini-only AI Pro Trial pool in agFull isolates stale/updatedAt from paid Claude accounts', () => {
+  // Paid Ultra is stale (T1), Gemini-4 AI Pro Trial (claude_supported: false) is healthy (T2).
+  const paidStale = gaugesFromSnapshot(snapshot([
+    account('antigravity', [], { model_tier: 'full', claude_supported: true, status: 'stale', observed_at: '2026-12-01T00:00:10Z' }),
+    account('antigravity', [], { model_tier: 'full', claude_supported: false, status: 'known', observed_at: '2026-12-01T00:00:50Z' })
+  ], [
+    { key: 'antigravity_gemini', label: 'AGY (AI Ultra) · Gemini', remaining_percent: 92, accounts: 1, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 92 }] },
+    { key: 'antigravity_claude', label: 'AGY (AI Ultra) · Claude', remaining_percent: 88, accounts: 1, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 88 }] },
+    { key: 'antigravity_pool_trial1_gemini', label: 'AGY (AI Pro Trial) · Gemini', remaining_percent: 75, accounts: 1, tiers: [{ tier: 'pro', label: 'AI Pro Trial', remaining_percent: 75 }] }
+  ]));
+  const paid1 = paidStale.gauges.find(g => g.id === 'antigravity');
+  const trial1 = paidStale.gauges.find(g => g.id === 'antigravity_pool_trial1');
+  assert.equal(paid1.stale, true, 'paid pool is stale when its Claude-capable accounts are stale');
+  assert.equal(paid1.updatedAt, Date.parse('2026-12-01T00:00:10Z'));
+  assert.equal(trial1.label, 'Antigravity · AI Pro Trial');
+  assert.equal(trial1.stale, false, 'trial pool stays fresh while paid pool is stale');
+  assert.equal(trial1.updatedAt, Date.parse('2026-12-01T00:00:50Z'));
+  assert.equal('innerRemainingPercent' in trial1, false);
+  const trial1Node = gaugeData(trial1);
+  assert.equal(trial1Node.rings.length, 1);
+  assert.deepEqual(trial1Node.details.rows, [
+    { label: 'Gemini', value: 75, color: '#8b7cf6', group: 'Gemini', summary: true }
+  ]);
+
+  // Reverse: Paid Ultra is healthy (T1), AI Pro Trial is stale (T2).
+  const trialStale = gaugesFromSnapshot(snapshot([
+    account('antigravity', [], { model_tier: 'full', claude_supported: true, status: 'known', observed_at: '2026-12-01T00:00:40Z' }),
+    account('antigravity', [], { model_tier: 'full', claude_supported: false, status: 'stale', observed_at: '2026-12-01T00:00:20Z' })
+  ], [
+    { key: 'antigravity_gemini', label: 'AGY (AI Ultra) · Gemini', remaining_percent: 92, accounts: 1 },
+    { key: 'antigravity_claude', label: 'AGY (AI Ultra) · Claude', remaining_percent: 88, accounts: 1 },
+    { key: 'antigravity_pool_trial1_gemini', label: 'AGY (AI Pro) · Gemini', remaining_percent: 75, accounts: 1, tiers: [{ tier: 'pro', label: 'AI Pro', remaining_percent: 75 }] }
+  ]));
+  const paid2 = trialStale.gauges.find(g => g.id === 'antigravity');
+  const trial2 = trialStale.gauges.find(g => g.id === 'antigravity_pool_trial1');
+  assert.equal(paid2.stale, false);
+  assert.equal(paid2.updatedAt, Date.parse('2026-12-01T00:00:40Z'));
+  assert.equal(trial2.label, 'Antigravity · AI Pro Trial', 'Gemini-only AI Pro pool normalizes to AI Pro Trial');
+  assert.equal(trial2.stale, true, 'trial pool tracks its own stale state');
+  assert.equal(trial2.updatedAt, Date.parse('2026-12-01T00:00:20Z'));
+
+  // Unified (non-split) pool with mixed claude_supported accounts uses all accounts for Gemini and only Claude-capable for Claude.
+  const unifiedMixed = gaugesFromSnapshot(snapshot([
+    account('antigravity', [], { claude_supported: true, status: 'stale', observed_at: '2026-12-01T00:00:10Z' }),
+    account('antigravity', [], { claude_supported: false, status: 'known', observed_at: '2026-12-01T00:00:50Z' })
+  ], [
+    { key: 'antigravity_gemini', remaining_percent: 85 },
+    { key: 'antigravity_claude', remaining_percent: 70 }
+  ]));
+  const unifiedAg = unifiedMixed.gauges.find(g => g.id === 'antigravity');
+  assert.equal(unifiedAg.stale, true, 'all Claude-capable accounts are stale so Claude side flags stale');
+  assert.equal(unifiedAg.hint, 'Claude: 이전 관측값', 'Gemini side stays fresh thanks to healthy Gemini-only account');
+  assert.equal(unifiedAg.updatedAt, Date.parse('2026-12-01T00:00:50Z'));
+});
+
+test('present antigravity_claude with null remaining_percent keeps 2 rings, unknown/stale handling, and mergeWithPrevious recovery', () => {
+  const transient = gaugesFromSnapshot(snapshot([
+    account('antigravity', [], { model_tier: 'full', claude_supported: true })
+  ], [
+    { key: 'antigravity_gemini', label: 'AGY · Gemini', remaining_percent: 82, accounts: 2 },
+    { key: 'antigravity_claude', label: 'AGY · Claude', remaining_percent: null, accounts: 2 }
+  ]));
+  const ag = transient.gauges.find(g => g.id === 'antigravity');
+  assert.equal('innerRemainingPercent' in ag, true);
+  assert.equal(ag.innerRemainingPercent, null);
+  assert.deepEqual(ag.innerRows, [{ label: '잔량', value: null }]);
+  assert.equal(ag.hint, 'Claude: 잔량 미확인');
+
+  const node = gaugeData(ag, undefined, 1000);
+  assert.equal(node.rings.length, 2);
+  assert.equal(node.rings[0].value, 82);
+  assert.equal(node.rings[1].value, null);
+  assert.deepEqual(node.details.rows, [
+    { label: 'Gemini', value: 82, color: '#6b8de9', group: 'Gemini', summary: true },
+    { label: 'Claude', value: null, color: '#d97757', group: 'Claude', summary: true }
+  ]);
+  assert.equal(node.stale, undefined, 'outer Gemini is known so gauge badge stays quiet');
+
+  // When both Gemini and Claude entries are present but null, stale badge appears after fetch.
+  const bothNull = gaugesFromSnapshot(snapshot([
+    account('antigravity', [], { model_tier: 'full', claude_supported: true })
+  ], [
+    { key: 'antigravity_gemini', remaining_percent: null, accounts: 2 },
+    { key: 'antigravity_claude', remaining_percent: null, accounts: 2 }
+  ]));
+  const bothNullNode = gaugeData(bothNull.gauges.find(g => g.id === 'antigravity'), undefined, 1000);
+  assert.equal(bothNullNode.rings.length, 2);
+  assert.equal(bothNullNode.stale, true);
+  assert.equal(bothNullNode.hint, 'Gemini: 잔량 미확인 · Claude: 잔량 미확인');
+
+  // mergeWithPrevious recovers previous Claude value on transient null, but drops it when _claude is omitted.
+  const healthy = gaugesFromSnapshot(snapshot([
+    account('antigravity', [], { model_tier: 'full', claude_supported: true })
+  ], [
+    { key: 'antigravity_gemini', remaining_percent: 85, accounts: 2 },
+    { key: 'antigravity_claude', remaining_percent: 64, accounts: 2 }
+  ])).gauges;
+  const recovered = mergeWithPrevious(healthy, transient.gauges, {});
+  assert.equal(recovered.find(g => g.id === 'antigravity').innerRemainingPercent, 64);
+
+  const geminiOnly = gaugesFromSnapshot(snapshot([
+    account('antigravity', [], { model_tier: 'full', claude_supported: false })
+  ], [
+    { key: 'antigravity_gemini', remaining_percent: 85, accounts: 2 }
+  ])).gauges;
+  const downgraded = mergeWithPrevious(healthy, geminiOnly, {});
+  assert.equal('innerRemainingPercent' in downgraded.find(g => g.id === 'antigravity'), false);
+  assert.equal(gaugeData(downgraded.find(g => g.id === 'antigravity')).rings.length, 1);
 });

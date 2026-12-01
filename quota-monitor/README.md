@@ -20,7 +20,7 @@
 
 - Shows one ring gauge per provider in the pipaya header on desktop: **Claude**, **GPT (Codex)** and **Antigravity**. On mobile (`≤600px`), moves to a single row at the top of the sidebar right under the pipaya logo. A directly connected Gemini account gets its own gauge too.
 - The ring is the **overall remaining quota (%)** computed by your CLIProxyAPI server. It is not a token or cost estimate.
-- **Antigravity** has a dual ring: the outer ring is Gemini, the inner ring is Claude/GPT.
+- **Antigravity** shows Gemini and Claude on paid plans with Claude access, and Gemini only on Trial/Free pools without Claude.
 - **Only providers you actually have are shown.** With no GPT account, there is no GPT gauge.
 - Ring colour: provider colour above 20%, amber at 20% or less, red at 5% or less.
 - Hover or focus a gauge to see the weighted overall remaining percentage, per-tier breakdown (when reported by the server), and how long ago it was measured.
@@ -54,7 +54,7 @@ The gauges appear in the header within a few seconds.
 ## Usage
 
 - **Read a gauge**: the fuller the ring, the more quota you have left. A grey or empty ring means the value is unknown.
-- **Details**: hover (or focus with the keyboard) a gauge to see the remaining percentage and `Updated N seconds ago`. Antigravity shows two bars, Gemini and Claude/GPT.
+- **Details**: hover (or focus with the keyboard) a gauge to see the remaining percentage and `Updated N seconds ago`. Antigravity shows Gemini and Claude bars (or Gemini only on pools without Claude).
 - **Stale data**: if the server cannot be reached, the last value stays and the popover says so. It recovers by itself.
 - **Force a refresh**: finishing an agent turn triggers one. There is no manual button.
 
@@ -97,7 +97,7 @@ The gauges appear in the header within a few seconds.
 Providers → CLIProxyAPI + quota-monitor plugin ──GET (management key)──▶ worker (polls) ──▶ Gauge component (draws) ──▶ pipaya header
 ```
 
-The plugin measures every account and aggregates the tier-weighted remaining quota (`availability`: `claude`, `codex`, `antigravity_gemini`, `antigravity_claude`, plus `antigravity_lite_gemini` / `antigravity_lite_claude` when full-access and restricted Trial/Free Antigravity pools are mixed, and optional per-tier `tiers`; legacy `antigravity_4_*` / `antigravity_3_8_*` split keys remain supported). The extension labels each Antigravity pool from its official plan tier (for example `Antigravity · AI Ultra`, `Antigravity · AI Pro Trial`, `Antigravity · Free`, or `Antigravity · Trial/Free` when mixed) and maps the server's values to rings and popover rows without recalculating them.
+The plugin measures every account and aggregates the tier-weighted remaining quota (`availability`: `claude`, `codex`, `antigravity_gemini`, `antigravity_claude`, plus `antigravity_lite_gemini` — and optional legacy `antigravity_lite_claude` — when full-access and restricted Trial/Free Antigravity pools are mixed, and optional per-tier `tiers`; legacy `antigravity_4_*` / `antigravity_3_8_*` split keys remain supported). The extension labels each Antigravity pool from its official plan tier (for example `Antigravity · AI Ultra`, `Antigravity · AI Pro Trial`, `Antigravity · Free`, or `Antigravity · Trial/Free` when mixed) and maps the server's values to rings and popover rows without recalculating them.
 
 ## Development
 

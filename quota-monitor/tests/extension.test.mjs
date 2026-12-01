@@ -70,7 +70,7 @@ test('network does not block extension startup; run-finished during I/O queues o
 test('the worker sends plain data: bounded gauge nodes, icons as path data only', async () => {
   const run = await boot(async () => ({ configured: true, snapshot_complete: true,
     availability: [{ key: 'antigravity_gemini', remaining_percent: 49, accounts: 2 }, { key: 'antigravity_claude', remaining_percent: 33, accounts: 1 }],
-    accounts: [{ provider: 'antigravity', windows: [{ name: 'Gemini weekly', used_percent: 51 }, { name: 'Claude/GPT weekly', used_percent: 67 }] }] }));
+    accounts: [{ provider: 'antigravity', windows: [{ name: 'Gemini weekly', used_percent: 51 }, { name: 'Claude weekly', used_percent: 67 }] }] }));
   const item = run.calls.at(-1);
   assert.ok(item.label.length <= 40);
   assert.deepEqual(item.gauges.map(g => g.id), ['claude', 'antigravity']);
@@ -79,7 +79,7 @@ test('the worker sends plain data: bounded gauge nodes, icons as path data only'
   assert.equal(ag.display, undefined, 'no percentage text beside the ring');
   assert.deepEqual(ag.details.rows.map(r => [r.group, r.label, r.value, r.summary]), [
     ['Gemini', 'Gemini', 49, true],
-    ['Claude/GPT', 'Claude/GPT', 33, true]
+    ['Claude', 'Claude', 33, true]
   ]);
   assert.ok(ag.details.rows.every(r => r.caption === undefined));
   assert.equal(ag.icon.paths.length, 1, 'Antigravity uses its own mark, not Gemini');
@@ -267,7 +267,7 @@ test('bundled worker renders AGY (4) and AGY (3.8) as distinct dual-ring gauges 
   assert.equal(ag4.details.title, 'AGY (4) 잔량');
   assert.deepEqual(ag4.rings.map(r => [r.label, r.value, r.color]), [
     ['AGY (4) · Gemini 잔량', 99.3, '#8b7cf6'],
-    ['AGY (4) · Claude/GPT 잔량', 100, '#d97757']
+    ['AGY (4) · Claude 잔량', 100, '#d97757']
   ]);
 
   assert.equal(ag38.label, 'AGY (3.8)');
@@ -276,7 +276,7 @@ test('bundled worker renders AGY (4) and AGY (3.8) as distinct dual-ring gauges 
   assert.equal(ag38.details.title, 'AGY (3.8) 잔량');
   assert.deepEqual(ag38.rings.map(r => [r.label, r.value, r.color]), [
     ['AGY (3.8) · Gemini 잔량', 98.9, '#4b8be8'],
-    ['AGY (3.8) · Claude/GPT 잔량', 0, 'danger']
+    ['AGY (3.8) · Claude 잔량', 0, 'danger']
   ]);
 
   const en = await boot(async () => snap, { httpToken: 'k', language: 'en' });
@@ -318,7 +318,7 @@ test('bundled worker renders v0.8.0 unified Antigravity and per-tier breakdown i
       },
       {
         key: 'antigravity_claude',
-        label: 'AGY · Claude/GPT',
+        label: 'AGY · Claude',
         remaining_percent: 71.2,
         accounts: 4,
         tiers: [
@@ -348,14 +348,14 @@ test('bundled worker renders v0.8.0 unified Antigravity and per-tier breakdown i
   assert.equal(list[2].details.accounts, 4);
   assert.deepEqual(list[2].details.rows, [
     { label: 'Gemini', value: 96.4, color: '#6b8de9', group: 'Gemini', summary: true },
-    { label: 'Claude/GPT', value: 71.2, color: '#d97757', group: 'Claude/GPT', summary: true }
+    { label: 'Claude', value: 71.2, color: '#d97757', group: 'Claude', summary: true }
   ]);
 
   const en = await boot(async () => snap, { httpToken: 'k', language: 'en' });
   assert.equal(en.calls.at(-1).gauges[0].details.rows[0].label, 'Overall');
   assert.equal(en.calls.at(-1).gauges[2].details.title, 'Antigravity remaining');
   assert.equal(en.calls.at(-1).gauges[2].details.rows[0].label, 'Gemini');
-  assert.equal(en.calls.at(-1).gauges[2].details.rows[1].label, 'Claude/GPT');
+  assert.equal(en.calls.at(-1).gauges[2].details.rows[1].label, 'Claude');
 });
 
 test('bundled worker renders v0.8.1 Full + Lite Antigravity split with distinct colors and popovers', async () => {
@@ -416,19 +416,55 @@ test('bundled worker renders v0.8.1 Full + Lite Antigravity split with distinct 
   assert.equal(list[2].details.title, 'Antigravity · AI Ultra 잔량');
   assert.deepEqual(list[2].details.rows, [
     { label: 'Gemini', value: 99, color: '#8b7cf6', group: 'Gemini', summary: true },
-    { label: 'Claude/GPT', value: 84, color: '#d97757', group: 'Claude/GPT', summary: true }
+    { label: 'Claude', value: 84, color: '#d97757', group: 'Claude', summary: true }
   ]);
   assert.equal(list[3].icon.paths[0].fill, '#4b8be8');
   assert.equal(list[3].details.title, 'Antigravity · Trial/Free 잔량');
   assert.equal(list[3].details.accounts, 3);
   assert.deepEqual(list[3].details.rows, [
     { label: 'Gemini', value: 90, color: '#4b8be8', group: 'Gemini', summary: true },
-    { label: 'Claude/GPT', value: 18, color: 'warn', group: 'Claude/GPT', summary: true }
+    { label: 'Claude', value: 18, color: 'warn', group: 'Claude', summary: true }
   ]);
 
   const en = await boot(async () => snap, { httpToken: 'k', language: 'en' });
   assert.equal(en.calls.at(-1).gauges[2].details.title, 'Antigravity · AI Ultra remaining');
   assert.equal(en.calls.at(-1).gauges[3].details.title, 'Antigravity · Trial/Free remaining');
+});
+
+test('bundled worker renders Gemini-only Trial/Free pools as single-ring without Claude row', async () => {
+  const snap = {
+    configured: true,
+    snapshot_complete: true,
+    availability: [
+      { key: 'claude', remaining_percent: 80, accounts: 1 },
+      { key: 'antigravity_gemini', label: 'AGY (AI Ultra) · Gemini', remaining_percent: 96, accounts: 1, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 96 }] },
+      { key: 'antigravity_claude', label: 'AGY (AI Ultra) · Claude', remaining_percent: 84, accounts: 1, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 84 }] },
+      { key: 'antigravity_pool_trial_gemini', label: 'AGY (AI Pro Trial) · Gemini', remaining_percent: 72, accounts: 1, tiers: [{ tier: 'pro', label: 'AI Pro Trial', remaining_percent: 72 }] },
+      { key: 'antigravity_lite_gemini', label: 'AGY (Free) · Gemini', remaining_percent: 55, accounts: 1, tiers: [{ tier: 'free', label: 'Free', remaining_percent: 55 }] }
+    ],
+    accounts: [
+      { provider: 'claude', status: 'known', windows: [] },
+      { provider: 'antigravity', model_tier: 'full', claude_supported: true, status: 'known', windows: [] },
+      { provider: 'antigravity', model_tier: 'full', claude_supported: false, status: 'known', windows: [] },
+      { provider: 'antigravity', model_tier: 'lite', claude_supported: false, status: 'known', windows: [] }
+    ]
+  };
+  const ko = await boot(async () => snap, { httpToken: 'k', language: 'ko' });
+  const list = ko.calls.at(-1).gauges;
+  assert.deepEqual(list.map(g => [g.id, g.label, g.rings.length]), [
+    ['claude', 'Claude', 1],
+    ['antigravity', 'Antigravity · AI Ultra', 2],
+    ['antigravity_pool_trial', 'Antigravity · AI Pro Trial', 1],
+    ['antigravity_lite', 'Antigravity · Free', 1]
+  ]);
+  assert.deepEqual(list[2].details.rows, [
+    { label: 'Gemini', value: 72, color: '#8b7cf6', group: 'Gemini', summary: true }
+  ]);
+  assert.deepEqual(list[3].details.rows, [
+    { label: 'Gemini', value: 55, color: '#4b8be8', group: 'Gemini', summary: true }
+  ]);
+  assert.equal(list[2].hint, '');
+  assert.equal(list[3].hint, '');
 });
 
 test('bundled worker forwards dual-window (5h + 7d) availability into popover rows', async () => {

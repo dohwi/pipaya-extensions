@@ -34,6 +34,7 @@ function rows(list, color, group, groupAccounts = null) {
 
 export function gaugeData(gauge, error, fetchedAt = null) {
   const isAntigravity = gauge.brand === 'antigravity' || gauge.brand === 'antigravity_full' || gauge.brand === 'antigravity_lite' || gauge.brand === 'antigravity_4' || gauge.brand === 'antigravity_3_8';
+  const hasInner = isAntigravity && (gauge.innerRemainingPercent !== undefined || Array.isArray(gauge.innerRows));
   const outerColor = gauge.brand === 'antigravity' ? COLORS.gemini : COLORS[gauge.brand];
   const ring = (value, color, label, shortVal = null, weeklyVal = null) => {
     const out = { value, color: tone(value, color), label };
@@ -51,21 +52,21 @@ export function gaugeData(gauge, error, fetchedAt = null) {
     : t('remainingOf', { name: `${gauge.label} · Gemini` });
   const innerRingLabel = isPrimaryAg
     ? t('remainingOf', { name: 'Claude via Antigravity' })
-    : t('remainingOf', { name: `${gauge.label} · Claude/GPT` });
+    : t('remainingOf', { name: `${gauge.label} · Claude` });
   const rings = isAntigravity
     ? [
         ring(gauge.remainingPercent, outerColor, outerRingLabel, gauge.shortPercent ?? null, gauge.weeklyPercent ?? null),
-        ring(gauge.innerRemainingPercent ?? null, COLORS.claude, innerRingLabel, gauge.innerShortPercent ?? null, gauge.innerWeeklyPercent ?? null)
+        ...(hasInner ? [ring(gauge.innerRemainingPercent ?? null, COLORS.claude, innerRingLabel, gauge.innerShortPercent ?? null, gauge.innerWeeklyPercent ?? null)] : [])
       ]
     : [ring(gauge.remainingPercent, COLORS[gauge.brand], t('remainingOf', { name: gauge.label }), gauge.shortPercent ?? null, gauge.weeklyPercent ?? null)];
-  const showGroupAccounts = isAntigravity
+  const showGroupAccounts = hasInner
     && Number.isInteger(gauge.outerAccounts) && gauge.outerAccounts > 0
     && Number.isInteger(gauge.innerAccounts) && gauge.innerAccounts > 0
     && gauge.outerAccounts !== gauge.innerAccounts;
   let detailRows = isAntigravity
     ? [
         ...rows(gauge.rows, outerColor, 'Gemini', showGroupAccounts ? gauge.outerAccounts : null),
-        ...rows(gauge.innerRows, COLORS.claude, 'Claude/GPT', showGroupAccounts ? gauge.innerAccounts : null)
+        ...(hasInner ? rows(gauge.innerRows, COLORS.claude, 'Claude', showGroupAccounts ? gauge.innerAccounts : null) : [])
       ]
     : rows(gauge.rows, COLORS[gauge.brand]);
   if (!detailRows.length) detailRows = [{ label: t('noQuotaInfo'), value: null }];

@@ -34,7 +34,8 @@
 	};
 
 	// Each entry in gauge.rings maps to one vertical bar column underneath the brand logo:
-	// 1 column for single-family providers (Claude/GPT/Gemini), 2 side-by-side columns for Antigravity (left=Gemini, right=Claude/GPT).
+	// 1 column for single-family providers (Claude/GPT/Gemini) and Gemini-only Antigravity pools,
+	// 2 side-by-side columns for Claude-capable Antigravity pools (left=Gemini, right=Claude).
 	// Within each column, top bar = 5h and bottom bar = 7d when both windows are reported; single bar otherwise.
 	const columns = $derived(gauge.rings.map((ring) => {
 		const m = meter(ring);

@@ -18,7 +18,7 @@
 
 - 데스크톱에서는 pipaya 상단 바에 공급자별 원형 게이지를 하나씩 표시하고(**Claude**, **GPT(Codex)**, **Antigravity**), 모바일(`≤600px`)에서는 사이드바 상단(로고 바로 아래)에 한 줄로 표시합니다. 직접 연결한 Gemini 계정이 있으면 Gemini 게이지도 따로 나옵니다.
 - 링은 CLIProxyAPI 서버가 계산한 **전체 잔량(%)** 입니다. 토큰이나 비용 추정치가 아닙니다.
-- **Antigravity**는 이중 링입니다. 바깥 링은 Gemini, 안쪽 링은 Claude/GPT입니다.
+- **Antigravity**는 Claude를 지원하는 유료 풀에서는 Gemini와 Claude 두 열로, Claude 미지원 Trial/Free 풀에서는 Gemini 단일 열로 표시됩니다.
 - **가지고 있는 공급자만 표시합니다.** GPT 계정이 없으면 GPT 게이지는 나타나지 않습니다.
 - 링 색상: 20% 초과는 공급자 고유 색, 20% 이하는 황색, 5% 이하는 적색입니다.
 - 게이지에 마우스를 올리거나 포커스하면 티어 가중 전체 잔량, 티어별 잔량(서버 제공 시), 측정한 지 얼마나 지났는지 보입니다.
@@ -52,7 +52,7 @@
 ## 사용법
 
 - **게이지 읽기**: 링이 찰수록 잔량이 많이 남은 것입니다. 회색이거나 비어 있으면 값을 알 수 없다는 뜻입니다.
-- **자세히 보기**: 게이지에 마우스를 올리거나 키보드로 포커스하면 잔량과 `N초 전 업데이트됨`이 보입니다. Antigravity는 Gemini와 Claude/GPT 두 막대를 보여 줍니다.
+- **자세히 보기**: 게이지에 마우스를 올리거나 키보드로 포커스하면 잔량과 `N초 전 업데이트됨`이 보입니다. Antigravity는 Gemini와 Claude 두 막대를 보여 줍니다(Claude 미지원 풀은 Gemini만 표시).
 - **오래된 값**: 서버에 연결하지 못하면 마지막 값을 유지하고 팝오버에 그 사실을 표시합니다. 연결이 돌아오면 저절로 회복됩니다.
 - **즉시 갱신**: 에이전트가 턴을 끝내면 갱신됩니다. 수동 새로고침 버튼은 없습니다.
 
@@ -91,7 +91,7 @@
 공급자 → CLIProxyAPI + quota-monitor 플러그인 ──GET(관리 키)──▶ 이 확장 ──▶ pipaya 상단 바
 ```
 
-플러그인이 모든 계정을 측정해 티어 가중 잔량(`availability`: `claude`, `codex`, `antigravity_gemini`, `antigravity_claude`, 전체 모델 풀과 모델 제한 Trial/Free 풀 혼재 시 `antigravity_lite_gemini` / `antigravity_lite_claude` 및 선택 필드 `tiers`; 구버전 `antigravity_4_*` / `antigravity_3_8_*` 분리 키도 하위 호환 지원)을 집계합니다. 확장은 Antigravity 풀의 공식 플랜 이름(`Antigravity · AI Ultra`, `Antigravity · AI Pro Trial`, `Antigravity · Free`, 혼합 시 `Antigravity · Trial/Free`)으로 타이틀을 표시하며 서버 값을 다시 계산하지 않고 링과 팝오버 행에 그대로 매핑합니다.
+플러그인이 모든 계정을 측정해 티어 가중 잔량(`availability`: `claude`, `codex`, `antigravity_gemini`, `antigravity_claude`, 전체 모델 풀과 모델 제한 Trial/Free 풀 혼재 시 `antigravity_lite_gemini`(구버전 서버의 `antigravity_lite_claude` 포함) 및 선택 필드 `tiers`; 구버전 `antigravity_4_*` / `antigravity_3_8_*` 분리 키도 하위 호환 지원)을 집계합니다. 확장은 Antigravity 풀의 공식 플랜 이름(`Antigravity · AI Ultra`, `Antigravity · AI Pro Trial`, `Antigravity · Free`, 혼합 시 `Antigravity · Trial/Free`)으로 타이틀을 표시하며 서버 값을 다시 계산하지 않고 링과 팝오버 행에 그대로 매핑합니다.
 
 ## 개발
 

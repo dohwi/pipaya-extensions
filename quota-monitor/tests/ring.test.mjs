@@ -70,7 +70,7 @@ test('Ring.svelte evaluates without ReferenceError across unknown, dual-window, 
       },
       {
         key: 'antigravity_claude',
-        label: 'AGY (AI Ultra/AI Pro (15)) · Claude/GPT',
+        label: 'AGY (AI Ultra/AI Pro (15)) · Claude',
         remaining_percent: 100,
         short_remaining_percent: 100,
         weekly_remaining_percent: 100,
@@ -86,7 +86,7 @@ test('Ring.svelte evaluates without ReferenceError across unknown, dual-window, 
       },
       {
         key: 'antigravity_pool_deadbeef_claude',
-        label: 'AGY (AI Ultra/AI Pro (12)) · Claude/GPT',
+        label: 'AGY (AI Ultra/AI Pro (12)) · Claude',
         remaining_percent: 80,
         short_remaining_percent: 85,
         weekly_remaining_percent: 80,
@@ -110,7 +110,34 @@ test('Ring.svelte evaluates without ReferenceError across unknown, dual-window, 
   assert.equal(rAg.rows[0].groupAccountsText, '4계정');
   assert.equal(rAg.rows[2].groupAccountsText, '2계정');
 
-  // 3) English locale
+  // 3) Single-ring Gemini-only Antigravity Trial pool evaluates with 1 column and Gemini-only popover rows
+  const trialSnap = gaugesFromSnapshot({
+    configured: true,
+    snapshot_complete: true,
+    accounts: [{ provider: 'antigravity', model_tier: 'full', claude_supported: false, status: 'known', windows: [] }],
+    availability: [
+      {
+        key: 'antigravity_pool_trial_gemini',
+        label: 'AGY (AI Pro Trial) · Gemini',
+        remaining_percent: 82,
+        short_remaining_percent: 90,
+        weekly_remaining_percent: 82,
+        accounts: 1,
+        tiers: [{ tier: 'pro', label: 'AI Pro Trial', remaining_percent: 82 }]
+      }
+    ]
+  });
+  const trialView = gaugeData(trialSnap.gauges.find(g => g.id === 'antigravity_pool_trial'));
+  const rTrial = evaluateRing({ gauge: trialView, strings: s });
+  assert.equal(rTrial.columns.length, 1);
+  assert.equal(rTrial.multiCol, false);
+  assert.equal(rTrial.columns[0].dual, true);
+  assert.equal(rTrial.columns[0].text, '5시간 90% / 주간 82%');
+  assert.equal(rTrial.rows.length, 2);
+  assert.equal(rTrial.rows[0].heading, 'Gemini');
+  assert.doesNotMatch(rTrial.description, /Claude/);
+
+  // 4) English locale
   setLanguage('en');
   const rEn = evaluateRing({ gauge: claudeView, strings: strings() });
   assert.equal(rEn.columns[0].text, '5h 17% / 7d 76%');
