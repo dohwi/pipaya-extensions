@@ -66,7 +66,22 @@ function refresh() {
       if (response.status < 200 || response.status >= 300) throw new Error(t('serverError', { status: response.status }));
       const snapshot = response.body;
       delay = pollDelay(snapshot, settings);
-      model = { ...gaugesFromSnapshot(snapshot), fetchedAt: Date.now() };
+      const fetchedAt = Date.now();
+      const next = gaugesFromSnapshot(snapshot);
+      // Anchor fresh gauges that lacked an upstream observed_at to this fetch's
+      // timestamp so retained values never inherit a later poll's fetchedAt.
+      for (const g of next.gauges) {
+        const hasOuter = (typeof g.remainingPercent === 'number' && Number.isFinite(g.remainingPercent))
+          || (typeof g.shortPercent === 'number' && Number.isFinite(g.shortPercent))
+          || (typeof g.weeklyPercent === 'number' && Number.isFinite(g.weeklyPercent));
+        const hasInner = (typeof g.innerRemainingPercent === 'number' && Number.isFinite(g.innerRemainingPercent))
+          || (typeof g.innerShortPercent === 'number' && Number.isFinite(g.innerShortPercent))
+          || (typeof g.innerWeeklyPercent === 'number' && Number.isFinite(g.innerWeeklyPercent));
+        if (hasOuter && g._outerUpdatedAt == null) g._outerUpdatedAt = fetchedAt;
+        if (hasInner && g._innerUpdatedAt == null) g._innerUpdatedAt = fetchedAt;
+        if ((hasOuter || hasInner) && g.updatedAt == null) g.updatedAt = fetchedAt;
+      }
+      model = { ...next, gauges: mergeWithPrevious(model.gauges, next.gauges, missingTierCounts), fetchedAt };
       await render();
       failures = 0;
     } catch (error) {

@@ -521,3 +521,87 @@ test('bundled worker forwards dual-window (5h + 7d) availability into popover ro
     { label: '주간', value: 5, color: 'danger', window: 'weekly' }
   ]);
 });
+
+test('bundled worker wires mergeWithPrevious with preserved updatedAt, stale hint, and bounded expiry across transient omissions', async () => {
+  let reads = 0;
+  let now = 50000;
+  const calls = [], scheduled = [], handlers = {};
+  class FakeDate extends Date { static now() { return now; } }
+  const sdk = {
+    settings: { get: async () => ({ httpToken: 'test-key', language: 'ko' }) },
+    context: { get: async () => ({ language: 'ko' }) },
+    components: { setData: async data => calls.push(JSON.parse(JSON.stringify(data))) },
+    http: {
+      requestJson: async () => {
+        reads += 1;
+        if (reads === 1) {
+          return {
+            status: 200,
+            body: {
+              configured: true,
+              snapshot_complete: true,
+              availability: [
+                { key: 'codex', label: 'GPT', remaining_percent: 60, short_remaining_percent: 80, weekly_remaining_percent: 60, accounts: 2 }
+              ],
+              accounts: [
+                { provider: 'codex', status: 'known', observed_at: '2026-12-02T10:00:00Z', windows: [] }
+              ]
+            }
+          };
+        }
+        // Transient snapshot where codex availability temporarily dropped (observed_at advanced to 10:02).
+        return {
+          status: 200,
+          body: {
+            configured: true,
+            snapshot_complete: true,
+            availability: [],
+            accounts: [
+              { provider: 'codex', status: 'known', observed_at: '2026-12-02T10:02:00Z', windows: [] }
+            ]
+          }
+        };
+      }
+    },
+    events: { on: async handler => { handlers.event = handler; } }
+  };
+  const context = vm.createContext({ sdk, console, Date: FakeDate, setTimeout: (fn, ms) => { scheduled.push({ fn, ms }); return scheduled.length; }, clearTimeout() {} });
+  await vm.runInContext(`(async () => { ${pkg.code}\n })()`, context);
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+
+  const t0 = Date.parse('2026-12-02T10:00:00Z');
+  const gpt1 = calls.at(-1).gauges.find(g => g.id === 'gpt');
+  assert.equal(gpt1.rings[0].value, 60);
+  assert.equal(gpt1.rings[0].short, 80);
+  assert.equal(gpt1.rings[0].weekly, 60);
+  assert.equal(gpt1.details.accounts, 2);
+  assert.equal(gpt1.details.updatedAt, t0);
+
+  // Miss 1: retains last-good values, preserves original t0 updatedAt, and marks hint stale.
+  now += 3000;
+  scheduled.at(-1).fn();
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+
+  const gpt2 = calls.at(-1).gauges.find(g => g.id === 'gpt');
+  assert.equal(reads, 2);
+  assert.equal(gpt2.rings[0].value, 60, 'retains last-good GPT remaining across transient omission');
+  assert.equal(gpt2.rings[0].short, 80, 'retains last-good 5h window');
+  assert.equal(gpt2.rings[0].weekly, 60, 'retains last-good 7d window');
+  assert.equal(gpt2.details.accounts, 2, 'retains last-good account count');
+  assert.equal(gpt2.details.updatedAt, t0, 'must preserve original reading updatedAt rather than advancing to T1');
+  assert.equal(gpt2.hint, '이전 관측값', 'retained value must communicate stale observation');
+
+  // Miss 2: still retained.
+  now += 3000;
+  scheduled.at(-1).fn();
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  assert.equal(calls.at(-1).gauges.find(g => g.id === 'gpt').rings[0].value, 60);
+
+  // Miss 3 (TIER_MISS_LIMIT): expires instead of holding stale data indefinitely.
+  now += 3000;
+  scheduled.at(-1).fn();
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  const gpt4 = calls.at(-1).gauges.find(g => g.id === 'gpt');
+  assert.equal(gpt4.rings[0].value, null, 'bounded retention must expire after 3 consecutive misses');
+  assert.equal(gpt4.stale, true);
+});

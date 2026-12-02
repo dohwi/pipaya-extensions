@@ -1006,3 +1006,256 @@ test('v0.9.6: self AI Ultra + non-self AI Ultra (Gemini-only) + AI Pro Trial coe
   assert.equal(gaugeData(standaloneFamilyUltra).rings.length, 1);
   assert.equal('innerRemainingPercent' in standaloneFamilyUltra, false);
 });
+
+test('single codex_pool_* or claude_pool_* entry resolves availability and mergeWithPrevious enforces pool isolation, authoritative removal, and hint recomputation', () => {
+  const t0 = '2026-12-02T10:00:00Z';
+  const t1 = '2026-12-02T10:05:00Z';
+
+  // 1. Single codex_pool_* / claude_pool_* without bare key resolves properly and retains label/updatedAt/stale hint on transient drop.
+  const singlePool = gaugesFromSnapshot(snapshot([
+    account('codex', [], { observed_at: t0 }),
+    account('claude', [], { observed_at: t0 })
+  ], [
+    { key: 'claude_pool_a1b2', label: 'Claude · Max', remaining_percent: 72, short_remaining_percent: 85, weekly_remaining_percent: 72, accounts: 1, tiers: [{ tier: 'max', label: 'Max', remaining_percent: 72 }] },
+    { key: 'codex_pool_dead-beef', label: 'GPT · Pro 200', remaining_percent: 64, short_remaining_percent: 90, weekly_remaining_percent: 64, accounts: 2, tiers: [{ tier: 'pro_200', label: 'Pro 200', remaining_percent: 64 }] }
+  ]));
+  const claude = singlePool.gauges.find(g => g.id === 'claude');
+  const gpt = singlePool.gauges.find(g => g.id === 'gpt');
+  assert.equal(claude.remainingPercent, 72);
+  assert.equal(claude.label, 'Claude · Max');
+  assert.equal(gpt.remainingPercent, 64);
+  assert.equal(gpt.shortPercent, 90);
+  assert.equal(gpt.weeklyPercent, 64);
+  assert.equal(gpt.label, 'GPT · Pro 200');
+  assert.equal(gpt.accounts, 2);
+
+  const transient = gaugesFromSnapshot(snapshot([account('codex', [], { observed_at: t1 })], []));
+  const misses = {};
+  const merged = mergeWithPrevious(singlePool.gauges, transient.gauges, misses);
+  const recoveredGpt = merged.find(g => g.id === 'gpt');
+  assert.equal(recoveredGpt.remainingPercent, 64);
+  assert.equal(recoveredGpt.shortPercent, 90);
+  assert.equal(recoveredGpt.weeklyPercent, 64);
+  assert.equal(recoveredGpt.label, 'GPT · Pro 200', 'preserves pool label across transient omission');
+  assert.equal(recoveredGpt.singleTier, 'Pro 200', 'preserves singleTier across transient omission');
+  assert.equal(recoveredGpt.updatedAt, Date.parse(t0), 'preserves original t0 timestamp');
+  assert.equal(recoveredGpt.hint, '이전 관측값');
+
+  // 2. Authoritative removal: Claude had 2 active accounts (75%), then complete snapshot has 0 active Claude accounts -> clears immediately.
+  const prevClaude = gaugesFromSnapshot(snapshot([
+    account('claude', [], { observed_at: t0 }),
+    account('claude', [], { observed_at: t0 })
+  ], [
+    { key: 'claude', remaining_percent: 75, accounts: 2 }
+  ])).gauges;
+  const removedClaude = gaugesFromSnapshot(snapshot([
+    account('claude', [], { operational: { disabled: true }, observed_at: t1 })
+  ], [])).gauges;
+  const afterRemoval = mergeWithPrevious(prevClaude, removedClaude, {});
+  assert.equal(afterRemoval.find(g => g.id === 'claude').remainingPercent, null, 'authoritative removal must clear immediately');
+  assert.equal(afterRemoval.find(g => g.id === 'claude').accounts, undefined);
+
+  // 3. Real-server split pools (Pool 0 uses bare 'codex', Pool 1 uses 'codex_pool_*'):
+  const realTwoCodex = gaugesFromSnapshot(snapshot([
+    account('codex', [], { account_key: 'acc-pro', observed_at: t0 }),
+    account('codex', [], { account_key: 'acc-plus', observed_at: t0 })
+  ], [
+    { key: 'codex', label: 'GPT · Pro 200', remaining_percent: 90, accounts: 1 },
+    { key: 'codex_pool_bbbb2222', label: 'GPT · Plus', remaining_percent: 10, accounts: 1 }
+  ])).gauges;
+
+  // 3a. Pool 0 stays online while Pool 1 transiently omits (same accounts) -> Pool 1 is held, NOT dropped by unifiedBack.
+  const pool1Blip = gaugesFromSnapshot(snapshot([
+    account('codex', [], { account_key: 'acc-pro', observed_at: t1 }),
+    account('codex', [], { account_key: 'acc-plus', observed_at: t1 })
+  ], [
+    { key: 'codex', label: 'GPT · Pro 200', remaining_percent: 88, accounts: 1 }
+  ])).gauges;
+  const heldPool1 = mergeWithPrevious(realTwoCodex, pool1Blip, {});
+  assert.deepEqual(heldPool1.filter(g => g.brand === 'gpt').map(g => g.id), ['gpt', 'codex_pool_bbbb2222'], 'split Pool 0 bare codex key must not evict Pool 1 on miss 1');
+  assert.equal(heldPool1.find(g => g.id === 'codex_pool_bbbb2222').remainingPercent, 10);
+
+  // 3b. Split collapses to unified { key: 'codex', label: 'GPT', remaining_percent: null } after Pro 200 removed -> never leaks Pro 200 90%.
+  const collapsedUnified = gaugesFromSnapshot(snapshot([
+    account('codex', [], { account_key: 'acc-plus', observed_at: t1 })
+  ], [
+    { key: 'codex', label: 'GPT', remaining_percent: null, accounts: 1 }
+  ])).gauges;
+  const afterCollapse = mergeWithPrevious(realTwoCodex, collapsedUnified, {});
+  assert.deepEqual(afterCollapse.filter(g => g.brand === 'gpt').map(g => g.id), ['gpt']);
+  assert.equal(afterCollapse.find(g => g.id === 'gpt').remainingPercent, null, 'unified collapse must never leak deleted split Pool 0 reading');
+
+  // 3c. Pool A deleted leaving [B only, availability: []] complete snapshot -> clears Pro 90% AND drops sticky Plus.
+  const onlyBEmpty = gaugesFromSnapshot(snapshot([
+    account('codex', [], { account_key: 'acc-plus', observed_at: t1 })
+  ], [])).gauges;
+  const afterDeleteA = mergeWithPrevious(realTwoCodex, onlyBEmpty, {});
+  assert.deepEqual(afterDeleteA.filter(g => g.brand === 'gpt').map(g => g.id), ['gpt'], 'deleted pool A membership change must drop sticky pool B too');
+  assert.equal(afterDeleteA.find(g => g.id === 'gpt').remainingPercent, null, 'must not retain deleted Pro 90% onto remaining Plus account');
+
+  // 3d. Single account A replaced by single account B (same count 1 -> 1, availability: []) -> must not attach A 90% to B.
+  const singleA = gaugesFromSnapshot(snapshot([
+    account('codex', [], { account_key: 'acc-a', observed_at: t0 })
+  ], [{ key: 'codex', label: 'GPT', remaining_percent: 90, accounts: 1 }])).gauges;
+  const singleBEmpty = gaugesFromSnapshot(snapshot([
+    account('codex', [], { account_key: 'acc-b', observed_at: t1 })
+  ], [])).gauges;
+  assert.equal(mergeWithPrevious(singleA, singleBEmpty, {}).find(g => g.id === 'gpt').remainingPercent, null, 'account swap A -> B must invalidate retained reading');
+
+  // 3e. Reverse transition: unified GPT 75% (2 accounts) -> split GPT · Pro null (1) + GPT · Plus 32% (1)
+  //     must NEVER attach unified 75% onto the newly split Pro pool.
+  const unifiedBeforeSplit = gaugesFromSnapshot(snapshot([
+    account('codex', [], { account_key: 'acc-pro', observed_at: t0 }),
+    account('codex', [], { account_key: 'acc-plus', observed_at: t0 })
+  ], [
+    { key: 'codex', label: 'GPT', remaining_percent: 75, accounts: 2 }
+  ])).gauges;
+  const firstSplitProNull = gaugesFromSnapshot(snapshot([
+    account('codex', [], { account_key: 'acc-pro', observed_at: t1 }),
+    account('codex', [], { account_key: 'acc-plus', observed_at: t1 })
+  ], [
+    { key: 'codex', label: 'GPT · Pro', remaining_percent: null, accounts: 1 },
+    { key: 'codex_pool_bbbb2222', label: 'GPT · Plus', remaining_percent: 32, accounts: 1 }
+  ])).gauges;
+  const afterSplit = mergeWithPrevious(unifiedBeforeSplit, firstSplitProNull, {});
+  assert.equal(afterSplit.find(g => g.id === 'gpt').remainingPercent, null, 'unified 75% must never leak into newly split Pro pool');
+  assert.equal(afterSplit.find(g => g.id === 'codex_pool_bbbb2222').remainingPercent, 32);
+
+  // 3f. Same-hash member swap [A, B] -> [A, C] where B (98%) is replaced by C (null) with identical
+  //     catalog hash and account count 1 -> C must stay null, never inheriting deleted B's 98%.
+  const splitAB = gaugesFromSnapshot(snapshot([
+    account('codex', [], { account_key: 'acc-a', observed_at: t0 }),
+    account('codex', [], { account_key: 'acc-b', observed_at: t0 })
+  ], [
+    { key: 'codex', label: 'GPT · Pro', remaining_percent: 50, accounts: 1 },
+    { key: 'codex_pool_samehash', label: 'GPT · Plus', remaining_percent: 98, accounts: 1 }
+  ])).gauges;
+  const splitACNull = gaugesFromSnapshot(snapshot([
+    account('codex', [], { account_key: 'acc-a', observed_at: t1 }),
+    account('codex', [], { account_key: 'acc-c', observed_at: t1 })
+  ], [
+    { key: 'codex', label: 'GPT · Pro', remaining_percent: 50, accounts: 1 },
+    { key: 'codex_pool_samehash', label: 'GPT · Plus', remaining_percent: null, accounts: 1 }
+  ])).gauges;
+  const afterMemberSwap = mergeWithPrevious(splitAB, splitACNull, {});
+  assert.equal(afterMemberSwap.find(g => g.id === 'codex_pool_samehash').remainingPercent, null, 'same-hash swap B -> C must never attach deleted B 98% to C');
+
+  // 3g. Symmetric Pool 0 retention: [bare Pro 90, hashed Plus 10] -> same members [hashed Plus 10 only]
+  //     retains Pool 0 at id='gpt' and keeps Pool 1 at id='codex_pool_bbbb2222' across brief omission (expires on miss 3).
+  const pool0Blip = gaugesFromSnapshot(snapshot([
+    account('codex', [], { account_key: 'acc-pro', observed_at: t1 }),
+    account('codex', [], { account_key: 'acc-plus', observed_at: t1 })
+  ], [
+    { key: 'codex_pool_bbbb2222', label: 'GPT · Plus', remaining_percent: 10, accounts: 1 }
+  ])).gauges;
+  const pool0Misses = {};
+  const heldPool0 = mergeWithPrevious(realTwoCodex, pool0Blip, pool0Misses);
+  assert.deepEqual(heldPool0.filter(g => g.brand === 'gpt').map(g => g.id), ['gpt', 'codex_pool_bbbb2222'], 'missing Pool 0 held symmetrically');
+  assert.equal(heldPool0.find(g => g.id === 'gpt').remainingPercent, 90);
+  assert.equal(heldPool0.find(g => g.id === 'codex_pool_bbbb2222').remainingPercent, 10);
+  const heldPool0Miss2 = mergeWithPrevious(heldPool0, pool0Blip, pool0Misses);
+  assert.equal(heldPool0Miss2.filter(g => g.brand === 'gpt').length, 2);
+  const droppedPool0Miss3 = mergeWithPrevious(heldPool0Miss2, pool0Blip, pool0Misses);
+  assert.deepEqual(droppedPool0Miss3.filter(g => g.brand === 'gpt').map(g => g.id), ['gpt'], 'held Pool 0 expires on miss 3');
+  assert.equal(droppedPool0Miss3.find(g => g.id === 'gpt').remainingPercent, 10);
+
+  // Alternating omission forms ([Plus only] -> [] -> [Plus only]) share one miss counter per pool key
+  // and must expire Pool 0 strictly on miss 3 (not drift past TIER_MISS_LIMIT).
+  const altMisses = {};
+  const altEmpty = gaugesFromSnapshot(snapshot([
+    account('codex', [], { account_key: 'acc-pro', observed_at: t1 }),
+    account('codex', [], { account_key: 'acc-plus', observed_at: t1 })
+  ], [])).gauges;
+  const alt1 = mergeWithPrevious(realTwoCodex, pool0Blip, altMisses);
+  assert.equal(alt1.find(g => g.id === 'gpt').remainingPercent, 90, 'miss 1 ([Plus only]) holds Pro 90');
+  const alt2 = mergeWithPrevious(alt1, altEmpty, altMisses);
+  assert.equal(alt2.find(g => g.id === 'gpt').remainingPercent, 90, 'miss 2 ([]) holds Pro 90');
+  const alt3 = mergeWithPrevious(alt2, pool0Blip, altMisses);
+  assert.deepEqual(alt3.filter(g => g.brand === 'gpt').map(g => g.id), ['gpt'], 'miss 3 ([Plus only]) expires Pro 90');
+  assert.equal(alt3.find(g => g.id === 'gpt').remainingPercent, 10);
+
+  // Alternating omission for hashed Pool 1 ([A only] -> [A, B(null)] -> [A only] AND reverse)
+  // shares one miss counter (val:codex_pool_bbbb2222) and expires B strictly on miss 3.
+  const pool1AltMisses = {};
+  const pool1NullBoth = gaugesFromSnapshot(snapshot([
+    account('codex', [], { account_key: 'acc-pro', observed_at: t1 }),
+    account('codex', [], { account_key: 'acc-plus', observed_at: t1 })
+  ], [
+    { key: 'codex', label: 'GPT · Pro 200', remaining_percent: 88, accounts: 1 },
+    { key: 'codex_pool_bbbb2222', label: 'GPT · Plus', remaining_percent: null, accounts: 1 }
+  ])).gauges;
+  const p1Alt1 = mergeWithPrevious(realTwoCodex, pool1Blip, pool1AltMisses);
+  assert.equal(p1Alt1.find(g => g.id === 'codex_pool_bbbb2222').remainingPercent, 10, 'miss 1 ([A only]) holds Plus 10');
+  const p1Alt2 = mergeWithPrevious(p1Alt1, pool1NullBoth, pool1AltMisses);
+  assert.equal(p1Alt2.find(g => g.id === 'codex_pool_bbbb2222').remainingPercent, 10, 'miss 2 ([A, B(null)]) holds Plus 10');
+  const p1Alt3 = mergeWithPrevious(p1Alt2, pool1Blip, pool1AltMisses);
+  assert.deepEqual(p1Alt3.filter(g => g.brand === 'gpt').map(g => g.id), ['gpt'], 'miss 3 ([A only]) drops Plus');
+  const pool1AltMisses2 = {};
+  const q1 = mergeWithPrevious(realTwoCodex, pool1NullBoth, pool1AltMisses2);
+  const q2 = mergeWithPrevious(q1, pool1Blip, pool1AltMisses2);
+  const q3 = mergeWithPrevious(q2, pool1NullBoth, pool1AltMisses2);
+  assert.equal(q3.find(g => g.id === 'codex_pool_bbbb2222').remainingPercent, null, 'miss 3 ([A, B(null)]) clears Plus to null');
+
+  // 3h. Same membership [acc-pro, acc-plus] with Pool B reporting null retains Pool B's own 10% (never Pool A 90%).
+  const sameMembersPoolBNull = gaugesFromSnapshot(snapshot([
+    account('codex', [], { account_key: 'acc-pro', observed_at: t1 }),
+    account('codex', [], { account_key: 'acc-plus', observed_at: t1 })
+  ], [
+    { key: 'codex_pool_bbbb2222', label: 'GPT · Plus', remaining_percent: null, accounts: 1 }
+  ])).gauges;
+  const isolated = mergeWithPrevious(realTwoCodex, sameMembersPoolBNull, {});
+  const poolBGauge = isolated.find(g => g.id === 'codex_pool_bbbb2222');
+  assert.equal(poolBGauge.label, 'GPT · Plus');
+  assert.equal(poolBGauge.remainingPercent, 10, 'pool B must retain its own 10%, never pool A 90%');
+
+  // Brand-new pool C with null must NOT inherit pool A 90%.
+  const onlyPoolCNull = gaugesFromSnapshot(snapshot([
+    account('codex', [], { account_key: 'acc-c', observed_at: t1 })
+  ], [
+    { key: 'codex_pool_cccc3333', label: 'GPT · Pool C', remaining_percent: null, accounts: 1 }
+  ])).gauges;
+  assert.equal(mergeWithPrevious(realTwoCodex, onlyPoolCNull, {}).find(g => g.id === 'gpt').remainingPercent, null, 'new pool C must not inherit pool A reading');
+
+  // Same 2 accounts with transient availability: [] holds both split tiles.
+  const emptyAvailSameMembers = gaugesFromSnapshot(snapshot([
+    account('codex', [], { account_key: 'acc-pro', observed_at: t1 }),
+    account('codex', [], { account_key: 'acc-plus', observed_at: t1 })
+  ], [])).gauges;
+  const heldSplit = mergeWithPrevious(realTwoCodex, emptyAvailSameMembers, {});
+  assert.deepEqual(heldSplit.filter(g => g.brand === 'gpt').map(g => g.id), ['gpt', 'codex_pool_bbbb2222']);
+
+  // 4. Antigravity partial retention recomputes hint cleanly AND transient availability: [] retains BOTH Gemini + Claude rings.
+  const agPrev = gaugesFromSnapshot(snapshot([
+    account('antigravity', [], { account_key: 'ag-1', model_tier: 'full', claude_supported: true, observed_at: t0 })
+  ], [
+    { key: 'antigravity_gemini', remaining_percent: 70, accounts: 1 },
+    { key: 'antigravity_claude', remaining_percent: 50, accounts: 1 }
+  ])).gauges;
+  const agPartial = gaugesFromSnapshot(snapshot([
+    account('antigravity', [], { account_key: 'ag-1', model_tier: 'full', claude_supported: true, observed_at: t1 })
+  ], [
+    { key: 'antigravity_gemini', remaining_percent: null, accounts: 1 },
+    { key: 'antigravity_claude', remaining_percent: 40, accounts: 1 }
+  ])).gauges;
+  const agMerged = mergeWithPrevious(agPrev, agPartial, {}).find(g => g.id === 'antigravity');
+  assert.equal(agMerged.remainingPercent, 70);
+  assert.equal(agMerged.innerRemainingPercent, 40);
+  assert.equal(agMerged.hint, 'Gemini: 이전 관측값', 'must recompute hint without stale Gemini unknown message');
+
+  const agEmptyAvail = gaugesFromSnapshot(snapshot([
+    account('antigravity', [], { account_key: 'ag-1', model_tier: 'full', claude_supported: true, observed_at: t1 })
+  ], [])).gauges;
+  const agBothRetained = mergeWithPrevious(agPrev, agEmptyAvail, {}).find(g => g.id === 'antigravity');
+  assert.equal(agBothRetained.remainingPercent, 70, 'retains Gemini ring on transient empty availability');
+  assert.equal(agBothRetained.innerRemainingPercent, 50, 'retains Claude inner ring on transient empty availability');
+  assert.equal(agBothRetained.hint, 'Gemini: 이전 관측값 · Claude: 이전 관측값');
+
+  // Explicit Gemini-only availability (no antigravity_claude) still drops Claude ring immediately.
+  const agGeminiOnly = gaugesFromSnapshot(snapshot([
+    account('antigravity', [], { account_key: 'ag-1', model_tier: 'full', claude_supported: false, observed_at: t1 })
+  ], [
+    { key: 'antigravity_gemini', remaining_percent: 70, accounts: 1 }
+  ])).gauges;
+  const agDroppedClaude = mergeWithPrevious(agPrev, agGeminiOnly, {}).find(g => g.id === 'antigravity');
+  assert.equal(agDroppedClaude.innerRemainingPercent, undefined, 'explicit Gemini-only entry drops Claude inner ring');
+});

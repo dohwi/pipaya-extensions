@@ -139,11 +139,36 @@ export function gaugesFromSnapshot(snapshot) {
     const { rows, tiers, singleTier } = tierRows(entry, remaining, restricted);
     const accountsCount = validCount(entry?.accounts);
     const entryLabel = typeof entry?.label === 'string' ? entry.label : '';
-    return { remaining, short, weekly, stale, updatedAt, hint, rows, tiers, singleTier, accounts: accountsCount, entryLabel };
+    const memberKeys = usable
+      .map(account => String(account?.account_key || account?.auth_index || account?.account || '').trim())
+      .filter(Boolean)
+      .sort();
+    const memberSig = memberKeys.length ? `${usable.length}:${memberKeys.join('\u001f')}` : '';
+    return {
+      remaining, short, weekly, stale, updatedAt, hint, rows, tiers, singleTier,
+      accounts: accountsCount, entryLabel, usableCount: usable.length, hasEntry: Boolean(entry), memberSig
+    };
   };
+  const snapshotComplete = snapshot.snapshot_complete !== false;
   const gauge = (id, label, brand, group, key = id, restricted = false) => {
     const summary = fleetSummary(key, group, restricted);
-    const out = { id, label, brand, remainingPercent: summary.remaining, hint: summary.hint, updatedAt: summary.updatedAt, rows: summary.rows, tiers: summary.tiers, entryLabel: summary.entryLabel, stale: snapshot.stale === true || summary.stale };
+    const out = {
+      id, label, brand,
+      remainingPercent: summary.remaining,
+      hint: summary.hint,
+      updatedAt: summary.updatedAt,
+      rows: summary.rows,
+      tiers: summary.tiers,
+      entryLabel: summary.entryLabel,
+      stale: snapshot.stale === true || summary.stale,
+      _poolKey: key,
+      _hasEntry: summary.hasEntry,
+      _usableCount: summary.usableCount,
+      _memberSig: summary.memberSig,
+      _snapshotComplete: snapshotComplete,
+      _outerHint: summary.hint,
+      _outerUpdatedAt: summary.updatedAt
+    };
     if (summary.short !== null) out.shortPercent = summary.short;
     if (summary.weekly !== null) out.weeklyPercent = summary.weekly;
     if (summary.singleTier) out.singleTier = summary.singleTier;
@@ -160,23 +185,23 @@ export function gaugesFromSnapshot(snapshot) {
   // Dynamic model-set pools: when the server splits Claude or Codex because
   // accounts expose different model catalogs (e.g. Pro 200 vs Pro 100), emit
   // one tile per pool in server order; when catalogs align, stay unified.
-  const claudePools = availability.filter(item => item?.key === 'claude' || /^claude_pool_[a-z0-9]+$/.test(String(item?.key || '')));
+  const claudePools = availability.filter(item => item?.key === 'claude' || /^claude_pool_[a-z0-9_-]+$/i.test(String(item?.key || '')));
   if (claudePools.length >= 2) {
     claudePools.forEach((entry, index) => {
       gauges.push(stripTiers(gauge(index === 0 ? 'claude' : entry.key, entry.label || 'Claude', 'claude', claude, entry.key)));
     });
   } else {
-    gauges.push(stripTiers(gauge('claude', claudePools[0]?.label || 'Claude', 'claude', claude)));
+    gauges.push(stripTiers(gauge('claude', claudePools[0]?.label || 'Claude', 'claude', claude, claudePools[0]?.key || 'claude')));
   }
 
-  const codexPools = availability.filter(item => item?.key === 'codex' || /^codex_pool_[a-z0-9]+$/.test(String(item?.key || '')));
+  const codexPools = availability.filter(item => item?.key === 'codex' || /^codex_pool_[a-z0-9_-]+$/i.test(String(item?.key || '')));
   if (gpt.length) {
     if (codexPools.length >= 2) {
       codexPools.forEach((entry, index) => {
         gauges.push(stripTiers(gauge(index === 0 ? 'gpt' : entry.key, entry.label || 'GPT', 'gpt', gpt, entry.key)));
       });
     } else {
-      gauges.push(stripTiers(gauge('gpt', codexPools[0]?.label || 'GPT', 'gpt', gpt, 'codex')));
+      gauges.push(stripTiers(gauge('gpt', codexPools[0]?.label || 'GPT', 'gpt', gpt, codexPools[0]?.key || 'codex')));
     }
   }
 
@@ -190,7 +215,7 @@ export function gaugesFromSnapshot(snapshot) {
   const dynamicAgPools = [];
   const seenAgPools = new Set();
   for (const item of availability) {
-    const m = /^(antigravity_pool_[a-z0-9]+)_(gemini|claude)$/.exec(String(item?.key || ''));
+    const m = /^(antigravity_pool_[a-z0-9_-]+)_(gemini|claude)$/i.exec(String(item?.key || ''));
     if (m && !seenAgPools.has(m[1])) {
       seenAgPools.add(m[1]);
       const tag = extractAgPoolTag(item?.label);
@@ -247,6 +272,10 @@ export function gaugesFromSnapshot(snapshot) {
       if (inner.weekly !== null) outer.innerWeeklyPercent = inner.weekly;
       outer.innerRows = inner.rows;
       outer.stale ||= inner.stale;
+      outer._innerHint = inner.hint;
+      outer._innerUpdatedAt = inner.updatedAt;
+      outer._usableCount = Math.max(outer._usableCount ?? 0, inner.usableCount ?? 0);
+      outer._hasEntry = outer._hasEntry || inner.hasEntry;
       outer.updatedAt = Math.max(outer.updatedAt ?? 0, inner.updatedAt ?? 0) || null;
       outer.hint = [outer.hint ? `Gemini: ${outer.hint}` : '', inner.hint ? `Claude: ${inner.hint}` : ''].filter(Boolean).join(' · ');
     }
@@ -345,70 +374,255 @@ export function pollDelay(snapshot, settings = {}) {
 
 const isFiniteNumber = value => typeof value === 'number' && Number.isFinite(value);
 const STICKY_TIER_IDS = ['antigravity_4', 'antigravity_3_8'];
-const isStickySplitAgId = id => STICKY_TIER_IDS.includes(id) || id === 'antigravity_lite' || String(id).startsWith('antigravity_pool_');
+const isStickySplitAgId = id => {
+  const low = String(id || '').toLowerCase();
+  return STICKY_TIER_IDS.includes(low) || low === 'antigravity_lite' || low.startsWith('antigravity_pool_');
+};
+const isStickyProviderPoolId = id => {
+  const low = String(id || '').toLowerCase();
+  return low.startsWith('codex_pool_') || low.startsWith('claude_pool_');
+};
 const TIER_MISS_LIMIT = 3;
 const GAUGE_ORDER = { claude: 0, gpt: 1, gemini: 2, antigravity_4: 3, antigravity_3_8: 4, antigravity: 5, antigravity_lite: 7 };
 const gaugeOrder = id => {
-  if (id in GAUGE_ORDER) return GAUGE_ORDER[id];
-  if (String(id).startsWith('claude_pool_')) return 0;
-  if (String(id).startsWith('codex_pool_')) return 1;
-  if (String(id).startsWith('antigravity_pool_')) return 6;
+  const low = String(id || '').toLowerCase();
+  if (low in GAUGE_ORDER) return GAUGE_ORDER[low];
+  if (low.startsWith('claude_pool_')) return 0.5;
+  if (low.startsWith('codex_pool_')) return 1.5;
+  if (low.startsWith('antigravity_pool_')) return 6;
   return 99;
 };
+const isDualAgGauge = g => g && g.innerRemainingPercent !== undefined;
+const isSplitPoolLabel = label => String(label || '').includes(' · ');
+const isBareProviderPoolKey = key => key === 'codex' || key === 'claude';
+const hasOuterReading = g => Boolean(g && (isFiniteNumber(g.remainingPercent) || isFiniteNumber(g.shortPercent) || isFiniteNumber(g.weeklyPercent)));
+const hasInnerReading = g => Boolean(g && (isFiniteNumber(g.innerRemainingPercent) || isFiniteNumber(g.innerShortPercent) || isFiniteNumber(g.innerWeeklyPercent)));
+const isAuthoritativeRemoval = (prev, next) =>
+  typeof prev?._usableCount === 'number' && prev._usableCount > 0 &&
+  typeof next?._usableCount === 'number' && next._usableCount === 0 &&
+  next?._snapshotComplete !== false;
+const isProviderMembershipChanged = (prev, next) => {
+  if (next?._snapshotComplete === false) return false;
+  if (typeof prev?._usableCount === 'number' && typeof next?._usableCount === 'number' &&
+      prev._usableCount > 0 && prev._usableCount !== next._usableCount) {
+    return true;
+  }
+  if (prev?._memberSig && next?._memberSig && prev._memberSig !== next._memberSig) {
+    return true;
+  }
+  return false;
+};
 
-// Keep the last known reading when a later snapshot returns null, and hold split Antigravity
-// tier gauges (AGY 4 / AGY 3.8) across brief transient omissions so they do not flicker.
+// Keep the last known reading across brief transient omissions (bounded by
+// TIER_MISS_LIMIT) while clearing immediately on authoritative account removal
+// or active account-set replacement, and matching by stable pool key so split
+// pools never cross-contaminate.
 export function mergeWithPrevious(previousGauges = [], nextGauges = [], missingCounts = {}) {
-  const prevById = new Map((Array.isArray(previousGauges) ? previousGauges : []).map(g => [g.id, g]));
-  const merged = (Array.isArray(nextGauges) ? nextGauges : []).map(next => {
+  const prevList = Array.isArray(previousGauges) ? previousGauges : [];
+  const nextList = Array.isArray(nextGauges) ? nextGauges : [];
+  const prevById = new Map(prevList.map(g => [g.id, g]));
+  const prevByPoolKey = new Map();
+  for (const g of prevList) {
+    if (g?._poolKey) prevByPoolKey.set(g._poolKey, g);
+  }
+  const canMatchPoolGauge = (prev, next) => {
+    if (!prev || !next) return false;
+    if (next._hasEntry === true && isBareProviderPoolKey(next._poolKey)) {
+      const prevSplit = isSplitPoolLabel(prev.label);
+      const nextSplit = isSplitPoolLabel(next.label);
+      // Reject both split->unified and unified->split mismatches, as well as
+      // differently labeled split Pool 0 transitions.
+      if (prevSplit !== nextSplit || (prevSplit && prev.label !== next.label)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const matchPrev = next => {
+    if (next?._poolKey && prevByPoolKey.has(next._poolKey)) {
+      const cand = prevByPoolKey.get(next._poolKey);
+      return canMatchPoolGauge(cand, next) ? cand : undefined;
+    }
+    const byId = prevById.get(next?.id);
+    if (!byId) return undefined;
+    if (next?._hasEntry === true && next?._poolKey && byId._poolKey && byId._poolKey !== next._poolKey) {
+      return undefined;
+    }
+    return canMatchPoolGauge(byId, next) ? byId : undefined;
+  };
+
+  const merged = nextList.map(next => {
     delete missingCounts[next.id];
-    const prev = prevById.get(next.id);
-    if (!prev) return next;
+    const prev = matchPrev(next);
+    const rKey = (prev && next._hasEntry === false && prev._poolKey ? prev._poolKey : next._poolKey) || next.id;
+    const valKey = `val:${rKey}`;
+    const innerKey = `inner:${rKey}`;
+    if (!prev) {
+      delete missingCounts[valKey];
+      delete missingCounts[innerKey];
+      return next;
+    }
+    if (isAuthoritativeRemoval(prev, next) || isProviderMembershipChanged(prev, next)) {
+      delete missingCounts[valKey];
+      delete missingCounts[innerKey];
+      return next;
+    }
+
     const out = { ...next };
-    const hasOuter = isFiniteNumber(out.remainingPercent) || isFiniteNumber(out.shortPercent) || isFiniteNumber(out.weeklyPercent);
-    const prevOuter = isFiniteNumber(prev.remainingPercent) || isFiniteNumber(prev.shortPercent) || isFiniteNumber(prev.weeklyPercent);
-    if (!hasOuter && prevOuter) {
-      out.remainingPercent = prev.remainingPercent;
-      if (isFiniteNumber(prev.shortPercent)) out.shortPercent = prev.shortPercent;
-      if (isFiniteNumber(prev.weeklyPercent)) out.weeklyPercent = prev.weeklyPercent;
-      out.rows = prev.rows;
-      if (!out.accounts && prev.accounts) out.accounts = prev.accounts;
-      if (!out.outerAccounts && prev.outerAccounts) out.outerAccounts = prev.outerAccounts;
-      if (!out.updatedAt && prev.updatedAt) out.updatedAt = prev.updatedAt;
+    const hasOuter = hasOuterReading(out);
+    const prevOuter = hasOuterReading(prev);
+    let outerRetained = false;
+    let outerUpdatedAt = out._outerUpdatedAt ?? out.updatedAt ?? null;
+    if (hasOuter) {
+      delete missingCounts[valKey];
+    } else if (prevOuter) {
+      const misses = (missingCounts[valKey] || 0) + 1;
+      if (misses < TIER_MISS_LIMIT) {
+        missingCounts[valKey] = misses;
+        outerRetained = true;
+        out.remainingPercent = prev.remainingPercent;
+        if (isFiniteNumber(prev.shortPercent)) out.shortPercent = prev.shortPercent;
+        if (isFiniteNumber(prev.weeklyPercent)) out.weeklyPercent = prev.weeklyPercent;
+        out.rows = prev.rows;
+        if (!out.accounts && prev.accounts) out.accounts = prev.accounts;
+        if (!out.outerAccounts && prev.outerAccounts) out.outerAccounts = prev.outerAccounts;
+        if (!out.singleTier && prev.singleTier) out.singleTier = prev.singleTier;
+        if (out._hasEntry === false && prev.label) {
+          out.label = prev.label;
+          if (prev._poolKey) out._poolKey = prev._poolKey;
+        }
+        outerUpdatedAt = prev._outerUpdatedAt ?? prev.updatedAt ?? null;
+        out.stale = true;
+      } else {
+        delete missingCounts[valKey];
+      }
     }
-    const hasInner = isFiniteNumber(out.innerRemainingPercent) || isFiniteNumber(out.innerShortPercent) || isFiniteNumber(out.innerWeeklyPercent);
-    const prevInner = isFiniteNumber(prev.innerRemainingPercent) || isFiniteNumber(prev.innerShortPercent) || isFiniteNumber(prev.innerWeeklyPercent);
-    if (out.innerRemainingPercent !== undefined && !hasInner && prevInner) {
-      out.innerRemainingPercent = prev.innerRemainingPercent;
-      if (isFiniteNumber(prev.innerShortPercent)) out.innerShortPercent = prev.innerShortPercent;
-      if (isFiniteNumber(prev.innerWeeklyPercent)) out.innerWeeklyPercent = prev.innerWeeklyPercent;
-      out.innerRows = prev.innerRows;
-      if (!out.innerAccounts && prev.innerAccounts) out.innerAccounts = prev.innerAccounts;
-      if (!out.accounts && prev.accounts) out.accounts = prev.accounts;
-      out.updatedAt = Math.max(out.updatedAt ?? 0, prev.updatedAt ?? 0) || null;
+
+    const dualAg = isDualAgGauge(out) || (isDualAgGauge(prev) && out._hasEntry === false);
+    const hasInner = hasInnerReading(out);
+    const prevInner = hasInnerReading(prev);
+    let innerRetained = false;
+    let innerUpdatedAt = out._innerUpdatedAt ?? out.updatedAt ?? null;
+    if (dualAg) {
+      if (hasInner) {
+        delete missingCounts[innerKey];
+      } else if (prevInner) {
+        const misses = (missingCounts[innerKey] || 0) + 1;
+        if (misses < TIER_MISS_LIMIT) {
+          missingCounts[innerKey] = misses;
+          innerRetained = true;
+          out.innerRemainingPercent = prev.innerRemainingPercent;
+          if (isFiniteNumber(prev.innerShortPercent)) out.innerShortPercent = prev.innerShortPercent;
+          if (isFiniteNumber(prev.innerWeeklyPercent)) out.innerWeeklyPercent = prev.innerWeeklyPercent;
+          out.innerRows = prev.innerRows;
+          if (!out.innerAccounts && prev.innerAccounts) out.innerAccounts = prev.innerAccounts;
+          if (!out.accounts && prev.accounts) out.accounts = prev.accounts;
+          innerUpdatedAt = prev._innerUpdatedAt ?? prev.updatedAt ?? null;
+          out.stale = true;
+        } else {
+          delete missingCounts[innerKey];
+        }
+      }
+    } else {
+      delete missingCounts[innerKey];
     }
+
+    if (dualAg && isDualAgGauge(out)) {
+      if (outerRetained || innerRetained) {
+        const finalOuterHint = outerRetained
+          ? t('staleObservation')
+          : (out._outerHint ?? (hasOuter ? '' : t('unknownRemaining')));
+        const finalInnerHint = innerRetained
+          ? t('staleObservation')
+          : (out._innerHint ?? (hasInner ? '' : t('unknownRemaining')));
+        out._outerHint = finalOuterHint;
+        out._innerHint = finalInnerHint;
+        out.hint = [finalOuterHint ? `Gemini: ${finalOuterHint}` : '', finalInnerHint ? `Claude: ${finalInnerHint}` : ''].filter(Boolean).join(' · ');
+        out._outerUpdatedAt = outerUpdatedAt;
+        out._innerUpdatedAt = innerUpdatedAt;
+        if (outerRetained && innerRetained) {
+          out.updatedAt = Math.max(outerUpdatedAt ?? 0, innerUpdatedAt ?? 0) || null;
+        } else if (outerRetained && !hasInner) {
+          out.updatedAt = outerUpdatedAt;
+        } else if (innerRetained && !hasOuter) {
+          out.updatedAt = innerUpdatedAt;
+        } else {
+          out.updatedAt = Math.max(outerUpdatedAt ?? 0, innerUpdatedAt ?? 0) || null;
+        }
+      }
+    } else if (outerRetained) {
+      out._outerHint = t('staleObservation');
+      out.hint = t('staleObservation');
+      out._outerUpdatedAt = outerUpdatedAt;
+      out.updatedAt = outerUpdatedAt;
+    }
+
     return out;
   });
+
   const nextIds = new Set(merged.map(g => g.id));
+  const nextPoolKeys = new Set(merged.map(g => g._poolKey).filter(Boolean));
   const hasSplitAgInNext = [...nextIds].some(isStickySplitAgId);
   const unifiedOnly = nextIds.has('antigravity') && !hasSplitAgInNext;
-  const stickyIds = new Set([...STICKY_TIER_IDS, ...[...prevById.keys()].filter(isStickySplitAgId)]);
+  const agUsableInNext = merged.some(g => (g.brand === 'antigravity' || String(g.brand || '').startsWith('antigravity_')) && g._usableCount > 0);
+  const snapshotAllComplete = nextList.length > 0 && nextList.every(g => g._snapshotComplete !== false);
+
+  const isStickySplitPrimaryPool = g =>
+    g && (g.id === 'gpt' || g.id === 'claude') && isBareProviderPoolKey(g._poolKey) && isSplitPoolLabel(g.label);
+  const stickyIds = new Set([
+    ...STICKY_TIER_IDS,
+    ...prevList.filter(g => isStickySplitAgId(g.id) || isStickyProviderPoolId(g.id) || isStickySplitPrimaryPool(g)).map(g => g.id)
+  ]);
   for (const id of stickyIds) {
-    if (nextIds.has(id) || unifiedOnly) {
-      delete missingCounts[id];
-      continue;
-    }
     const prev = prevById.get(id);
     if (!prev) {
       delete missingCounts[id];
       continue;
     }
-    const misses = (missingCounts[id] || 0) + 1;
+    const splitPrimary = isStickySplitPrimaryPool(prev);
+    const providerPool = isStickyProviderPoolId(id) || splitPrimary;
+    const missKey = providerPool ? `val:${prev._poolKey || id}` : id;
+    if (prev._poolKey && nextPoolKeys.has(prev._poolKey)) {
+      if (!providerPool) delete missingCounts[missKey];
+      continue;
+    }
+    if (!splitPrimary && nextIds.has(id)) {
+      if (!providerPool) delete missingCounts[missKey];
+      continue;
+    }
+    if (isStickySplitAgId(id)) {
+      const agRemoved = prev._usableCount > 0 && !agUsableInNext && snapshotAllComplete;
+      if (unifiedOnly || agRemoved) {
+        delete missingCounts[missKey];
+        continue;
+      }
+    } else if (providerPool) {
+      const primaryId = prev.brand === 'gpt' ? 'gpt' : 'claude';
+      const primaryNext = merged.find(g => g.id === primaryId);
+      const providerRemoved = !primaryNext || isAuthoritativeRemoval(prev, primaryNext);
+      const membershipChanged = primaryNext && isProviderMembershipChanged(prev, primaryNext);
+      const unifiedBack = primaryNext && primaryNext._hasEntry === true &&
+        isBareProviderPoolKey(primaryNext._poolKey) && !isSplitPoolLabel(primaryNext.label);
+      if (providerRemoved || membershipChanged || unifiedBack) {
+        delete missingCounts[missKey];
+        continue;
+      }
+    }
+    const misses = (missingCounts[missKey] || 0) + 1;
     if (misses < TIER_MISS_LIMIT) {
-      missingCounts[id] = misses;
-      merged.push(prev);
+      missingCounts[missKey] = misses;
+      const held = { ...prev, stale: true, hint: isDualAgGauge(prev) ? `Gemini: ${t('staleObservation')} · Claude: ${t('staleObservation')}` : t('staleObservation') };
+      if (splitPrimary && nextIds.has(id)) {
+        // Pool 1 temporarily shifted into primary id ('gpt'/'claude'); move it
+        // back to its own _poolKey so held Pool 0 keeps primary slot symmetrically.
+        const idx = merged.findIndex(g => g.id === id);
+        if (idx !== -1 && merged[idx]._poolKey && merged[idx]._poolKey !== id) {
+          merged[idx] = { ...merged[idx], id: merged[idx]._poolKey };
+        }
+      }
+      merged.push(held);
     } else {
-      delete missingCounts[id];
+      delete missingCounts[missKey];
     }
   }
   merged.sort((a, b) => gaugeOrder(a.id) - gaugeOrder(b.id));
