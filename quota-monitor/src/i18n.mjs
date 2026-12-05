@@ -28,7 +28,11 @@ const MESSAGES = {
     sec: '{n}초 전',
     min: '{n}분 전',
     hour: '{n}시간 전',
-    day: '{n}일 전'
+    day: '{n}일 전',
+    acpSignedOut: '로그인 필요',
+    acpNoLimits: '한도 정보 없음',
+    acpReadFailed: '읽기 실패',
+    acpServerError: 'pipaya 서버가 CLI 계정 사용량에 오류를 반환했습니다 ({status})'
   },
   en: {
     itemLabel: 'AI quota',
@@ -57,7 +61,11 @@ const MESSAGES = {
     sec: '{n}s ago',
     min: '{n}m ago',
     hour: '{n}h ago',
-    day: '{n}d ago'
+    day: '{n}d ago',
+    acpSignedOut: 'Sign-in needed',
+    acpNoLimits: 'No limit info',
+    acpReadFailed: 'Read failed',
+    acpServerError: 'The pipaya server returned an error for CLI account usage ({status})'
   }
 };
 

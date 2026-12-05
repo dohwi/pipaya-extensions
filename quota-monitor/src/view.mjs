@@ -52,7 +52,7 @@ export function gaugeData(gauge, error, fetchedAt = null) {
     }
     return out;
   };
-  const isPrimaryAg = gauge.brand === 'antigravity' || gauge.brand === 'antigravity_full';
+  const isPrimaryAg = !gauge.acp && (gauge.brand === 'antigravity' || gauge.brand === 'antigravity_full');
   const outerRingLabel = isPrimaryAg
     ? t('remainingOf', { name: 'Gemini' })
     : t('remainingOf', { name: `${gauge.label} · Gemini` });
@@ -75,8 +75,16 @@ export function gaugeData(gauge, error, fetchedAt = null) {
         ...(hasInner ? rows(gauge.innerRows, COLORS.claude, 'Claude', showGroupAccounts ? gauge.innerAccounts : null) : [])
       ]
     : rows(gauge.rows, COLORS[gauge.brand]);
+  // pipaya's CLI accounts: rows are already grouped per account (and per pool), so keep their groups as they are.
+  if (gauge.acp) {
+    detailRows = (gauge.rows || []).map(row => {
+      const out = { label: row.label, value: row.value, color: tone(row.value, row.inner ? COLORS.claude : outerColor) };
+      if (row.group) out.group = row.group;
+      return out;
+    });
+  }
   if (!detailRows.length) detailRows = [{ label: t('noQuotaInfo'), value: null }];
-  const titleName = !isAntigravity && gauge.singleTier && !gauge.label.includes(' · ') ? `${gauge.label} · ${gauge.singleTier}` : gauge.label;
+  const titleName = gauge.acp ? gauge.label : !isAntigravity && gauge.singleTier && !gauge.label.includes(' · ') ? `${gauge.label} · ${gauge.singleTier}` : gauge.label;
   const title = t('remainingOf', { name: titleName });
   const details = { title: title.slice(0, 64), rows: detailRows.slice(0, 20) };
   if (Number.isInteger(gauge.accounts) && gauge.accounts > 0) details.accounts = gauge.accounts;

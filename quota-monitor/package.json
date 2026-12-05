@@ -1,7 +1,7 @@
 {
   "name": "pipaya-extension-quota-monitor",
-  "version": "0.10.2",
-  "description": "CLIProxyAPI 전용 확장으로, CLIProxyAPI 서버에 cliproxyapi-plugin-quota-monitor 플러그인을 함께 설치해야 작동합니다. Claude · GPT · Mistral · Antigravity의 5시간·주간 잔량과 계정 수를 2줄 미니 막대 타일과 팝오버로 표시합니다(데스크톱 상단 바, 모바일 사이드바 상단). Antigravity는 좌측 Gemini · 우측 Claude 잔량입니다(Claude 미지원 풀은 Gemini만 표시).",
+  "version": "0.11.0",
+  "description": "Claude · GPT · Mistral · Antigravity의 5시간·주간 잔량을 2줄 미니 막대 타일과 팝오버로 표시합니다(데스크톱 상단 바, 모바일 사이드바 상단). 두 가지 출처를 읽습니다: cliproxyapi-plugin-quota-monitor 플러그인을 설치한 CLIProxyAPI 서버(주소·관리 키를 넣은 경우), 그리고 pipaya 설정 → 에이전트 CLI에 로그인한 계정(Claude CLI · Codex CLI · AGY CLI 타일, 계정별 잔량). Antigravity는 좌측 Gemini · 우측 Claude 잔량입니다(Claude 미지원 풀은 Gemini만 표시).",
   "private": true,
   "type": "module",
   "scripts": {
@@ -19,8 +19,8 @@
   "pipaya": {
     "title": "Quota Monitor",
     "descriptions": {
-      "en": "Requires a CLIProxyAPI server with the cliproxyapi-plugin-quota-monitor plugin installed. Shows 5h/7d remaining quota and account counts for Claude, GPT, Mistral and Antigravity as stacked mini-bar tiles with a popover (header on desktop, top of sidebar on mobile). For Antigravity, left bars show Gemini and right bars show Claude (Gemini only on pools without Claude).",
-      "ko": "CLIProxyAPI 전용 확장으로, CLIProxyAPI 서버에 cliproxyapi-plugin-quota-monitor 플러그인을 함께 설치해야 작동합니다. Claude · GPT · Mistral · Antigravity의 5시간·주간 잔량과 계정 수를 2줄 미니 막대 타일과 팝오버로 표시합니다(데스크톱 상단 바, 모바일 사이드바 상단). Antigravity는 좌측 Gemini · 우측 Claude 잔량입니다(Claude 미지원 풀은 Gemini만 표시)."
+      "en": "Shows 5h/7d remaining quota for Claude, GPT, Mistral and Antigravity as stacked mini-bar tiles with a popover (header on desktop, top of sidebar on mobile). Reads two sources: a CLIProxyAPI server with the cliproxyapi-plugin-quota-monitor plugin (when its address and management key are set), and the accounts signed in under pipaya Settings → Agent CLIs (Claude CLI, Codex CLI and AGY CLI tiles, per account). For Antigravity, left bars show Gemini and right bars show Claude (Gemini only on pools without Claude).",
+      "ko": "Claude · GPT · Mistral · Antigravity의 5시간·주간 잔량을 2줄 미니 막대 타일과 팝오버로 표시합니다(데스크톱 상단 바, 모바일 사이드바 상단). 두 가지 출처를 읽습니다: cliproxyapi-plugin-quota-monitor 플러그인을 설치한 CLIProxyAPI 서버(주소·관리 키를 넣은 경우), 그리고 pipaya 설정 → 에이전트 CLI에 로그인한 계정(Claude CLI · Codex CLI · AGY CLI 타일, 계정별 잔량). Antigravity는 좌측 Gemini · 우측 Claude 잔량입니다(Claude 미지원 풀은 Gemini만 표시)."
     }
   }
 }
