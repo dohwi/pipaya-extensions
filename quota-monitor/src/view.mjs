@@ -80,6 +80,7 @@ export function gaugeData(gauge, error, fetchedAt = null) {
     detailRows = (gauge.rows || []).map(row => {
       const out = { label: row.label, value: row.value, color: tone(row.value, row.inner ? COLORS.claude : outerColor) };
       if (row.group) out.group = row.group;
+      if (row.caption) out.caption = String(row.caption).slice(0, 80);
       return out;
     });
   }

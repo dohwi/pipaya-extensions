@@ -58,7 +58,7 @@ The gauges appear in the header within a few seconds.
 ## Usage
 
 - **Read a gauge**: the fuller the ring, the more quota you have left. A grey or empty ring means the value is unknown.
-- **Details**: hover (or focus with the keyboard) a gauge to see the remaining percentage and `Updated N seconds ago`. Antigravity shows Gemini and Claude bars (or Gemini only on pools without Claude).
+- **Details**: hover (or focus with the keyboard) a gauge to see the remaining percentage, when each 5h/weekly window next resets (e.g. `resets in 2h 15m`, the soonest over the accounts) and `Updated N seconds ago`. Antigravity shows Gemini and Claude bars (or Gemini only on pools without Claude).
 - **Stale data**: if the server cannot be reached, the last value stays and the popover says so. It recovers by itself.
 - **Force a refresh**: finishing an agent turn triggers one. There is no manual button.
 
