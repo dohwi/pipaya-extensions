@@ -58,7 +58,7 @@ The gauges appear in the header within a few seconds.
 ## Usage
 
 - **Read a gauge**: the fuller the ring, the more quota you have left. A grey or empty ring means the value is unknown.
-- **Details**: hover (or focus with the keyboard) a gauge to see the remaining percentage, when each 5h/weekly window next resets (e.g. `resets in 2h 15m`, the soonest over the accounts) and `Updated N seconds ago`. Tiles with two or more accounts also list each account as text: its full name (masked on plugin versions before v0.9.12) with its own 5h/weekly remaining (each percentage green, amber at 20% or less, red at 5% or less) and reset times, lowest first; disabled accounts go last and anything past the popover's 20 rows collapses into `+N more accounts`. Antigravity shows Gemini and Claude bars (or Gemini only on pools without Claude).
+- **Details**: hover (or focus with the keyboard) a gauge to see the remaining percentage, when each 5h/weekly window next resets (e.g. `resets in 2h 15m`, the soonest over the accounts) and `Updated N seconds ago`. Tiles with two or more accounts also list each account as text: its full name (masked on plugin versions before v0.9.12) with its own 5h/weekly remaining (each percentage green above 50%, amber above 20%, red at 20% or less) and reset times, lowest first; disabled accounts go last and anything past the popover's 20 rows collapses into `+N more accounts`. Antigravity shows Gemini and Claude bars (or Gemini only on pools without Claude).
 - **Stale data**: if the server cannot be reached, the last value stays and the popover says so. It recovers by itself.
 - **Force a refresh**: finishing an agent turn triggers one. There is no manual button.
 
