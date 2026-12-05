@@ -468,7 +468,7 @@ export function accountRows(accounts, pools, now = Date.now()) {
         if (value === null) continue;
         values.push(value);
         const at = typeof w.reset_at === 'string' ? Date.parse(w.reset_at) : NaN;
-        const reset = value < 100 ? resetCaption(at, now) : undefined;
+        const reset = resetCaption(at, now);
         const prefix = pool && pools.length > 1 ? `${POOL_NAMES[pool]} ` : '';
         const part = { label: `${prefix}${t(kind === 'short' ? 'shortWindow' : 'weeklyWindow')}`, value };
         if (reset) part.reset = reset;
