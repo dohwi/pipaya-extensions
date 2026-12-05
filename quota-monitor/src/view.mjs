@@ -98,11 +98,11 @@ export function gaugeData(gauge, error, fetchedAt = null) {
       // Text only: a per-account bar next to the summary bars reads as another total.
       const out = { label: String(row.label).slice(0, 96), value: null, text: true, group };
       if (row.caption) out.caption = String(row.caption).slice(0, 200);
-      // Each window line colors its own percentage: green above 50%, amber above 20%, red at 20% or less.
+      // Same bands as the CLIProxyAPI quota-monitor dashboard (remainingTone): >=60 high, >=30 med, >=10 warn, else low.
       const lines = [];
       if (row.status) lines.push({ text: String(row.status).slice(0, 40) });
       for (const w of Array.isArray(row.windows) ? row.windows.slice(0, 4) : []) {
-        const line = { text: String(w.label).slice(0, 24), percent: `${Math.round(w.value)}%`, tone: w.value > 50 ? 'ok' : w.value > 20 ? 'warn' : 'danger' };
+        const line = { text: String(w.label).slice(0, 24), percent: `${Math.round(w.value)}%`, tone: w.value >= 60 ? 'high' : w.value >= 30 ? 'med' : w.value >= 10 ? 'warn' : 'low' };
         if (w.reset) line.reset = String(w.reset).slice(0, 40);
         lines.push(line);
       }
