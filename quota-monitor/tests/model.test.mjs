@@ -71,7 +71,7 @@ test('summary rows come from the server only; accounts are listed separately, lo
   assert.equal(view.gauges[0].remainingPercent, 40.1);
   assert.equal(view.gauges[1].remainingPercent, 67.5);
   assert.deepEqual(view.gauges[0].rows, [{ label: '잔량', value: 40.1 }]);
-  assert.deepEqual(view.gauges[0].accountRows, [
+  assert.deepEqual(view.gauges[0].accountRows.map(({ label, value, caption }) => ({ label, value, caption })), [
     { label: 'b***b@x.com', value: 0, caption: '5시간 100%\n주간 0%' },
     { label: 'a***a@x.com', value: 5, caption: '5시간 80%\n주간 5%' }
   ]);
@@ -1372,7 +1372,7 @@ test('accountRows: per-pool lines, limit_reached, disabled and stale last, falsy
     { account: '', status: 'error', stale: true, windows: [{ name: 'Gemini Models / Five Hour Limit Remaining', window_minutes: 300, used_percent: 0 }] },
     { account: 'ag4', status: 'known', windows: [{ name: 'weekly-opus', used_percent: 5 }] }
   ], ['gemini', 'other'], now);
-  assert.deepEqual(rows, [
+  assert.deepEqual(rows.map(({ label, value, caption }) => ({ label, value, caption })), [
     { label: 'ag1', value: 0, caption: 'Gemini 5시간 100%\nClaude 주간 0% · 1일 후 초기화' },
     { label: '계정 3', value: 100, caption: '이전 관측값\nGemini 5시간 100%' },
     { label: 'ag4', value: null, caption: '잔량 미확인' },
@@ -1418,4 +1418,18 @@ test('account rows prefer the unmasked account_name and strip control characters
     account('claude', [win('five-hour', 10)], { account_name: 'a@x.com' }), account('claude', [win('five-hour', 50)], { account_name: 'b@x.com' })
   ], [fleet('claude', 70)])).gauges[0], null);
   assert.deepEqual(node.details.rows.slice(1).map(r => [r.label, r.value, r.text, r.caption]), [['b@x.com', null, true, '5시간 50%'], ['a@x.com', null, true, '5시간 90%']]);
+});
+
+test('account window lines color each percentage by its own remaining', () => {
+  const now = Date.now();
+  const node = gaugeData(gaugesFromSnapshot(snapshot([
+    account('claude', [win('five-hour', 96), { name: 'weekly', used_percent: 85, reset_at: new Date(now + 3600000 - 1000).toISOString() }], { account_name: 'a@x.com' }),
+    account('claude', [win('five-hour', 10)], { account_name: 'b@x.com', status: 'error' }),
+    account('claude', [], { account_name: 'c@x.com', status: 'disabled' })
+  ], [fleet('claude', 70)])).gauges[0], null);
+  const [a, b, c] = node.details.rows.slice(1);
+  assert.deepEqual(a.lines, [{ text: '5시간', percent: '4%', tone: 'danger' }, { text: '주간', percent: '15%', tone: 'warn', reset: '1시간 후 초기화' }]);
+  assert.deepEqual(b.lines, [{ text: '이전 관측값' }, { text: '5시간', percent: '90%', tone: 'ok' }]);
+  assert.deepEqual(c.lines, [{ text: '비활성화됨' }]);
+  assert.equal(a.caption, '5시간 4%\n주간 15% · 1시간 후 초기화', 'plain caption stays for older hosts');
 });

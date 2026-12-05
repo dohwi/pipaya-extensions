@@ -98,6 +98,15 @@ export function gaugeData(gauge, error, fetchedAt = null) {
       // Text only: a per-account bar next to the summary bars reads as another total.
       const out = { label: String(row.label).slice(0, 96), value: null, text: true, group };
       if (row.caption) out.caption = String(row.caption).slice(0, 200);
+      // Each window line colors its own percentage: red at 5% or less, amber at 20% or less, green above.
+      const lines = [];
+      if (row.status) lines.push({ text: String(row.status).slice(0, 40) });
+      for (const w of Array.isArray(row.windows) ? row.windows.slice(0, 4) : []) {
+        const line = { text: String(w.label).slice(0, 24), percent: `${Math.round(w.value)}%`, tone: tone(w.value, 'ok') };
+        if (w.reset) line.reset = String(w.reset).slice(0, 40);
+        lines.push(line);
+      }
+      if (lines.length) out.lines = lines;
       detailRows.push(out);
     }
     const hidden = accounts.length - shown.length;

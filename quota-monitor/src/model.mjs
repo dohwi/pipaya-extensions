@@ -458,9 +458,9 @@ export function accountRows(accounts, pools, now = Date.now()) {
     const failed = account.status === 'error' || account.status === 'stale' || account.stale === true;
     const windows = Array.isArray(account.windows) ? account.windows : [];
     const lines = [];
+    const parts = [];
     const values = [];
     for (const pool of pools) {
-      const parts = [];
       for (const kind of ['short', 'weekly']) {
         const w = windows.find(x => mainWindowKind(x, pool) === kind);
         if (!w) continue;
@@ -470,9 +470,11 @@ export function accountRows(accounts, pools, now = Date.now()) {
         const at = typeof w.reset_at === 'string' ? Date.parse(w.reset_at) : NaN;
         const reset = value < 100 ? resetCaption(at, now) : undefined;
         const prefix = pool && pools.length > 1 ? `${POOL_NAMES[pool]} ` : '';
-        parts.push(`${prefix}${t(kind === 'short' ? 'shortWindow' : 'weeklyWindow')} ${Math.round(value)}%${reset ? ` · ${reset}` : ''}`);
+        const part = { label: `${prefix}${t(kind === 'short' ? 'shortWindow' : 'weeklyWindow')}`, value };
+        if (reset) part.reset = reset;
+        parts.push(part);
+        lines.push(`${part.label} ${Math.round(value)}%${reset ? ` · ${reset}` : ''}`);
       }
-      lines.push(...parts);
     }
     const status = disabled ? t('accountDisabled') : failed ? t('staleObservation') : '';
     if (status) lines.unshift(status);
@@ -480,7 +482,11 @@ export function accountRows(accounts, pools, now = Date.now()) {
     const name = String(account.account_name || account.account || '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
     const label = name.slice(0, 96) || t('accountN', { n: index + 1 });
     const value = disabled || !values.length ? null : Math.min(...values);
-    return { label, value, caption: lines.join('\n') || t('unknownRemaining'), rank: disabled ? 2 : value === null ? 1 : 0 };
+    // caption is the plain-text form; status + windows carry the same lines for the colored popover.
+    const out = { label, value, caption: lines.join('\n') || t('unknownRemaining'), rank: disabled ? 2 : value === null ? 1 : 0 };
+    if (status) out.status = status;
+    if (parts.length) out.windows = parts;
+    return out;
   });
   entries.sort((a, b) => a.rank - b.rank || (a.value ?? 0) - (b.value ?? 0) || a.label.localeCompare(b.label));
   return entries.map(({ rank, ...row }) => row);

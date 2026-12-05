@@ -81,6 +81,7 @@
 			summary,
 			note: row.note === true,
 			textOnly: row.text === true,
+			lines: Array.isArray(row.lines) ? row.lines : null,
 			valueTone: alertTone(m),
 			label: row.label,
 			caption: row.caption,
@@ -261,7 +262,11 @@
 						<div class="pop-note">{row.label}</div>
 					{:else if row.textOnly}
 						<div class="pop-account" title={row.label}>{row.label}</div>
-						{#if row.caption}<div class="pop-caption">{row.caption}</div>{/if}
+						{#if row.lines}
+							{#each row.lines as line}
+								<div class="pop-caption pop-wline">{line.text}{#if line.percent} <span class="pop-pct {NAMED.includes(line.tone) ? line.tone : ''}">{line.percent}</span>{/if}{#if line.reset} · {line.reset}{/if}</div>
+							{/each}
+						{:else if row.caption}<div class="pop-caption">{row.caption}</div>{/if}
 					{:else}
 					<div class="pop-line">
 						<span class="pop-label-wrap">
@@ -345,6 +350,12 @@
 	:global(.qm-pop .pop-fill.warn) { background: var(--warn); }
 	:global(.qm-pop .pop-fill.danger) { background: var(--danger); }
 	:global(.qm-pop .pop-caption) { margin-top: 2px; font-size: var(--fs-2xs); line-height: 16px; color: var(--text-dim); overflow-wrap: anywhere; white-space: pre-line; }
+	:global(.qm-pop .pop-wline) { margin-top: 0; }
+	:global(.qm-pop .pop-account + .pop-wline) { margin-top: 2px; }
+	:global(.qm-pop .pop-pct) { font-weight: 600; font-variant-numeric: tabular-nums; }
+	:global(.qm-pop .pop-pct.ok) { color: var(--ok); }
+	:global(.qm-pop .pop-pct.warn) { color: var(--warn); }
+	:global(.qm-pop .pop-pct.danger) { color: var(--danger); }
 	:global(.qm-pop .pop-account) { font-size: var(--fs-xs); line-height: 16px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
 	:global(.qm-pop .pop-note) { font-size: var(--fs-2xs); line-height: 16px; color: var(--text-faint); }
 </style>
