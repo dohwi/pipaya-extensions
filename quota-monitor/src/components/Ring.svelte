@@ -40,9 +40,9 @@
 	const columns = $derived(gauge.rings.map((ring) => {
 		const m = meter(ring);
 		const has = (v) => v !== null && v !== undefined;
-		// Two rows whenever either window is reported, so every tile has the same bar layout and height;
-		// a window the provider does not report is drawn as an empty track.
-		const dual = has(ring.short) || has(ring.weekly);
+		// Two rows only when both windows are reported; a lone window (e.g. weekly only) is one bar,
+		// vertically centered in the same 8px slot so tiles keep one height.
+		const dual = has(ring.short) && has(ring.weekly);
 		const top = dual ? meter({ value: ring.short, color: ring.shortColor ?? ring.color, max: ring.max }) : null;
 		const bottom = dual ? meter({ value: ring.weekly, color: ring.weeklyColor ?? ring.color, max: ring.max }) : null;
 		return {
@@ -286,8 +286,8 @@
 	.bars-wrap.multi .bar-col { width: 16px; }
 	.bar-track { width: 100%; height: 3px; border-radius: 1.5px; background: var(--border-strong); overflow: hidden; }
 	.bar-track.solo { height: 3px; border-radius: 1.5px; }
-	/* Single-value gauges keep the dual layout's height: one bar on the top row, an empty slot below. */
-	.bar-col.single { justify-content: flex-start; }
+	/* Single-value gauges keep the dual layout's height with their one bar centered between the two rows. */
+	.bar-col.single { justify-content: center; }
 	.bar-track.unknown { opacity: 0.45; }
 	.bar-fill { height: 100%; min-width: 2px; border-radius: inherit; background: var(--accent); transition: width var(--motion-normal) var(--ease-std); }
 	.bar-fill.ok { background: var(--ok); }

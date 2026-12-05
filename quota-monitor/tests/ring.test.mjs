@@ -195,3 +195,22 @@ test('Ring.svelte evaluates without ReferenceError across unknown, dual-window, 
   assert.equal(rEn.titleAccounts, '3 accts');
   setLanguage('ko');
 });
+
+test('a lone weekly window draws one centered bar, not an empty 5h row above it', () => {
+  setLanguage('ko');
+  const s = strings();
+  const view = gaugesFromSnapshot({
+    configured: true, snapshot_complete: true,
+    accounts: [{ provider: 'codex', status: 'known', windows: [] }],
+    availability: [{ key: 'codex', remaining_percent: 70, weekly_remaining_percent: 70 }]
+  });
+  const gpt = gaugeData(view.gauges.find(g => g.id === 'gpt'));
+  const [col] = evaluateRing({ gauge: gpt, strings: s }).columns;
+  assert.equal(col.dual, false);
+  assert.equal(col.value, 70);
+  assert.equal(col.text, '70%');
+  assert.match(ringSource, /\.bar-col\.single \{ justify-content: center; \}/);
+
+  const both = gaugeData({ id: 'claude', label: 'Claude', brand: 'claude', remainingPercent: 40, shortPercent: 40, weeklyPercent: 80 });
+  assert.equal(evaluateRing({ gauge: both, strings: s }).columns[0].dual, true);
+});
