@@ -1428,18 +1428,18 @@ test('account window lines color each percentage by its own remaining', () => {
     account('claude', [], { account_name: 'c@x.com', status: 'disabled' })
   ], [fleet('claude', 70)])).gauges[0], null);
   const [a, b, c] = node.details.rows.slice(1);
-  assert.deepEqual(a.lines, [{ text: '5시간', percent: '4%', tone: 'danger' }, { text: '주간', percent: '15%', tone: 'danger', reset: '1시간 후 초기화' }]);
-  assert.deepEqual(b.lines, [{ text: '이전 관측값' }, { text: '5시간', percent: '90%', tone: 'ok' }]);
+  assert.deepEqual(a.lines, [{ text: '5시간', percent: '4%', tone: 'low' }, { text: '주간', percent: '15%', tone: 'warn', reset: '1시간 후 초기화' }]);
+  assert.deepEqual(b.lines, [{ text: '이전 관측값' }, { text: '5시간', percent: '90%', tone: 'high' }]);
   assert.deepEqual(c.lines, [{ text: '비활성화됨' }]);
   assert.equal(a.caption, '5시간 4%\n주간 15% · 1시간 후 초기화', 'plain caption stays for older hosts');
 });
 
-test('account percentage tones: >50 green, >20 amber, <=20 red', () => {
-  const tones = [100, 51, 50, 45, 21, 20, 5, 0].map(left => {
+test('account percentage tones match the CLIProxyAPI dashboard: >=60 high, >=30 med, >=10 warn, else low', () => {
+  const tones = [100, 60, 59, 45, 30, 29, 10, 9, 0].map(left => {
     const node = gaugeData(gaugesFromSnapshot(snapshot([
       account('claude', [win('five-hour', 100 - left)], { account_name: 'a@x.com' }), account('claude', [win('five-hour', 0)], { account_name: 'b@x.com' })
     ], [fleet('claude', 50)])).gauges[0], null);
     return node.details.rows.find(r => r.label === 'a@x.com').lines[0].tone;
   });
-  assert.deepEqual(tones, ['ok', 'ok', 'warn', 'warn', 'warn', 'danger', 'danger', 'danger']);
+  assert.deepEqual(tones, ['high', 'high', 'med', 'med', 'med', 'warn', 'warn', 'low', 'low']);
 });

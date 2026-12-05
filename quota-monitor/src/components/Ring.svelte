@@ -8,6 +8,7 @@
 	let { gauge, strings, preferAbove = false } = $props();
 
 	const NAMED = ["accent", "ok", "warn", "danger"];
+	const PCT_TONES = ["high", "med", "warn", "low"];
 	const OPEN_DELAY = 80, CLOSE_DELAY = 120, MARGIN = 8, GAP = 6;
 	const fill = (text, params) => String(text ?? "").replace(/\{(\w+)\}/g, (m, k) => (k in params ? params[k] : m));
 
@@ -264,7 +265,7 @@
 						<div class="pop-account" title={row.label}>{row.label}</div>
 						{#if row.lines}
 							{#each row.lines as line}
-								<div class="pop-caption pop-wline">{line.percent ? `${line.text} ` : line.text}{#if line.percent}<span class="pop-pct {NAMED.includes(line.tone) ? line.tone : ''}">{line.percent}</span>{/if}{line.reset ? ` · ${line.reset}` : ""}</div>
+								<div class="pop-caption pop-wline">{line.percent ? `${line.text} ` : line.text}{#if line.percent}<span class="pop-pct {PCT_TONES.includes(line.tone) ? line.tone : ''}">{line.percent}</span>{/if}{line.reset ? ` · ${line.reset}` : ""}</div>
 							{/each}
 						{:else if row.caption}<div class="pop-caption">{row.caption}</div>{/if}
 					{:else}
@@ -353,9 +354,15 @@
 	:global(.qm-pop .pop-wline) { margin-top: 0; }
 	:global(.qm-pop .pop-account + .pop-wline) { margin-top: 2px; }
 	:global(.qm-pop .pop-pct) { font-weight: 600; font-variant-numeric: tabular-nums; }
-	:global(.qm-pop .pop-pct.ok) { color: var(--ok); }
-	:global(.qm-pop .pop-pct.warn) { color: var(--warn); }
-	:global(.qm-pop .pop-pct.danger) { color: var(--danger); }
+	/* The CLIProxyAPI quota-monitor dashboard's --pct-* colors, light then dark. */
+	:global(.qm-pop .pop-pct.high) { color: #047857; }
+	:global(.qm-pop .pop-pct.med) { color: #2563eb; }
+	:global(.qm-pop .pop-pct.warn) { color: #b45309; }
+	:global(.qm-pop .pop-pct.low) { color: #c81e1e; }
+	:global(:root[data-theme="dark"] .qm-pop .pop-pct.high) { color: #4cc9a0; }
+	:global(:root[data-theme="dark"] .qm-pop .pop-pct.med) { color: #7fb0ff; }
+	:global(:root[data-theme="dark"] .qm-pop .pop-pct.warn) { color: #e0a266; }
+	:global(:root[data-theme="dark"] .qm-pop .pop-pct.low) { color: #f08a8a; }
 	:global(.qm-pop .pop-account) { font-size: var(--fs-xs); line-height: 16px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
 	:global(.qm-pop .pop-note) { font-size: var(--fs-2xs); line-height: 16px; color: var(--text-faint); }
 </style>
