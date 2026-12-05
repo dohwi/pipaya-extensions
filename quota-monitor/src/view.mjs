@@ -9,6 +9,8 @@ function tone(value, color) {
   return value <= 5 ? 'danger' : value <= 20 ? 'warn' : color;
 }
 
+const MAX_ROWS = 20;
+
 function rows(list, color, group, groupAccounts = null) {
   const items = list || [];
   const hasWindowRows = items.some(row => Boolean(row.window));
@@ -85,9 +87,24 @@ export function gaugeData(gauge, error, fetchedAt = null) {
     });
   }
   if (!detailRows.length) detailRows = [{ label: t('noQuotaInfo'), value: null }];
+  detailRows = detailRows.slice(0, MAX_ROWS);
+  const accounts = Array.isArray(gauge.accountRows) ? gauge.accountRows : [];
+  if (accounts.length) {
+    // The popover takes 20 rows; accounts fill what the summary leaves, the rest collapse into one note.
+    const room = MAX_ROWS - detailRows.length;
+    const shown = accounts.length <= room ? accounts : accounts.slice(0, Math.max(0, room - 1));
+    const group = t('perAccount');
+    for (const row of shown) {
+      const out = { label: String(row.label).slice(0, 64), value: row.value ?? null, color: tone(row.value, outerColor), group };
+      if (row.caption) out.caption = String(row.caption).slice(0, 160);
+      detailRows.push(out);
+    }
+    const hidden = accounts.length - shown.length;
+    if (hidden > 0 && detailRows.length < MAX_ROWS) detailRows.push({ label: t('moreAccounts', { n: hidden }), value: null, note: true, group });
+  }
   const titleName = gauge.acp ? gauge.label : !isAntigravity && gauge.singleTier && !gauge.label.includes(' · ') ? `${gauge.label} · ${gauge.singleTier}` : gauge.label;
   const title = t('remainingOf', { name: titleName });
-  const details = { title: title.slice(0, 64), rows: detailRows.slice(0, 20) };
+  const details = { title: title.slice(0, 64), rows: detailRows.slice(0, MAX_ROWS) };
   if (Number.isInteger(gauge.accounts) && gauge.accounts > 0) details.accounts = gauge.accounts;
   const node = {
     id: gauge.id, label: gauge.label, rings,

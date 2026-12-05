@@ -123,7 +123,7 @@ test('the payload carries the strings the component shows, in the extension lang
   assert.equal(ko.calls.at(-1).strings.accountCount, '{n}계정');
 });
 
-test('hover shows only overall remaining with no plan counts, windows or reset labels', async () => {
+test('hover shows the overall remaining, then each account with its windows, never plan names', async () => {
   const run = await boot(async () => ({ configured: true, snapshot_complete: true,
     availability: [{ key: 'claude', remaining_percent: 74.6, accounts: 2 }, { key: 'codex', remaining_percent: 3, accounts: 1 }], accounts: [
     { provider: 'claude', plan_type: 'pro', status: 'known', windows: [{ name: 'five-hour', used_percent: 12, reset_at: new Date(Date.now() + 90 * 60000).toISOString() }, { name: 'weekly', used_percent: 83 }, { name: 'sonnet', used_percent: null }] },
@@ -131,9 +131,13 @@ test('hover shows only overall remaining with no plan counts, windows or reset l
     { provider: 'codex', plan_type: 'plus', status: 'known', windows: [{ name: 'primary', used_percent: 97 }] }
   ] }));
   const [claude, gpt] = run.calls.at(-1).gauges;
-  assert.deepEqual(claude.details.rows, [{ label: '잔량', value: 74.6, color: '#d97757' }]);
+  assert.deepEqual(claude.details.rows[0], { label: '잔량', value: 74.6, color: '#d97757' });
+  assert.deepEqual(claude.details.rows.slice(1).map(r => [r.label, r.value, r.group]), [['계정 1', 17, '계정별'], ['계정 2', 60, '계정별']]);
+  assert.match(claude.details.rows[1].caption, /^5시간 88% · 1시간 30분 후 초기화\n주간 17%$/);
+  assert.match(claude.details.rows[2].caption, /^5시간 60% · 45분 후 초기화$/);
+  assert.equal(gpt.details.rows.length, 1);
   assert.equal(gpt.details.rows[0].caption, undefined);
-  assert.doesNotMatch(JSON.stringify([claude, gpt]), /가용률|이용률|5시간|주간|sonnet|리셋|caption|집계 계정|최저|Pro|Plus|플랜/);
+  assert.doesNotMatch(JSON.stringify([claude, gpt]), /가용률|이용률|sonnet|집계 계정|최저|Pro|Plus|플랜/);
   assert.equal(gpt.details.rows[0].color, 'danger');
   assert.equal(gpt.details.rows[0].value, 3);
   assert.equal(claude.details.title, 'Claude 잔량');

@@ -79,6 +79,7 @@
 			countAria,
 			divider: newGroup && index > 0,
 			summary,
+			note: row.note === true,
 			valueTone: alertTone(m),
 			label: row.label,
 			caption: row.caption,
@@ -255,6 +256,9 @@
 					</div>
 				{/if}
 				<div class="pop-row" class:summary={row.summary} class:divider={row.divider && !row.heading}>
+					{#if row.note}
+						<div class="pop-note">{row.label}</div>
+					{:else}
 					<div class="pop-line">
 						<span class="pop-label-wrap">
 							<span class="pop-label" title={row.label}>{row.label}</span>
@@ -266,6 +270,7 @@
 						<span class="pop-value {row.valueTone}" class:unknown={!row.known}>{row.text}</span>
 					</div>
 					{#if row.caption}<div class="pop-caption">{row.caption}</div>{/if}
+					{/if}
 				</div>
 			{/each}
 		</div>
@@ -335,5 +340,6 @@
 	:global(.qm-pop .pop-fill.ok) { background: var(--ok); }
 	:global(.qm-pop .pop-fill.warn) { background: var(--warn); }
 	:global(.qm-pop .pop-fill.danger) { background: var(--danger); }
-	:global(.qm-pop .pop-caption) { margin-top: 2px; font-size: var(--fs-2xs); line-height: 16px; color: var(--text-dim); overflow-wrap: anywhere; }
+	:global(.qm-pop .pop-caption) { margin-top: 2px; font-size: var(--fs-2xs); line-height: 16px; color: var(--text-dim); overflow-wrap: anywhere; white-space: pre-line; }
+	:global(.qm-pop .pop-note) { font-size: var(--fs-2xs); line-height: 16px; color: var(--text-faint); }
 </style>
