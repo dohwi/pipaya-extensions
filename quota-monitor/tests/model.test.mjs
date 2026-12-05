@@ -1285,7 +1285,8 @@ test('Mistral gauge shows Vibe allowance and API budget with amounts, only when 
   assert.deepEqual([node.rings[0].short, node.rings[0].weekly, node.rings[0].shortLabel, node.rings[0].weeklyLabel], [88, 10, 'Vibe', 'API']);
   assert.equal(node.details.rows[1].caption, '$13.50 / $15 · 10일 후 초기화');
   assert.equal(node.details.rows[1].color, 'warn');
-  assert.ok(node.icon && node.icon.paths.length === 1);
+  // Official striped logo: one path per row, yellow at the top to red at the bottom.
+  assert.deepEqual(node.icon.paths.map(p => p.fill), ['#FFD800', '#FFAF00', '#FF8205', '#FA500F', '#E10500']);
   // Without an API budget window the Vibe value still drives a one-row reading.
   const vibeOnly = gaugesFromSnapshot(snapshot([account('mistral-vibe', [{ name: 'monthly', window_minutes: 43200, remaining_percent: 40 }])], [{ key: 'mistral', remaining_percent: 40, accounts: 1 }])).gauges.find(g => g.brand === 'mistral');
   assert.equal(vibeOnly.shortPercent, undefined);
