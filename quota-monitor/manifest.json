@@ -1,7 +1,7 @@
 {
   "id": "quota-monitor",
   "name": "Quota Monitor",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "sdkVersion": 1,
   "description": "Claude · GPT · Mistral · Antigravity의 5시간·주간 잔량을 2줄 미니 막대 타일과 팝오버로 표시합니다(데스크톱 상단 바, 모바일 사이드바 상단). 두 가지 출처를 읽습니다: cliproxyapi-plugin-quota-monitor 플러그인을 설치한 CLIProxyAPI 서버(주소·관리 키를 넣은 경우), 그리고 pipaya 설정 → 에이전트 CLI에 로그인한 계정(Claude CLI · Codex CLI · AGY CLI 타일, 계정별 잔량). Antigravity는 좌측 Gemini · 우측 Claude 잔량입니다(Claude 미지원 풀은 Gemini만 표시).",
   "permissions": [
