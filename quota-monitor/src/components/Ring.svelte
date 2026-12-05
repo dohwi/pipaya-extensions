@@ -264,7 +264,7 @@
 						<div class="pop-account" title={row.label}>{row.label}</div>
 						{#if row.lines}
 							{#each row.lines as line}
-								<div class="pop-caption pop-wline">{line.text}{#if line.percent} <span class="pop-pct {NAMED.includes(line.tone) ? line.tone : ''}">{line.percent}</span>{/if}{#if line.reset} · {line.reset}{/if}</div>
+								<div class="pop-caption pop-wline">{line.percent ? `${line.text} ` : line.text}{#if line.percent}<span class="pop-pct {NAMED.includes(line.tone) ? line.tone : ''}">{line.percent}</span>{/if}{line.reset ? ` · ${line.reset}` : ""}</div>
 							{/each}
 						{:else if row.caption}<div class="pop-caption">{row.caption}</div>{/if}
 					{:else}
