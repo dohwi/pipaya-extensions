@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { observedAt, providerName, gaugesFromSnapshot, pollDelay, mergeWithPrevious } from '../src/model.mjs';
+import { observedAt, providerName, gaugesFromSnapshot, pollDelay, mergeWithPrevious, resetCaption, gaugesFromAcp } from '../src/model.mjs';
 import { gaugeData } from '../src/view.mjs';
 const snapshot = (accounts, availability = []) => ({ configured: true, snapshot_complete: true, accounts, availability });
 const fleet = (key, remaining_percent) => ({ key, remaining_percent });
@@ -1291,4 +1291,63 @@ test('Mistral gauge shows Vibe allowance and API budget with amounts, only when 
   const vibeOnly = gaugesFromSnapshot(snapshot([account('mistral-vibe', [{ name: 'monthly', window_minutes: 43200, remaining_percent: 40 }])], [{ key: 'mistral', remaining_percent: 40, accounts: 1 }])).gauges.find(g => g.brand === 'mistral');
   assert.equal(vibeOnly.shortPercent, undefined);
   assert.deepEqual(vibeOnly.rows, [{ label: 'Vibe', value: 40, caption: undefined }]);
+});
+
+test('reset captions: soonest main-window reset per 5h/weekly row, all providers, model-scoped windows ignored', () => {
+  const now = Date.now();
+  const at = ms => new Date(now + ms).toISOString();
+  const H = 3600000, M = 60000;
+  const view = gaugesFromSnapshot(snapshot([
+    account('claude', [
+      { name: 'five-hour', window_minutes: 300, used_percent: 10, reset_at: at(3 * H + 20 * M - 1000) },
+      { name: 'weekly', window_minutes: 10080, used_percent: 10, reset_at: at(2 * 86400000 + 4 * H - 1000) },
+      { name: 'weekly-opus', window_minutes: 10080, used_percent: 10, reset_at: at(5 * M) }
+    ]),
+    account('claude', [{ name: 'five-hour', window_minutes: 300, used_percent: 10, reset_at: at(2 * H - 1000) }]),
+    account('claude', [{ name: 'five-hour', window_minutes: 300, used_percent: 10, reset_at: at(-H) }], { status: 'disabled' }),
+    account('codex', [{ name: 'primary', used_percent: 1, reset_at: at(12 * M - 1000) }, { name: 'secondary', used_percent: 1 }]),
+    account('antigravity', [
+      { name: 'Gemini Models / Five Hour Limit Remaining', window_minutes: 300, used_percent: 0, reset_at: at(H - 1000) },
+      { name: 'Claude and GPT models / Five Hour Limit Remaining', window_minutes: 300, used_percent: 0, reset_at: at(30 * M - 1000) },
+      { name: 'Claude and GPT models / Weekly Limit Remaining', window_minutes: 10080, used_percent: 100, reset_at: at(3 * 86400000 - 1000) }
+    ])
+  ], [
+    { key: 'claude', remaining_percent: 80, short_remaining_percent: 90, weekly_remaining_percent: 80 },
+    { key: 'codex', remaining_percent: 99, short_remaining_percent: 99, weekly_remaining_percent: 99 },
+    { key: 'antigravity_gemini', remaining_percent: 100, short_remaining_percent: 100 },
+    { key: 'antigravity_claude', remaining_percent: 0, short_remaining_percent: 100, weekly_remaining_percent: 0 }
+  ]));
+  const by = id => view.gauges.find(g => g.id === id);
+  assert.deepEqual(by('claude').rows.map(r => r.caption), ['2시간 후 초기화', '2일 4시간 후 초기화']);
+  assert.deepEqual(by('gpt').rows.map(r => r.caption), ['12분 후 초기화', undefined]);
+  const ag = by('antigravity');
+  assert.deepEqual(ag.rows.map(r => r.caption), ['1시간 후 초기화']);
+  assert.deepEqual(ag.innerRows.map(r => r.caption), ['30분 후 초기화', '3일 후 초기화']);
+  const node = gaugeData(ag, null);
+  assert.deepEqual(node.details.rows.map(r => r.caption), ['1시간 후 초기화', '30분 후 초기화', '3일 후 초기화']);
+});
+
+test('resetCaption formats days, hours and minutes and skips missing or past times', () => {
+  const now = 1_000_000_000_000;
+  assert.equal(resetCaption(undefined, now), undefined);
+  assert.equal(resetCaption(null, now), undefined);
+  assert.equal(resetCaption(0, now), undefined);
+  assert.equal(resetCaption(now, now), undefined);
+  assert.equal(resetCaption(NaN, now), undefined);
+  assert.equal(resetCaption(now + 1, now), '1분 후 초기화');
+  assert.equal(resetCaption(now + 59 * 60000, now), '59분 후 초기화');
+  assert.equal(resetCaption(now + 60 * 60000, now), '1시간 후 초기화');
+  assert.equal(resetCaption(now + 61 * 60000, now), '1시간 1분 후 초기화');
+  assert.equal(resetCaption(now + 86400000, now), '1일 후 초기화');
+  assert.equal(resetCaption(now + 86400000 + 3600000, now), '1일 1시간 후 초기화');
+});
+
+test('agent-CLI rows carry the reset time each window reports', () => {
+  const now = Date.now();
+  const [claude] = gaugesFromAcp({ quotas: [{ agent: 'claude', label: 'me', status: 'ok', windows: [
+    { id: 'five_hour', label: '5-hour', usedPercent: 20, windowMinutes: 300, resetsAt: now + 90 * 60000 - 1000 },
+    { id: 'seven_day', label: 'Weekly', usedPercent: 20, windowMinutes: 10080, resetsAt: null }
+  ] }] });
+  assert.deepEqual(claude.rows.map(r => r.caption), ['1시간 30분 후 초기화', undefined]);
+  assert.deepEqual(gaugeData(claude, null).details.rows.map(r => r.caption), ['1시간 30분 후 초기화', undefined]);
 });

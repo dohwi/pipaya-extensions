@@ -125,6 +125,7 @@ export function gaugesFromSnapshot(snapshot) {
   };
   const fleetSummary = (key, group, restricted = false) => {
     const entry = availability.find(item => item?.key === key);
+    const pool = /_gemini$/i.test(key) ? 'gemini' : /_claude$/i.test(key) ? 'other' : null;
     // The server owns fleet aggregation. Missing values never fall back to account windows.
     const remaining = validPercent(entry?.remaining_percent);
     const short = validPercent(entry?.short_remaining_percent);
@@ -138,6 +139,11 @@ export function gaugesFromSnapshot(snapshot) {
     const known = short !== null || weekly !== null || remaining !== null;
     const hint = [!known ? t('unknownRemaining') : '', stale ? t('staleObservation') : ''].filter(Boolean).join(' · ');
     const { rows, tiers, singleTier } = tierRows(entry, remaining, restricted);
+    const resets = soonestResets(usable, pool);
+    for (const row of rows) {
+      const caption = row.window ? resetCaption(resets[row.window]) : undefined;
+      if (caption) row.caption = caption;
+    }
     const accountsCount = validCount(entry?.accounts);
     const entryLabel = typeof entry?.label === 'string' ? entry.label : '';
     const memberKeys = usable
@@ -395,6 +401,51 @@ export function gaugesFromSnapshot(snapshot) {
     ));
   }
   return { label: t('title'), gauges };
+}
+
+// Main 5h / weekly windows only: model-scoped ones (weekly-opus, gpt-image-primary, ...) reset on their own clocks.
+// Antigravity window names carry their model pool as a "Gemini Models / ..." prefix.
+const MAIN_WINDOW_NAMES = {
+  'five-hour': 'short', '5h': 'short', primary: 'short', 'five hour limit remaining': 'short',
+  weekly: 'weekly', '7d': 'weekly', secondary: 'weekly', 'weekly limit remaining': 'weekly'
+};
+function mainWindowKind(w, pool) {
+  const parts = String(w?.name || '').split(' / ');
+  const base = parts.at(-1).toLowerCase().trim();
+  const byName = MAIN_WINDOW_NAMES[base];
+  if (!byName) return null;
+  if (pool && parts.length > 1) {
+    const isGemini = /gemini/i.test(parts[0]);
+    if ((pool === 'gemini') !== isGemini) return null;
+  }
+  const minutes = w.window_minutes;
+  if (minutes === 300) return 'short';
+  if (minutes === 10080) return 'weekly';
+  return byName;
+}
+
+// The next reset per window kind over the usable accounts: when the first piece of capacity comes back.
+function soonestResets(accounts, pool, now = Date.now()) {
+  const out = { short: null, weekly: null };
+  for (const account of accounts) {
+    for (const w of Array.isArray(account?.windows) ? account.windows : []) {
+      const kind = mainWindowKind(w, pool);
+      const at = typeof w?.reset_at === 'string' ? Date.parse(w.reset_at) : NaN;
+      if (!kind || !Number.isFinite(at) || at <= now) continue;
+      if (out[kind] === null || at < out[kind]) out[kind] = at;
+    }
+  }
+  return out;
+}
+
+// "2일 4시간 후 초기화" / "3시간 20분 후 초기화" / "12분 후 초기화"; nothing for a missing or past time.
+export function resetCaption(at, now = Date.now()) {
+  if (typeof at !== 'number' || !Number.isFinite(at) || at <= now) return undefined;
+  const minutes = Math.ceil((at - now) / 60000);
+  const d = Math.floor(minutes / 1440), h = Math.floor((minutes % 1440) / 60), m = minutes % 60;
+  if (d > 0) return t(h ? 'resetsInDaysHours' : 'resetsInDays', { n: d, h });
+  if (h > 0) return t(m ? 'resetsInHoursMinutes' : 'resetsInHours', { n: h, m });
+  return t('resetsInMinutes', { n: m });
 }
 
 function windowRemaining(w) {
@@ -760,7 +811,12 @@ export function gaugesFromAcp(body) {
         const group = pool ? `${name}${plan} · ${poolName(pool)}` : `${name}${plan}`;
         // shortest window first (5h, then weekly), as the CLIProxyAPI rows read
         const ordered = [...poolWindows].sort((a, b) => (a.windowMinutes ?? Infinity) - (b.windowMinutes ?? Infinity));
-        for (const w of ordered.slice(0, 8)) rows.push({ group, label: acpWindowName(w), value: acpLeft(w), inner: kind.agent === 'agy' && !isGeminiPool(pool) });
+        for (const w of ordered.slice(0, 8)) {
+          const row = { group, label: acpWindowName(w), value: acpLeft(w), inner: kind.agent === 'agy' && !isGeminiPool(pool) };
+          const caption = resetCaption(w.resetsAt);
+          if (caption) row.caption = caption;
+          rows.push(row);
+        }
       }
       const outerWindows = kind.agent === 'agy' ? windows.filter(w => isGeminiPool(w.group)) : windows.filter(w => !w.group);
       const main = mainWindows(outerWindows);
