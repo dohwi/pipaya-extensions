@@ -724,3 +724,12 @@ test('malformed CLI-usage bodies never throw or show made-up numbers', async () 
     if (claude) assert.equal(claude.rings[0].value, null);
   }
 });
+
+test('a weekly-only account fills the 7d row and leaves the 5h row an empty track', async () => {
+  const body = { quotas: [{ profileId: 'c', agent: 'claude', label: 'c', status: 'ok', checkedAt: 1, windows: [{ id: 'seven_day', label: 'Weekly', usedPercent: 25, windowMinutes: 10080, resetsAt: null }] }] };
+  const run = await bootAcp(async () => ({ status: 200, body }));
+  const ring = run.calls.at(-1).gauges.find(g => g.id === 'acp_claude').rings[0];
+  assert.equal(ring.short, null);
+  assert.equal(ring.weekly, 75);
+  assert.equal(ring.value, 75);
+});

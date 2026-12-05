@@ -781,14 +781,16 @@ export function gaugesFromAcp(body) {
       hint: '', rows: rows.slice(0, 20), accounts: accounts.length,
       updatedAt: updatedAt || null
     };
-    if (short !== null && weekly !== null) { gauge.shortPercent = short; gauge.weeklyPercent = weekly; }
+    if (short !== null) gauge.shortPercent = short;
+    if (weekly !== null) gauge.weeklyPercent = weekly;
     if (kind.agent === 'agy') {
       const innerShort = mean(inner.short);
       const innerWeekly = mean(inner.weekly);
       const innerLowest = [innerShort, innerWeekly].filter(v => v !== null);
       if (innerLowest.length || rows.some(r => r.inner)) {
         gauge.innerRemainingPercent = innerLowest.length ? Math.min(...innerLowest) : null;
-        if (innerShort !== null && innerWeekly !== null) { gauge.innerShortPercent = innerShort; gauge.innerWeeklyPercent = innerWeekly; }
+        if (innerShort !== null) gauge.innerShortPercent = innerShort;
+        if (innerWeekly !== null) gauge.innerWeeklyPercent = innerWeekly;
         gauge.innerRows = [];
       }
     }
