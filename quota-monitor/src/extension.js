@@ -25,6 +25,28 @@ let model = {
     { id: 'antigravity', label: 'Antigravity', brand: 'antigravity', remainingPercent: null }
   ]
 };
+// pipaya's own agent-CLI accounts, read from the pipaya server this extension runs on (permission `server-api`).
+// The server asks each account's CLI and caches the answer, so this poll costs no CLI run of its own.
+const ACP_PATH = '/acp/usage';
+let acpGauges = [];
+let acpMissing = false;
+let acpError = '';
+async function refreshAcp() {
+  if (acpMissing || typeof sdk.serverApi?.request !== 'function') return;
+  try {
+    const response = await sdk.serverApi.request('GET', ACP_PATH);
+    // An older pipaya server has no such route: stop asking until the extension restarts.
+    if (response.status === 404) { acpMissing = true; acpGauges = []; return; }
+    if (response.status < 200 || response.status >= 300) throw new Error(t('acpServerError', { status: response.status }));
+    acpGauges = gaugesFromAcp(response.body);
+    acpError = '';
+  } catch (error) {
+    // Keep the last accounts on screen, marked stale; never turn a failed read into 0%.
+    acpError = String(error?.message || t('cannotRead')).slice(0, 200);
+    acpGauges = acpGauges.map(gauge => ({ ...gauge, stale: true }));
+  }
+}
+let proxyError;
 let pending = null;
 let timer;
 let lastAttempt = 0;
@@ -33,7 +55,12 @@ let followUp = false;
 const missingTierCounts = {};
 
 function render(error) {
-  return sdk.components.setData({ label: t('itemLabel'), gauges: gaugesData(model, error), strings: strings() });
+  if (error !== undefined) proxyError = error;
+  // With CLI accounts on screen and no CLIProxyAPI key, the proxy gauges (and their "set the key" note) are left out.
+  const proxyUnset = acpGauges.length > 0 && !keyOf(settings);
+  const proxy = proxyUnset ? [] : gaugesData(model, proxyError);
+  const acp = acpGauges.map(gauge => gaugeData(gauge, gauge.stale ? acpError : '', gauge.updatedAt ?? null));
+  return sdk.components.setData({ label: t('itemLabel'), gauges: [...proxy, ...acp], strings: strings() });
 }
 
 function schedule(delay) {
@@ -55,6 +82,7 @@ function refresh() {
       // Re-read the (local, free) settings so a corrected key or interval applies without a reload.
       settings = await sdk.settings.get();
       setLanguage(settings?.language, languages());
+      await refreshAcp();
       const key = keyOf(settings);
       if (!key) throw Object.assign(new Error(t('needKey')), { authBlocked: true });
       if (key === rejectedKey) throw Object.assign(new Error(t('badKey')), { authBlocked: true });
@@ -82,7 +110,7 @@ function refresh() {
         if ((hasOuter || hasInner) && g.updatedAt == null) g.updatedAt = fetchedAt;
       }
       model = { ...next, gauges: mergeWithPrevious(model.gauges, next.gauges, missingTierCounts), fetchedAt };
-      await render();
+      await render('');
       failures = 0;
     } catch (error) {
       failures += 1;

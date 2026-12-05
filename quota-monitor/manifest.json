@@ -1,31 +1,30 @@
 {
   "id": "quota-monitor",
   "name": "Quota Monitor",
-  "version": "0.10.2",
+  "version": "0.11.0",
   "sdkVersion": 1,
-  "description": "CLIProxyAPI 전용 확장으로, CLIProxyAPI 서버에 cliproxyapi-plugin-quota-monitor 플러그인을 함께 설치해야 작동합니다. Claude · GPT · Mistral · Antigravity의 5시간·주간 잔량과 계정 수를 2줄 미니 막대 타일과 팝오버로 표시합니다(데스크톱 상단 바, 모바일 사이드바 상단). Antigravity는 좌측 Gemini · 우측 Claude 잔량입니다(Claude 미지원 풀은 Gemini만 표시).",
+  "description": "Claude · GPT · Mistral · Antigravity의 5시간·주간 잔량을 2줄 미니 막대 타일과 팝오버로 표시합니다(데스크톱 상단 바, 모바일 사이드바 상단). 두 가지 출처를 읽습니다: cliproxyapi-plugin-quota-monitor 플러그인을 설치한 CLIProxyAPI 서버(주소·관리 키를 넣은 경우), 그리고 pipaya 설정 → 에이전트 CLI에 로그인한 계정(Claude CLI · Codex CLI · AGY CLI 타일, 계정별 잔량). Antigravity는 좌측 Gemini · 우측 Claude 잔량입니다(Claude 미지원 풀은 Gemini만 표시).",
   "permissions": [
     "ui-components",
     "http-write",
     "events",
-    "context"
+    "context",
+    "server-api"
   ],
   "settings": [
     {
       "key": "httpOrigin",
       "type": "string",
       "label": "CLIProxyAPI 주소",
-      "description": "경로·계정 없이 origin만 입력",
+      "description": "CLIProxyAPI를 쓸 때만 입력. 경로·계정 없이 origin만",
       "placeholder": "http://localhost:8317",
-      "required": true,
       "format": "origin"
     },
     {
       "key": "httpToken",
       "type": "string",
       "label": "관리 키",
-      "description": "서버에 저장·공유되며 설정 내보내기에서는 제외됩니다.",
-      "required": true,
+      "description": "CLIProxyAPI를 쓸 때만 입력. 서버에 저장·공유되며 설정 내보내기에서는 제외됩니다.",
       "secret": true
     },
     {

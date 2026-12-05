@@ -25,7 +25,10 @@ async function boot(read, settings = { httpToken: 'test-key' }, appLanguage = ''
 }
 
 test('built import package requests only the narrowly scoped permissions', () => {
-  assert.deepEqual(pkg.manifest.permissions, ['ui-components', 'http-write', 'events', 'context']);
+  assert.deepEqual(pkg.manifest.permissions, ['ui-components', 'http-write', 'events', 'context', 'server-api']);
+  // server-api is used for one read-only route only
+  assert.deepEqual([...pkg.code.matchAll(/serverApi\.request\(([^)]*)\)/g)].map(m => m[1]), ["'GET', ACP_PATH"]);
+  assert.match(pkg.code, /const ACP_PATH = '\/acp\/usage';/);
   assert.equal(pkg.manifest.sdkVersion, 1);
   assert.ok(Buffer.byteLength(JSON.stringify(pkg)) < 256 * 1024);
   assert.ok(!/sdk\.commands|sdk\.notifications/.test(pkg.code), 'no slash command is registered');
@@ -179,10 +182,11 @@ test('quota is read from the authenticated management route, never from /v0/reso
 });
 
 test('package asks only for the permissions the authenticated read needs, with a local secret key', () => {
-  assert.deepEqual([...pkg.manifest.permissions].sort(), ['context', 'events', 'http-write', 'ui-components']);
+  assert.deepEqual([...pkg.manifest.permissions].sort(), ['context', 'events', 'http-write', 'server-api', 'ui-components']);
   assert.equal(pkg.manifest.settingsScope, 'server', 'settings, including the management key, follow the server to every device');
   const token = pkg.manifest.settings.find(field => field.key === 'httpToken');
-  assert.ok(token && token.secret === true && token.required === true && !('default' in token));
+  // optional: pipaya's own CLI accounts work without any CLIProxyAPI server
+  assert.ok(token && token.secret === true && !token.required && !('default' in token));
 });
 
 test('without a key nothing is sent and the gauges say what to do (a keyless call is a failed attempt)', async () => {
@@ -604,4 +608,128 @@ test('bundled worker wires mergeWithPrevious with preserved updatedAt, stale hin
   const gpt4 = calls.at(-1).gauges.find(g => g.id === 'gpt');
   assert.equal(gpt4.rings[0].value, null, 'bounded retention must expire after 3 consecutive misses');
   assert.equal(gpt4.stale, true);
+});
+
+// pipaya's own agent-CLI accounts (GET /acp/usage through server-api)
+const acpBody = {
+  quotas: [
+    { profileId: 'claude-1', agent: 'claude', label: 'a@example.com', status: 'ok', plan: 'max_20x', checkedAt: 1796000000000,
+      windows: [
+        { id: 'five_hour', label: '5-hour', usedPercent: 40, windowMinutes: 300, resetsAt: null },
+        { id: 'seven_day', label: 'Weekly', usedPercent: 10, windowMinutes: 10080, resetsAt: null },
+        { id: 'seven_day_opus', label: 'Weekly · Opus', usedPercent: 50, windowMinutes: 10080, resetsAt: null }
+      ] },
+    { profileId: 'claude-2', agent: 'claude', label: 'b@example.com', status: 'ok', checkedAt: 1796000001000,
+      windows: [
+        { id: 'five_hour', label: '5-hour', usedPercent: 0, windowMinutes: 300, resetsAt: null },
+        { id: 'seven_day', label: 'Weekly', usedPercent: 30, windowMinutes: 10080, resetsAt: null }
+      ] },
+    { profileId: 'codex-1', agent: 'codex', label: 'Codex 1', status: 'auth', windows: [], checkedAt: 1796000000000 },
+    { profileId: 'agy-1', agent: 'agy', label: 'c@example.com', status: 'ok', checkedAt: 1796000000000,
+      windows: [
+        { id: 'gemini-weekly', label: 'Weekly', group: 'Gemini Models', usedPercent: 0.3, windowMinutes: 10080, resetsAt: null },
+        { id: 'gemini-5h', label: '5-hour', group: 'Gemini Models', usedPercent: 1.1, windowMinutes: 300, resetsAt: null },
+        { id: '3p-weekly', label: 'Weekly', group: 'Claude and GPT models', usedPercent: 0, windowMinutes: 10080, resetsAt: null },
+        { id: '3p-5h', label: '5-hour', group: 'Claude and GPT models', usedPercent: 90, windowMinutes: 300, resetsAt: null }
+      ] },
+    { profileId: 'x', agent: 'other', label: 'x', status: 'ok', windows: [] }
+  ]
+};
+
+async function bootAcp(acp, { settings = {}, proxy = async () => goodSnapshot } = {}) {
+  const calls = [], scheduled = [], requests = [], apiCalls = [];
+  const sdk = {
+    settings: { get: async () => settings },
+    context: { get: async () => ({ language: 'ko' }) },
+    components: { setData: async data => calls.push(JSON.parse(JSON.stringify(data))) },
+    http: { requestJson: async request => { requests.push(request); return { status: 200, body: await proxy(request) }; } },
+    serverApi: { request: async (method, path, body) => { apiCalls.push([method, path, body]); return acp(); } },
+    events: { on: async () => {} }
+  };
+  const clock = { now: 10000 };
+  class FakeDate extends Date { static now() { return clock.now; } }
+  const context = vm.createContext({ sdk, console, Date: FakeDate, setTimeout: (fn, ms) => { scheduled.push({ fn, ms }); return scheduled.length; }, clearTimeout() {} });
+  await vm.runInContext(`(async () => { ${pkg.code}\n })()`, context);
+  await tick();
+  // the next poll, past the 2-second burst guard
+  const next = async () => { clock.now += 60000; scheduled.at(-1).fn(); await tick(); };
+  return { calls, scheduled, requests, apiCalls, next };
+}
+
+test('CLI accounts: one tile per CLI with the mean left per window, accounts listed in the popover', async () => {
+  const run = await bootAcp(async () => ({ status: 200, body: acpBody }));
+  assert.deepEqual(run.apiCalls, [['GET', '/acp/usage', undefined]]);
+  assert.equal(run.requests.length, 0, 'no CLIProxyAPI request without a key');
+  const last = run.calls.at(-1);
+  // without a key the CLIProxyAPI gauges (and their "set the key" note) are left out
+  assert.deepEqual(last.gauges.map(g => g.id), ['acp_claude', 'acp_codex', 'acp_agy']);
+  assert.ok(!/관리 키/.test(JSON.stringify(last)));
+  const claude = last.gauges[0];
+  // 5h: mean(60, 100) = 80; weekly: mean(90, 70) = 80; Opus is popover-only
+  assert.deepEqual([claude.rings[0].short, claude.rings[0].weekly, claude.rings[0].value], [80, 80, 80]);
+  assert.equal(claude.details.accounts, 2);
+  assert.equal(claude.details.updatedAt, 1796000001000);
+  assert.deepEqual(claude.details.rows.map(r => [r.group, r.label, r.value]), [
+    ['a@example.com · Max 20x', '5시간', 60], ['a@example.com · Max 20x', '주간', 90], ['a@example.com · Max 20x', '주간 · Opus', 50],
+    ['b@example.com', '5시간', 100], ['b@example.com', '주간', 70]
+  ]);
+  // a signed-out account is listed, never counted as 0%
+  const codex = last.gauges[1];
+  assert.equal(codex.rings[0].value, null);
+  assert.deepEqual(codex.details.rows.map(r => [r.group, r.label, r.value]), [['Codex 1', '로그인 필요', null]]);
+  // Antigravity: Gemini outside, Claude/GPT inside
+  const agy = last.gauges[2];
+  assert.equal(agy.rings.length, 2);
+  assert.deepEqual([agy.rings[0].short, agy.rings[0].weekly], [99, 100]);
+  assert.deepEqual([agy.rings[1].short, agy.rings[1].weekly, agy.rings[1].value], [10, 100, 10]);
+  assert.equal(agy.rings[1].shortColor, 'warn');
+  assert.deepEqual(agy.details.rows.map(r => r.label), ['5시간', '주간', '5시간', '주간']);
+  assert.deepEqual(agy.details.rows.map(r => r.group), ['c@example.com · Gemini', 'c@example.com · Gemini', 'c@example.com · Claude/GPT', 'c@example.com · Claude/GPT']);
+});
+
+test('CLI accounts sit after the CLIProxyAPI gauges when a key is set', async () => {
+  const run = await bootAcp(async () => ({ status: 200, body: acpBody }), { settings: { httpToken: 'k' } });
+  assert.equal(run.requests.length, 1);
+  assert.deepEqual(run.calls.at(-1).gauges.map(g => g.id), ['claude', 'antigravity', 'acp_claude', 'acp_codex', 'acp_agy']);
+});
+
+test('an older pipaya server without the route is asked once; no CLI accounts means no extra tiles', async () => {
+  const run = await bootAcp(async () => ({ status: 404, body: { error: 'Not Found' } }), { settings: { httpToken: 'k' } });
+  assert.deepEqual(run.calls.at(-1).gauges.map(g => g.id), ['claude', 'antigravity']);
+  await run.next();
+  assert.equal(run.requests.length, 2, 'the CLIProxyAPI poll went on');
+  assert.equal(run.apiCalls.length, 1, 'not asked again');
+  const none = await bootAcp(async () => ({ status: 200, body: { quotas: [] } }));
+  assert.deepEqual(none.calls.at(-1).gauges.map(g => g.id), ['claude', 'antigravity'], 'no accounts: the old key note stays');
+  assert.match(JSON.stringify(none.calls.at(-1)), /관리 키를 설정하세요/);
+});
+
+test('a failed CLI-usage read keeps the last accounts, marked stale with the error, never 0%', async () => {
+  let fail = false;
+  const run = await bootAcp(async () => (fail ? { status: 500, body: {} } : { status: 200, body: acpBody }));
+  fail = true;
+  await run.next();
+  assert.equal(run.apiCalls.length, 2);
+  const claude = run.calls.at(-1).gauges.find(g => g.id === 'acp_claude');
+  assert.equal(claude.rings[0].value, 80);
+  assert.match(claude.hint, /CLI 계정 사용량에 오류/);
+  const rejected = await bootAcp(async () => { throw new Error('boom'); });
+  assert.deepEqual(rejected.calls.at(-1).gauges.map(g => g.id), ['claude', 'antigravity']);
+});
+
+test('malformed CLI-usage bodies never throw or show made-up numbers', async () => {
+  for (const body of [null, {}, { quotas: 'x' }, { quotas: [null, 1, { agent: 'claude', status: 'ok', windows: [{ usedPercent: 150, windowMinutes: 300 }, null] }] }]) {
+    const run = await bootAcp(async () => ({ status: 200, body }));
+    const claude = run.calls.at(-1).gauges.find(g => g.id === 'acp_claude');
+    if (claude) assert.equal(claude.rings[0].value, null);
+  }
+});
+
+test('a weekly-only account fills the 7d row and leaves the 5h row an empty track', async () => {
+  const body = { quotas: [{ profileId: 'c', agent: 'claude', label: 'c', status: 'ok', checkedAt: 1, windows: [{ id: 'seven_day', label: 'Weekly', usedPercent: 25, windowMinutes: 10080, resetsAt: null }] }] };
+  const run = await bootAcp(async () => ({ status: 200, body }));
+  const ring = run.calls.at(-1).gauges.find(g => g.id === 'acp_claude').rings[0];
+  assert.equal(ring.short, null);
+  assert.equal(ring.weekly, 75);
+  assert.equal(ring.value, 75);
 });

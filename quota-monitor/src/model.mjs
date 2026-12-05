@@ -691,3 +691,110 @@ export function mergeWithPrevious(previousGauges = [], nextGauges = [], missingC
   merged.sort((a, b) => gaugeOrder(a.id) - gaugeOrder(b.id));
   return merged;
 }
+
+// pipaya's own agent-CLI accounts (GET /acp/usage on the pipaya server, through `server-api`). Each account's CLI
+// reports its plan windows as a used percentage; one tile per CLI shows the mean left over its signed-in accounts and
+// the popover lists every account. Accounts without a reading show as unknown, never as 0%.
+const ACP_KINDS = [
+  { agent: 'claude', id: 'acp_claude', label: 'Claude CLI', brand: 'claude' },
+  { agent: 'codex', id: 'acp_codex', label: 'Codex CLI', brand: 'gpt' },
+  { agent: 'agy', id: 'acp_agy', label: 'AGY CLI', brand: 'antigravity' }
+];
+const SHORT_MINUTES = 300;
+const WEEKLY_MINUTES = 10080;
+const acpLeft = window => {
+  const used = window?.usedPercent;
+  return typeof used === 'number' && Number.isFinite(used) && used >= 0 && used <= 100 ? Math.round((100 - used) * 10) / 10 : null;
+};
+// "Weekly · Opus" -> "주간 · Opus": the CLI's English window names in the extension's language.
+const acpWindowName = window => {
+  if (window.windowMinutes === SHORT_MINUTES && !String(window.label).includes(' · ')) return t('shortWindow');
+  const [head, ...rest] = String(window.label || '').split(' · ');
+  const known = head === 'Weekly' ? t('weeklyWindow') : head === '5-hour' ? t('shortWindow') : head;
+  return [known, ...rest].join(' · ').slice(0, 48);
+};
+// Antigravity keeps Gemini and the other models in separate pools: the first is the outer ring, the rest the inner one.
+const isGeminiPool = name => /gemini/i.test(String(name || ''));
+const poolName = name => (isGeminiPool(name) ? 'Gemini' : /claude|gpt/i.test(String(name || '')) ? 'Claude/GPT' : String(name || '').slice(0, 24));
+const mean = list => {
+  const known = list.filter(value => value !== null);
+  return known.length ? Math.round(known.reduce((a, b) => a + b, 0) / known.length) : null;
+};
+// The main 5-hour and weekly windows of one pool; model-specific weekly windows only appear in the popover.
+const mainWindows = windows => {
+  const main = windows.filter(w => !String(w.id).includes(':') && !/^model_|_(opus|sonnet)$/.test(String(w.id)));
+  return {
+    short: acpLeft(main.find(w => w.windowMinutes === SHORT_MINUTES)),
+    weekly: acpLeft(main.find(w => w.windowMinutes === WEEKLY_MINUTES))
+  };
+};
+
+export function gaugesFromAcp(body) {
+  const list = Array.isArray(body?.quotas) ? body.quotas.filter(q => q && typeof q === 'object') : [];
+  const gauges = [];
+  for (const kind of ACP_KINDS) {
+    const accounts = list.filter(q => q.agent === kind.agent).slice(0, 10);
+    if (!accounts.length) continue;
+    const outer = { short: [], weekly: [] };
+    const inner = { short: [], weekly: [] };
+    const rows = [];
+    let updatedAt = 0;
+    for (const account of accounts) {
+      const name = String(account.label || account.profileId || '').slice(0, 40);
+      const plan = typeof account.plan === 'string' && account.plan ? ` · ${account.plan.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase())}` : '';
+      if (Number.isFinite(account.checkedAt) && account.checkedAt > updatedAt) updatedAt = account.checkedAt;
+      const windows = account.status === 'ok' && Array.isArray(account.windows) ? account.windows.filter(w => w && typeof w === 'object') : [];
+      if (!windows.length) {
+        const note = account.status === 'auth' ? t('acpSignedOut') : account.status === 'unavailable' ? t('acpNoLimits') : t('acpReadFailed');
+        rows.push({ group: `${name}${plan}`, label: note, value: null });
+        for (const pool of [outer, inner]) { pool.short.push(null); pool.weekly.push(null); }
+        continue;
+      }
+      const pools = new Map();
+      for (const w of windows) {
+        const key = kind.agent === 'agy' ? String(w.group || '') : (w.group ? String(w.group) : '');
+        if (!pools.has(key)) pools.set(key, []);
+        pools.get(key).push(w);
+      }
+      for (const [pool, poolWindows] of pools) {
+        const group = pool ? `${name}${plan} · ${poolName(pool)}` : `${name}${plan}`;
+        // shortest window first (5h, then weekly), as the CLIProxyAPI rows read
+        const ordered = [...poolWindows].sort((a, b) => (a.windowMinutes ?? Infinity) - (b.windowMinutes ?? Infinity));
+        for (const w of ordered.slice(0, 8)) rows.push({ group, label: acpWindowName(w), value: acpLeft(w), inner: kind.agent === 'agy' && !isGeminiPool(pool) });
+      }
+      const outerWindows = kind.agent === 'agy' ? windows.filter(w => isGeminiPool(w.group)) : windows.filter(w => !w.group);
+      const main = mainWindows(outerWindows);
+      outer.short.push(main.short);
+      outer.weekly.push(main.weekly);
+      if (kind.agent === 'agy') {
+        const other = mainWindows(windows.filter(w => w.group && !isGeminiPool(w.group)));
+        inner.short.push(other.short);
+        inner.weekly.push(other.weekly);
+      }
+    }
+    const short = mean(outer.short);
+    const weekly = mean(outer.weekly);
+    const lowest = [short, weekly].filter(v => v !== null);
+    const gauge = {
+      id: kind.id, label: kind.label, brand: kind.brand, acp: true,
+      remainingPercent: lowest.length ? Math.min(...lowest) : null,
+      hint: '', rows: rows.slice(0, 20), accounts: accounts.length,
+      updatedAt: updatedAt || null
+    };
+    if (short !== null) gauge.shortPercent = short;
+    if (weekly !== null) gauge.weeklyPercent = weekly;
+    if (kind.agent === 'agy') {
+      const innerShort = mean(inner.short);
+      const innerWeekly = mean(inner.weekly);
+      const innerLowest = [innerShort, innerWeekly].filter(v => v !== null);
+      if (innerLowest.length || rows.some(r => r.inner)) {
+        gauge.innerRemainingPercent = innerLowest.length ? Math.min(...innerLowest) : null;
+        if (innerShort !== null) gauge.innerShortPercent = innerShort;
+        if (innerWeekly !== null) gauge.innerWeeklyPercent = innerWeekly;
+        gauge.innerRows = [];
+      }
+    }
+    gauges.push(gauge);
+  }
+  return gauges;
+}
