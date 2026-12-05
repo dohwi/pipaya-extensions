@@ -95,8 +95,9 @@ export function gaugeData(gauge, error, fetchedAt = null) {
     const shown = accounts.length <= room ? accounts : accounts.slice(0, Math.max(0, room - 1));
     const group = t('perAccount');
     for (const row of shown) {
-      const out = { label: String(row.label).slice(0, 64), value: row.value ?? null, color: tone(row.value, outerColor), group };
-      if (row.caption) out.caption = String(row.caption).slice(0, 160);
+      // Text only: a per-account bar next to the summary bars reads as another total.
+      const out = { label: String(row.label).slice(0, 96), value: null, text: true, group };
+      if (row.caption) out.caption = String(row.caption).slice(0, 200);
       detailRows.push(out);
     }
     const hidden = accounts.length - shown.length;

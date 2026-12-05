@@ -1405,3 +1405,17 @@ test('per-account popover: Antigravity tile lists accounts, split pools and Mist
   assert.equal(big.details.rows[1].label, 'c29', 'lowest remaining first');
   assert.deepEqual(big.details.rows.at(-1), { label: '외 12계정', value: null, note: true, group: '계정별' });
 });
+
+test('account rows prefer the unmasked account_name and strip control characters', () => {
+  const rows = accountRows([
+    { account: 'd***i@gmail.com', account_name: 'dohwi@gmail.com', windows: [win('five-hour', 10)] },
+    { account: 'w***k@corp.io', windows: [win('five-hour', 20)] },
+    { account: '', account_name: ' evil\u0007\nname ', windows: [win('five-hour', 30)] },
+    { account_name: '', windows: [win('five-hour', 40)] }
+  ], [null]);
+  assert.deepEqual(rows.map(r => r.label), ['계정 4', 'evilname', 'w***k@corp.io', 'dohwi@gmail.com']);
+  const node = gaugeData(gaugesFromSnapshot(snapshot([
+    account('claude', [win('five-hour', 10)], { account_name: 'a@x.com' }), account('claude', [win('five-hour', 50)], { account_name: 'b@x.com' })
+  ], [fleet('claude', 70)])).gauges[0], null);
+  assert.deepEqual(node.details.rows.slice(1).map(r => [r.label, r.value, r.text, r.caption]), [['b@x.com', null, true, '5시간 50%'], ['a@x.com', null, true, '5시간 90%']]);
+});

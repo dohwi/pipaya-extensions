@@ -132,7 +132,7 @@ test('hover shows the overall remaining, then each account with its windows, nev
   ] }));
   const [claude, gpt] = run.calls.at(-1).gauges;
   assert.deepEqual(claude.details.rows[0], { label: '잔량', value: 74.6, color: '#d97757' });
-  assert.deepEqual(claude.details.rows.slice(1).map(r => [r.label, r.value, r.group]), [['계정 1', 17, '계정별'], ['계정 2', 60, '계정별']]);
+  assert.deepEqual(claude.details.rows.slice(1).map(r => [r.label, r.value, r.text, r.group, r.color]), [['계정 1', null, true, '계정별', undefined], ['계정 2', null, true, '계정별', undefined]], 'account rows are text, no bars');
   assert.match(claude.details.rows[1].caption, /^5시간 88% · 1시간 30분 후 초기화\n주간 17%$/);
   assert.match(claude.details.rows[2].caption, /^5시간 60% · 45분 후 초기화$/);
   assert.equal(gpt.details.rows.length, 1);

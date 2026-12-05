@@ -476,7 +476,9 @@ export function accountRows(accounts, pools, now = Date.now()) {
     }
     const status = disabled ? t('accountDisabled') : failed ? t('staleObservation') : '';
     if (status) lines.unshift(status);
-    const label = String(account.account || '').trim().slice(0, 64) || t('accountN', { n: index + 1 });
+    // Plugin v0.9.12+ sends the unmasked account_name on the management snapshot; older ones only the masked account.
+    const name = String(account.account_name || account.account || '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    const label = name.slice(0, 96) || t('accountN', { n: index + 1 });
     const value = disabled || !values.length ? null : Math.min(...values);
     return { label, value, caption: lines.join('\n') || t('unknownRemaining'), rank: disabled ? 2 : value === null ? 1 : 0 };
   });
