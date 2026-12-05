@@ -24,11 +24,15 @@
 - 게이지에 마우스를 올리거나 포커스하면 티어 가중 전체 잔량, 티어별 잔량(서버 제공 시), 측정한 지 얼마나 지났는지 보입니다.
 - 60초마다 자동 갱신하고, 에이전트가 한 턴을 끝내면 2.5초 뒤에 한 번 더 갱신합니다.
 - 읽지 못했거나 알 수 없는 값은 0%로 표시하지 않습니다. 마지막 정상 값을 오래된 값으로 표시해 둡니다.
+- **pipaya 에이전트 CLI 계정**(설정 → 에이전트 CLI): 로그인한 계정마다 그 CLI가 알려 주는 요금제 한도를 **Claude CLI**, **Codex CLI**, **AGY CLI** 타일로 보여 줍니다(창별 계정 평균, 팝오버에 계정별 잔량). `GET /acp/usage`가 있는 pipaya 서버가 필요하며, 구버전 서버에서는 이 타일이 나오지 않을 뿐입니다.
 
 ## 요구 사항
 
+둘 중 하나만 있어도 됩니다.
+
 - [cliproxyapi-plugin-quota-monitor](https://github.com/dohwi/cliproxyapi-plugin-quota-monitor) 플러그인이 설치된 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 서버. Antigravity에서 Gemini 잔량을 보려면 v0.2.1 이상을 쓰세요.
 - CLIProxyAPI **관리 키**
+- 또는 pipaya 설정 → 에이전트 CLI에 로그인한 계정(키 필요 없음)
 - 확장을 지원하는 pipaya 클라이언트 (SDK v1)
 
 ## 설치
@@ -72,8 +76,8 @@
 
 | 설정 | 기본값 | 설명 |
 | --- | :---: | --- |
-| `httpOrigin` | *(필수)* | CLIProxyAPI의 origin. 예: `http://your-server:8317` |
-| `httpToken` | *(필수)* | CLIProxyAPI 관리 키 |
+| `httpOrigin` | 비어 있음 | CLIProxyAPI의 origin. 예: `http://your-server:8317` |
+| `httpToken` | 비어 있음 | CLIProxyAPI 관리 키. 둘 다 비우면 에이전트 CLI 계정만 표시합니다. |
 | `language` | `auto` | `auto`는 pipaya 화면 언어를 따르고 바꾸면 함께 바뀝니다. `ko` 또는 `en`으로 고정할 수 있습니다. |
 | `pollSeconds` | 비어 있음 | 갱신 주기(초, 10~900). 비우면 서버 힌트(약 60초)를 따릅니다. |
 
@@ -83,7 +87,8 @@
 - `GET <httpOrigin>/v0/management/plugins/quota-monitor/data/accounts`만 호출합니다. `Authorization: Bearer` 헤더는 호스트가 붙이므로 키가 URL이나 확장 코드에 나타나지 않습니다. 쿠키는 보내지 않고 리다이렉트는 거부합니다.
 - `http-write` 권한은 SDK가 인증이 필요한 요청에 요구해서 받는 것입니다. 이 확장은 GET만 보냅니다.
 - **관리 키는 pipaya 서버에 저장됩니다.** 다른 설정과 함께 서버에 있어서, 그 서버에 연결한 기기는 모두 같은 키를 씁니다. 비밀값(`secret`) 필드라서 입력란에서 가려지고 설정 내보내기에서도 빠집니다. 서버를 여러 대 쓰면 서버마다 한 번씩 입력하세요. 키가 새어 나갔을 수 있으면 관리 키를 교체하세요.
-- 전체 잔량 비율만 사용합니다. 계정 이름, 이메일, 계정별 한도는 표시하지 않습니다.
+- CLIProxyAPI에서는 전체 잔량 비율만 사용하며 계정 이름·이메일은 표시하지 않습니다.
+- `server-api`(고위험) 권한은 pipaya 서버의 `GET /acp/usage`를 읽는 데만 씁니다. 코드에 다른 경로 호출은 없습니다. 서버는 확장에게 캐시된 값만 주고(폴링 때문에 CLI를 새로 띄우지 않음), 계정 이름은 공개용 프로필 이름으로, CLI 오류 문구는 빼고 보냅니다.
 
 ## 동작 방식
 

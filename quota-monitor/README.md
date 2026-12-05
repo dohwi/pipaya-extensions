@@ -26,11 +26,15 @@
 - Hover or focus a gauge to see the weighted overall remaining percentage, per-tier breakdown (when reported by the server), and how long ago it was measured.
 - Refreshes on its own every 60 seconds, and again 2.5 seconds after the agent finishes a turn.
 - Unknown or failed reads are never shown as 0%. The last good value stays, marked as stale.
+- **pipaya agent-CLI accounts** (Settings → Agent CLIs): each signed-in account's plan limits, as its own CLI reports them, appear as **Claude CLI**, **Codex CLI** and **AGY CLI** tiles (mean left per window over the accounts; every account in the popover). Needs a pipaya server with `GET /acp/usage`; older servers simply show no such tiles.
 
 ## Requirements
 
+Either source works on its own:
+
 - A [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) server with the [cliproxyapi-plugin-quota-monitor](https://github.com/dohwi/cliproxyapi-plugin-quota-monitor) plugin installed. Use v0.2.1 or later so Antigravity shows Gemini quota.
 - The CLIProxyAPI **management key**.
+- Or agent-CLI accounts signed in under pipaya Settings → Agent CLIs (no key needed).
 - A pipaya client that supports extensions (SDK v1).
 
 ## Install
@@ -74,8 +78,8 @@ The gauges appear in the header within a few seconds.
 
 | Setting | Default | Description |
 | --- | :---: | --- |
-| `httpOrigin` | *(required)* | Origin of your CLIProxyAPI, for example `http://your-server:8317`. |
-| `httpToken` | *(required)* | CLIProxyAPI management key. |
+| `httpOrigin` | empty | Origin of your CLIProxyAPI, for example `http://your-server:8317`. |
+| `httpToken` | empty | CLIProxyAPI management key. Leave both empty to show only the agent-CLI accounts. |
 | `language` | `auto` | `auto` follows the pipaya UI language and switches with it. You can pin `ko` or `en`. |
 | `pollSeconds` | empty | Refresh interval in seconds (10–900). Empty follows the server hint (about 60 seconds). |
 
@@ -89,7 +93,8 @@ The gauges appear in the header within a few seconds.
 - It only sends `GET <httpOrigin>/v0/management/plugins/quota-monitor/data/accounts`. The host adds the `Authorization: Bearer` header itself, so the key never appears in the URL or in extension code. Cookies are not sent and redirects are rejected.
 - `http-write` is requested only because the SDK requires it for authenticated requests. This extension never sends anything but GET.
 - **The management key is stored on the pipaya server.** Like every other setting, so all devices connected to that server use the same key. As a `secret` field it is masked in the form and left out of configuration exports. With several pipaya servers, enter it once on each. If the key may have leaked, rotate the management key.
-- Only overall percentages are used. Account names, emails and per-account limits are never displayed.
+- From CLIProxyAPI only overall percentages are used; account names and emails are never displayed.
+- `server-api` (high risk) is requested only to read `GET /acp/usage` from the pipaya server; the code calls no other route. The server answers extensions from its cache (it never starts a CLI just for a poll), with each account's public profile name and without CLI error text.
 
 ## How it works
 
