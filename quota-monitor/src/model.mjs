@@ -180,6 +180,8 @@ export function gaugesFromSnapshot(snapshot) {
     if (summary.weekly !== null) out.weeklyPercent = summary.weekly;
     if (summary.singleTier) out.singleTier = summary.singleTier;
     if (summary.accounts !== null) out.accounts = summary.accounts;
+    const perAccount = accountRows(group, [null]);
+    if (perAccount) out.accountRows = perAccount;
     return out;
   };
   const ag = byProvider('antigravity');
@@ -195,7 +197,9 @@ export function gaugesFromSnapshot(snapshot) {
   const claudePools = availability.filter(item => item?.key === 'claude' || /^claude_pool_[a-z0-9_-]+$/i.test(String(item?.key || '')));
   if (claudePools.length >= 2) {
     claudePools.forEach((entry, index) => {
-      gauges.push(stripTiers(gauge(index === 0 ? 'claude' : entry.key, entry.label || 'Claude', 'claude', claude, entry.key)));
+      // Accounts are not tagged with their model-set pool, so a split tile cannot list only its own members.
+      const { accountRows: _, ...tile } = stripTiers(gauge(index === 0 ? 'claude' : entry.key, entry.label || 'Claude', 'claude', claude, entry.key));
+      gauges.push(tile);
     });
   } else {
     gauges.push(stripTiers(gauge('claude', claudePools[0]?.label || 'Claude', 'claude', claude, claudePools[0]?.key || 'claude')));
@@ -205,7 +209,8 @@ export function gaugesFromSnapshot(snapshot) {
   if (gpt.length) {
     if (codexPools.length >= 2) {
       codexPools.forEach((entry, index) => {
-        gauges.push(stripTiers(gauge(index === 0 ? 'gpt' : entry.key, entry.label || 'GPT', 'gpt', gpt, entry.key)));
+        const { accountRows: _, ...tile } = stripTiers(gauge(index === 0 ? 'gpt' : entry.key, entry.label || 'GPT', 'gpt', gpt, entry.key));
+        gauges.push(tile);
       });
     } else {
       gauges.push(stripTiers(gauge('gpt', codexPools[0]?.label || 'GPT', 'gpt', gpt, codexPools[0]?.key || 'codex')));
@@ -237,6 +242,7 @@ export function gaugesFromSnapshot(snapshot) {
     const apiValue = windowRemaining(api);
     if (api) rows.push({ label: 'API', value: apiValue, caption: budgetCaption(api) });
     mv.rows = rows;
+    delete mv.accountRows;
     mv.remainingPercent = vibeValue;
     if (api && vibeValue !== null && apiValue !== null) {
       // Two stacked bars: top = Vibe, bottom = API (labels set in the view).
@@ -319,6 +325,9 @@ export function gaugesFromSnapshot(snapshot) {
       outer.updatedAt = Math.max(outer.updatedAt ?? 0, inner.updatedAt ?? 0) || null;
       outer.hint = [outer.hint ? `Gemini: ${outer.hint}` : '', inner.hint ? `Claude: ${inner.hint}` : ''].filter(Boolean).join(' · ');
     }
+    const members = [...new Set([...outerGroup, ...(hasClaude ? innerGroup : [])])];
+    const perAccount = accountRows(members, hasClaude ? ['gemini', 'other'] : ['gemini']);
+    if (perAccount) outer.accountRows = perAccount; else delete outer.accountRows;
     if (deriveLabel) {
       const explicitTag = extractAgPoolTag(outer.entryLabel) || (inner ? extractAgPoolTag(inner.entryLabel) : '');
       const uniqueTiers = [...new Set([...outer.tiers, ...(inner ? inner.tiers : [])])];
@@ -438,6 +447,43 @@ function soonestResets(accounts, pool, now = Date.now()) {
   return out;
 }
 
+// One entry per account of a tile: its own 5h / weekly remaining and resets, lowest first, broken ones last.
+// Only for tiles with two or more accounts (a single account just repeats the summary).
+const POOL_NAMES = { gemini: 'Gemini', other: 'Claude' };
+export function accountRows(accounts, pools, now = Date.now()) {
+  const list = Array.isArray(accounts) ? accounts.filter(a => a && typeof a === 'object') : [];
+  if (list.length < 2) return null;
+  const entries = list.map((account, index) => {
+    const disabled = account.operational?.disabled === true || account.status === 'disabled' || account.operational?.status === 'disabled';
+    const failed = account.status === 'error' || account.status === 'stale' || account.stale === true;
+    const windows = Array.isArray(account.windows) ? account.windows : [];
+    const lines = [];
+    const values = [];
+    for (const pool of pools) {
+      const parts = [];
+      for (const kind of ['short', 'weekly']) {
+        const w = windows.find(x => mainWindowKind(x, pool) === kind);
+        if (!w) continue;
+        const value = w.limit_reached === true ? 0 : windowRemaining(w);
+        if (value === null) continue;
+        values.push(value);
+        const at = typeof w.reset_at === 'string' ? Date.parse(w.reset_at) : NaN;
+        const reset = value < 100 ? resetCaption(at, now) : undefined;
+        const prefix = pool && pools.length > 1 ? `${POOL_NAMES[pool]} ` : '';
+        parts.push(`${prefix}${t(kind === 'short' ? 'shortWindow' : 'weeklyWindow')} ${Math.round(value)}%${reset ? ` · ${reset}` : ''}`);
+      }
+      lines.push(...parts);
+    }
+    const status = disabled ? t('accountDisabled') : failed ? t('staleObservation') : '';
+    if (status) lines.unshift(status);
+    const label = String(account.account || '').trim().slice(0, 64) || t('accountN', { n: index + 1 });
+    const value = disabled || !values.length ? null : Math.min(...values);
+    return { label, value, caption: lines.join('\n') || t('unknownRemaining'), rank: disabled ? 2 : value === null ? 1 : 0 };
+  });
+  entries.sort((a, b) => a.rank - b.rank || (a.value ?? 0) - (b.value ?? 0) || a.label.localeCompare(b.label));
+  return entries.map(({ rank, ...row }) => row);
+}
+
 // "2일 4시간 후 초기화" / "3시간 20분 후 초기화" / "12분 후 초기화"; nothing for a missing or past time.
 export function resetCaption(at, now = Date.now()) {
   if (typeof at !== 'number' || !Number.isFinite(at) || at <= now) return undefined;
@@ -449,7 +495,7 @@ export function resetCaption(at, now = Date.now()) {
 }
 
 function windowRemaining(w) {
-  if (!w) return null;
+  if (!w || typeof w !== 'object') return null;
   const r = Number(w.remaining_percent);
   if (Number.isFinite(r)) return Math.min(100, Math.max(0, r));
   const u = Number(w.used_percent);

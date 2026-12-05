@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { observedAt, providerName, gaugesFromSnapshot, pollDelay, mergeWithPrevious, resetCaption, gaugesFromAcp } from '../src/model.mjs';
+import { observedAt, providerName, gaugesFromSnapshot, pollDelay, mergeWithPrevious, resetCaption, gaugesFromAcp, accountRows } from '../src/model.mjs';
 import { gaugeData } from '../src/view.mjs';
 const snapshot = (accounts, availability = []) => ({ configured: true, snapshot_complete: true, accounts, availability });
 const fleet = (key, remaining_percent) => ({ key, remaining_percent });
@@ -61,17 +61,22 @@ test('stale snapshots and accounts retain upstream readings', () => {
   assert.throws(() => gaugesFromSnapshot({ configured: true, snapshot_complete: false, accounts: [] }), /첫 쿼터/);
 });
 
-test('only overall remaining is exposed, never account windows or aggregation labels', () => {
+test('summary rows come from the server only; accounts are listed separately, lowest first', () => {
   const accounts = [
-    account('claude', [win('five-hour', 20), win('weekly', 95), win('sonnet', null)]),
-    account('claude', [win('five-hour', 0), win('weekly', 100)], { current_account: true, current_kind: 'recent', current_reason: 'recent_usage' }),
+    account('claude', [win('five-hour', 20), win('weekly', 95), win('sonnet', null)], { account: 'a***a@x.com' }),
+    account('claude', [win('five-hour', 0), win('weekly', 100)], { account: 'b***b@x.com', current_account: true, current_kind: 'recent', current_reason: 'recent_usage' }),
     account('codex', [win('primary', 99)])
   ];
   const view = gaugesFromSnapshot(snapshot(accounts, [{ ...fleet('claude', 40.1), accounts: 2 }, fleet('codex', 67.5)]));
   assert.equal(view.gauges[0].remainingPercent, 40.1);
   assert.equal(view.gauges[1].remainingPercent, 67.5);
   assert.deepEqual(view.gauges[0].rows, [{ label: '잔량', value: 40.1 }]);
-  assert.doesNotMatch(JSON.stringify(view), /가용률|이용률|5시간|주간|sonnet|최근 사용|집계 계정|일부 한도/);
+  assert.deepEqual(view.gauges[0].accountRows, [
+    { label: 'b***b@x.com', value: 0, caption: '5시간 100%\n주간 0%' },
+    { label: 'a***a@x.com', value: 5, caption: '5시간 80%\n주간 5%' }
+  ]);
+  assert.equal(view.gauges[1].accountRows, undefined, 'a single account only repeats the summary');
+  assert.doesNotMatch(JSON.stringify(view), /가용률|이용률|sonnet|최근 사용|집계 계정|일부 한도/);
 });
 
 test('missing and malformed fleet values remain unknown with no account detail fallback', () => {
@@ -1350,4 +1355,53 @@ test('agent-CLI rows carry the reset time each window reports', () => {
   ] }] });
   assert.deepEqual(claude.rows.map(r => r.caption), ['1시간 30분 후 초기화', undefined]);
   assert.deepEqual(gaugeData(claude, null).details.rows.map(r => r.caption), ['1시간 30분 후 초기화', undefined]);
+});
+
+test('accountRows: per-pool lines, limit_reached, disabled and stale last, falsy inputs', () => {
+  const now = 1_000_000_000_000;
+  const iso = ms => new Date(now + ms).toISOString();
+  assert.equal(accountRows(undefined, [null], now), null);
+  assert.equal(accountRows([], [null], now), null);
+  assert.equal(accountRows([null, { provider: 'claude', windows: [] }], [null], now), null);
+  const rows = accountRows([
+    { account: 'ag1', status: 'known', windows: [
+      { name: 'Gemini Models / Five Hour Limit Remaining', window_minutes: 300, used_percent: 0, reset_at: iso(3600000) },
+      { name: 'Claude and GPT models / Weekly Limit Remaining', window_minutes: 10080, used_percent: 10, limit_reached: true, reset_at: iso(86400000) }
+    ] },
+    { account: 'ag2', status: 'disabled', windows: [{ name: 'Gemini Models / Five Hour Limit Remaining', window_minutes: 300, used_percent: 50 }] },
+    { account: '', status: 'error', stale: true, windows: [{ name: 'Gemini Models / Five Hour Limit Remaining', window_minutes: 300, used_percent: 0 }] },
+    { account: 'ag4', status: 'known', windows: [{ name: 'weekly-opus', used_percent: 5 }] }
+  ], ['gemini', 'other'], now);
+  assert.deepEqual(rows, [
+    { label: 'ag1', value: 0, caption: 'Gemini 5시간 100%\nClaude 주간 0% · 1일 후 초기화' },
+    { label: '계정 3', value: 100, caption: '이전 관측값\nGemini 5시간 100%' },
+    { label: 'ag4', value: null, caption: '잔량 미확인' },
+    { label: 'ag2', value: null, caption: '비활성화됨\nGemini 5시간 50%' }
+  ]);
+});
+
+test('per-account popover: Antigravity tile lists accounts, split pools and Mistral do not, overflow collapses', () => {
+  const ag = n => account('antigravity', [
+    { name: 'Gemini Models / Five Hour Limit Remaining', window_minutes: 300, used_percent: n },
+    { name: 'Claude and GPT models / Five Hour Limit Remaining', window_minutes: 300, used_percent: 100 - n }
+  ], { account: `g${n}` });
+  const view = gaugesFromSnapshot(snapshot([ag(10), ag(90)], [fleet('antigravity_gemini', 50), fleet('antigravity_claude', 50)]));
+  const agTile = view.gauges.find(g => g.id === 'antigravity');
+  assert.deepEqual(agTile.accountRows.map(r => [r.label, r.value]), [['g10', 10], ['g90', 10]]);
+  const node = gaugeData(agTile, null);
+  assert.deepEqual(node.details.rows.filter(r => r.group === '계정별').map(r => r.label), ['g10', 'g90']);
+
+  const split = gaugesFromSnapshot(snapshot([account('claude', [win('weekly', 1)]), account('claude', [win('weekly', 2)])],
+    [fleet('claude', 50), fleet('claude_pool_abc', 60)]));
+  assert.ok(split.gauges.filter(g => g.brand === 'claude').every(g => g.accountRows === undefined));
+
+  const mistral = gaugesFromSnapshot(snapshot([account('mistral', [win('monthly', 1)]), account('mistral', [win('monthly', 2)])], [fleet('mistral', 50)]));
+  assert.equal(mistral.gauges.find(g => g.id === 'mistral').accountRows, undefined);
+
+  const many = Array.from({ length: 30 }, (_, i) => account('claude', [win('five-hour', i)], { account: `c${String(i).padStart(2, '0')}` }));
+  const big = gaugeData(gaugesFromSnapshot(snapshot(many, [fleet('claude', 50)])).gauges[0], null);
+  assert.equal(big.details.rows.length, 20);
+  assert.equal(big.details.rows[0].label, '잔량');
+  assert.equal(big.details.rows[1].label, 'c29', 'lowest remaining first');
+  assert.deepEqual(big.details.rows.at(-1), { label: '외 12계정', value: null, note: true, group: '계정별' });
 });
