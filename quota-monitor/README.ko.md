@@ -16,7 +16,7 @@
 
 ## 무엇을 하나요
 
-- 데스크톱에서는 pipaya 상단 바에 공급자별 원형 게이지를 하나씩 표시하고(**Claude**, **GPT(Codex)**, **Mistral**(Vibe 월간 한도, 플러그인 v0.10.0 이상), **Antigravity**), 모바일(`≤600px`)에서는 사이드바 상단(로고 바로 아래)에 한 줄로 표시합니다. 직접 연결한 Gemini 계정이 있으면 Gemini 게이지도 따로 나옵니다.
+- 데스크톱에서는 pipaya 상단 바에 공급자별 원형 게이지를 하나씩 표시하고(**Claude**, **GPT(Codex)**, **Mistral**(Vibe 월간 한도와 API 예산·금액, 플러그인 v0.10.3 이상), **Antigravity**), 모바일(`≤600px`)에서는 사이드바 상단(로고 바로 아래)에 한 줄로 표시합니다. 직접 연결한 Gemini 계정이 있으면 Gemini 게이지도 따로 나옵니다.
 - 링은 CLIProxyAPI 서버가 계산한 **전체 잔량(%)** 입니다. 토큰이나 비용 추정치가 아닙니다.
 - **Antigravity**는 Claude를 지원하는 유료 풀에서는 Gemini와 Claude 두 열로, Claude 미지원 Trial/Free 풀에서는 Gemini 단일 열로 표시됩니다.
 - **가지고 있는 공급자만 표시합니다.** GPT 계정이 없으면 GPT 게이지는 나타나지 않습니다.

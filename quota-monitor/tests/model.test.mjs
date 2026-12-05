@@ -484,9 +484,10 @@ test('dual-window (5h + 7d) availability renders 5h/7d bars plus compact tier ro
     { label: '주간', value: 75.8, color: '#d97757', window: 'weekly' }
   ]);
 
-  // Single-window provider (only short_remaining_percent, no weekly) stays a single bar and labels 5시간 directly.
-  assert.equal('short' in gpt.rings[0], false);
-  assert.equal('weekly' in gpt.rings[0], false);
+  // Single-window provider (only short_remaining_percent) keeps the two-row bar layout so every tile has the
+  // same height: the reported 5h window is the top bar and the unreported weekly row stays an empty track.
+  assert.equal(gpt.rings[0].short, 75);
+  assert.equal(gpt.rings[0].weekly, null);
   assert.deepEqual(gpt.details.rows, [
     { label: '5시간', value: 75, color: '#10a37f', window: 'short' }
   ]);
@@ -497,7 +498,7 @@ test('dual-window (5h + 7d) availability renders 5h/7d bars plus compact tier ro
     { key: 'antigravity_claude', remaining_percent: 17, short_remaining_percent: 17, accounts: 2, tiers: [{ tier: 'ultra', label: 'AI Ultra', remaining_percent: 17, short_remaining_percent: 17, accounts: 2 }] }
   ])).gauges.at(-1));
   assert.equal(ag5hOnly.details.title, 'Antigravity · AI Ultra 잔량');
-  assert.deepEqual(ag5hOnly.rings.map(r => [r.value, r.color, 'short' in r]), [[90, '#6b8de9', false], [17, 'warn', false]]);
+  assert.deepEqual(ag5hOnly.rings.map(r => [r.value, r.color, r.short, r.weekly]), [[90, '#6b8de9', 90, null], [17, 'warn', 17, null]]);
   assert.deepEqual(ag5hOnly.details.rows, [
     { label: '5시간', value: 90, color: '#6b8de9', window: 'short', group: 'Gemini' },
     { label: '5시간', value: 17, color: 'warn', window: 'short', group: 'Claude' }
@@ -1260,20 +1261,33 @@ test('single codex_pool_* or claude_pool_* entry resolves availability and merge
   assert.equal(agDroppedClaude.innerRemainingPercent, undefined, 'explicit Gemini-only entry drops Claude inner ring');
 });
 
-test('Mistral Vibe gets its own monthly gauge only when such an account exists', () => {
+test('Mistral gauge shows Vibe allowance and API budget with amounts, only when such an account exists', () => {
   const none = gaugesFromSnapshot(snapshot([account('codex', [win('primary', 0)])], [fleet('codex', 60)]));
   assert.ok(!none.gauges.some(g => g.brand === 'mistral'));
+  const reset = new Date(Date.now() + 10 * 86400000 - 1000).toISOString();
   const view = gaugesFromSnapshot(snapshot([
     account('codex', [win('primary', 0)]),
-    account('mistral-vibe', [{ name: 'monthly', window_minutes: 43200, remaining_percent: 88 }, { name: 'api-monthly', remaining_percent: 10 }])
+    account('mistral-vibe', [
+      { name: 'monthly', window_minutes: 43200, remaining_percent: 88, budget_used: 18, budget_total: 150, currency: 'USD', reset_at: reset },
+      { name: 'api-monthly', remaining_percent: 10, budget_used: 13.5, budget_total: 15, currency: 'USD', reset_at: reset }
+    ])
   ], [fleet('codex', 60), { key: 'mistral', remaining_percent: 88, accounts: 1, tiers: [{ tier: 'edu', label: 'Student', remaining_percent: 88, accounts: 1 }] }]));
   assert.deepEqual(rem(view), [['claude', null], ['gpt', 60], ['mistral', 88], ['antigravity', null]]);
   const mv = view.gauges.find(g => g.brand === 'mistral');
-  assert.equal(mv.label, 'Mistral');
-  assert.equal(mv.shortPercent, undefined);
-  assert.deepEqual(mv.rows, [{ label: '월간 · Student', value: 88, tier: 'Student' }]);
+  assert.equal(mv.shortPercent, 88);
+  assert.equal(mv.weeklyPercent, 10);
+  assert.deepEqual(mv.rows, [
+    { label: 'Vibe · Student', value: 88, caption: '$18 / $150 · 10일 후 초기화' },
+    { label: 'API', value: 10, caption: '$13.50 / $15 · 10일 후 초기화' }
+  ]);
   const node = gaugeData(mv, null);
   assert.equal(node.rings.length, 1);
-  assert.equal(node.rings[0].value, 88);
+  assert.deepEqual([node.rings[0].short, node.rings[0].weekly, node.rings[0].shortLabel, node.rings[0].weeklyLabel], [88, 10, 'Vibe', 'API']);
+  assert.equal(node.details.rows[1].caption, '$13.50 / $15 · 10일 후 초기화');
+  assert.equal(node.details.rows[1].color, 'warn');
   assert.ok(node.icon && node.icon.paths.length === 1);
+  // Without an API budget window the Vibe value still drives a one-row reading.
+  const vibeOnly = gaugesFromSnapshot(snapshot([account('mistral-vibe', [{ name: 'monthly', window_minutes: 43200, remaining_percent: 40 }])], [{ key: 'mistral', remaining_percent: 40, accounts: 1 }])).gauges.find(g => g.brand === 'mistral');
+  assert.equal(vibeOnly.shortPercent, undefined);
+  assert.deepEqual(vibeOnly.rows, [{ label: 'Vibe', value: 40, caption: undefined }]);
 });

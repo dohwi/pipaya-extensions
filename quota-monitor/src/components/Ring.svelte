@@ -39,7 +39,10 @@
 	// Within each column, top bar = 5h and bottom bar = 7d when both windows are reported; single bar otherwise.
 	const columns = $derived(gauge.rings.map((ring) => {
 		const m = meter(ring);
-		const dual = ring.short !== null && ring.short !== undefined && ring.weekly !== null && ring.weekly !== undefined;
+		const has = (v) => v !== null && v !== undefined;
+		// Two rows whenever either window is reported, so every tile has the same bar layout and height;
+		// a window the provider does not report is drawn as an empty track.
+		const dual = has(ring.short) || has(ring.weekly);
 		const top = dual ? meter({ value: ring.short, color: ring.shortColor ?? ring.color, max: ring.max }) : null;
 		const bottom = dual ? meter({ value: ring.weekly, color: ring.weeklyColor ?? ring.color, max: ring.max }) : null;
 		return {
@@ -50,7 +53,7 @@
 			label: ring.label ?? gauge.label,
 			value: ring.value,
 			text: dual
-				? `${shortLabel} ${Math.round(top.ratio * 100)}% / ${weeklyLabel} ${Math.round(bottom.ratio * 100)}%`
+				? [top.known ? `${ring.shortLabel ?? shortLabel} ${Math.round(top.ratio * 100)}%` : "", bottom.known ? `${ring.weeklyLabel ?? weeklyLabel} ${Math.round(bottom.ratio * 100)}%` : ""].filter(Boolean).join(" / ")
 				: (m.known ? `${Math.round(m.ratio * 100)}%` : strings.unknown)
 		};
 	}));
@@ -282,7 +285,9 @@
 	.bar-col { display: flex; flex-direction: column; justify-content: center; gap: 2px; width: 24px; height: 8px; flex: none; }
 	.bars-wrap.multi .bar-col { width: 16px; }
 	.bar-track { width: 100%; height: 3px; border-radius: 1.5px; background: var(--border-strong); overflow: hidden; }
-	.bar-track.solo { height: 4px; border-radius: 2px; }
+	.bar-track.solo { height: 3px; border-radius: 1.5px; }
+	/* Single-value gauges keep the dual layout's height: one bar on the top row, an empty slot below. */
+	.bar-col.single { justify-content: flex-start; }
 	.bar-track.unknown { opacity: 0.45; }
 	.bar-fill { height: 100%; min-width: 2px; border-radius: inherit; background: var(--accent); transition: width var(--motion-normal) var(--ease-std); }
 	.bar-fill.ok { background: var(--ok); }

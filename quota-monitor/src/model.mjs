@@ -207,12 +207,38 @@ export function gaugesFromSnapshot(snapshot) {
   }
 
   if (gemini.length) gauges.push(stripTiers(gauge('gemini', 'Gemini', 'gemini', gemini)));
-  // Mistral Vibe: one monthly allowance, so the bar shows a single value (no 5h/7d pair).
+  // Mistral: the Vibe Code monthly allowance (server availability, drives the ring)
+  // plus the workspace API budget, both from the plugin's per-account windows.
   const mistral = byProvider('mistral');
   if (mistral.length) {
-    const mv = gauge('mistral', 'Mistral', 'mistral', mistral);
-    mv.rows = mv.rows.map(row => (row.summary || row.tier || row.label === t('remaining') ? { ...row, label: row.tier ? `${t('monthlyWindow')} · ${row.tier}` : t('monthlyWindow') } : row));
-    gauges.push(stripTiers(mv));
+    const full = gauge('mistral', 'Mistral', 'mistral', mistral);
+    const mv = stripTiers(full);
+    const usable = mistral.filter(a => a.operational?.disabled !== true && a.status !== 'disabled');
+    const pick = name => {
+      for (const a of usable) {
+        const w = (Array.isArray(a.windows) ? a.windows : []).find(x => String(x?.name || '').toLowerCase() === name);
+        if (w) return w;
+      }
+      return null;
+    };
+    const vibe = pick('monthly');
+    const api = pick('api-monthly');
+    const rows = [];
+    const vibeValue = mv.remainingPercent ?? windowRemaining(vibe);
+    const plan = full.singleTier || (Array.isArray(full.tiers) && full.tiers.length === 1 ? full.tiers[0] : '');
+    delete mv.singleTier;
+    rows.push({ label: plan ? `Vibe · ${plan}` : 'Vibe', value: vibeValue, caption: budgetCaption(vibe) });
+    const apiValue = windowRemaining(api);
+    if (api) rows.push({ label: 'API', value: apiValue, caption: budgetCaption(api) });
+    mv.rows = rows;
+    mv.remainingPercent = vibeValue;
+    if (api && vibeValue !== null && apiValue !== null) {
+      // Two stacked bars: top = Vibe, bottom = API (labels set in the view).
+      mv.shortPercent = vibeValue;
+      mv.weeklyPercent = apiValue;
+      mv.barLabels = ['Vibe', 'API'];
+    }
+    gauges.push(mv);
   }
   const ag4 = ag.filter(account => normalizeModelTier(account.model_tier) === '4');
   const ag38 = ag.filter(account => normalizeModelTier(account.model_tier) === '3.8');
@@ -369,6 +395,35 @@ export function gaugesFromSnapshot(snapshot) {
     ));
   }
   return { label: t('title'), gauges };
+}
+
+function windowRemaining(w) {
+  if (!w) return null;
+  const r = Number(w.remaining_percent);
+  if (Number.isFinite(r)) return Math.min(100, Math.max(0, r));
+  const u = Number(w.used_percent);
+  return Number.isFinite(u) ? Math.min(100, Math.max(0, 100 - u)) : null;
+}
+
+// "$0.03 / $15 · resets in 26d" style caption for a money budget window.
+function budgetCaption(w) {
+  if (!w) return undefined;
+  const used = Number(w.budget_used), total = Number(w.budget_total);
+  const parts = [];
+  if (Number.isFinite(used) && Number.isFinite(total) && total > 0) {
+    const cur = /^[A-Z]{3}$/.test(String(w.currency || '')) ? w.currency : 'USD';
+    const money = v => {
+      try { return new Intl.NumberFormat('en-US', { style: 'currency', currency: cur, minimumFractionDigits: Number.isInteger(v) ? 0 : 2, maximumFractionDigits: 2 }).format(v); }
+      catch { return `${v.toFixed(2)} ${cur}`; }
+    };
+    parts.push(`${money(used)} / ${money(total)}`);
+  }
+  const reset = typeof w.reset_at === 'string' ? Date.parse(w.reset_at) : NaN;
+  if (Number.isFinite(reset)) {
+    const days = Math.max(0, Math.ceil((reset - Date.now()) / 86400000));
+    parts.push(t('resetsInDays', { n: days }));
+  }
+  return parts.length ? parts.join(' · ') : undefined;
 }
 
 export function pollDelay(snapshot, settings = {}) {

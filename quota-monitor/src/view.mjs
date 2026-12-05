@@ -16,6 +16,7 @@ function rows(list, color, group, groupAccounts = null) {
   return items.map((row, index) => {
     if (row.window) {
       const out = { label: row.label, value: row.value, color: tone(row.value, color), window: row.window };
+      if (row.caption) out.caption = row.caption;
       if (groupName) out.group = groupName;
       if (index === 0 && Number.isInteger(groupAccounts) && groupAccounts > 0) out.groupAccounts = groupAccounts;
       return out;
@@ -25,6 +26,7 @@ function rows(list, color, group, groupAccounts = null) {
       ? (row.tier ? `${groupName} · ${row.tier}` : groupName)
       : row.label;
     const out = { label, value: row.value, color: tone(row.value, color) };
+    if (row.caption) out.caption = String(row.caption).slice(0, 80);
     if (groupName) out.group = groupName;
     if (index === 0 && Number.isInteger(groupAccounts) && groupAccounts > 0) out.groupAccounts = groupAccounts;
     if (isGroupHead || row.summary) out.summary = true;
@@ -38,11 +40,15 @@ export function gaugeData(gauge, error, fetchedAt = null) {
   const outerColor = gauge.brand === 'antigravity' ? COLORS.gemini : COLORS[gauge.brand];
   const ring = (value, color, label, shortVal = null, weeklyVal = null) => {
     const out = { value, color: tone(value, color), label };
-    if (shortVal !== null && weeklyVal !== null) {
+    if (shortVal !== null || weeklyVal !== null) {
       out.short = shortVal;
       out.shortColor = tone(shortVal, color);
       out.weekly = weeklyVal;
       out.weeklyColor = tone(weeklyVal, color);
+      if (Array.isArray(gauge.barLabels) && gauge.barLabels.length === 2) {
+        out.shortLabel = String(gauge.barLabels[0]).slice(0, 12);
+        out.weeklyLabel = String(gauge.barLabels[1]).slice(0, 12);
+      }
     }
     return out;
   };
