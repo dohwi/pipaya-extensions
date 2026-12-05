@@ -5,6 +5,7 @@ export function providerName(provider) {
   if (['codex', 'openai', 'gpt'].includes(name)) return 'gpt';
   if (['gemini', 'gemini-cli', 'google'].includes(name)) return 'gemini';
   if (['claude', 'anthropic'].includes(name)) return 'claude';
+  if (['mistral-vibe', 'mistral'].includes(name)) return 'mistral';
   return name;
 }
 
@@ -206,6 +207,13 @@ export function gaugesFromSnapshot(snapshot) {
   }
 
   if (gemini.length) gauges.push(stripTiers(gauge('gemini', 'Gemini', 'gemini', gemini)));
+  // Mistral Vibe: one monthly allowance, so the bar shows a single value (no 5h/7d pair).
+  const mistral = byProvider('mistral');
+  if (mistral.length) {
+    const mv = gauge('mistral', 'Mistral', 'mistral', mistral);
+    mv.rows = mv.rows.map(row => (row.summary || row.tier || row.label === t('remaining') ? { ...row, label: row.tier ? `${t('monthlyWindow')} · ${row.tier}` : t('monthlyWindow') } : row));
+    gauges.push(stripTiers(mv));
+  }
   const ag4 = ag.filter(account => normalizeModelTier(account.model_tier) === '4');
   const ag38 = ag.filter(account => normalizeModelTier(account.model_tier) === '3.8');
   const agLite = ag.filter(account => normalizeModelTier(account.model_tier) === 'lite');
@@ -383,7 +391,7 @@ const isStickyProviderPoolId = id => {
   return low.startsWith('codex_pool_') || low.startsWith('claude_pool_');
 };
 const TIER_MISS_LIMIT = 3;
-const GAUGE_ORDER = { claude: 0, gpt: 1, gemini: 2, antigravity_4: 3, antigravity_3_8: 4, antigravity: 5, antigravity_lite: 7 };
+const GAUGE_ORDER = { claude: 0, gpt: 1, gemini: 2, mistral: 2.5, antigravity_4: 3, antigravity_3_8: 4, antigravity: 5, antigravity_lite: 7 };
 const gaugeOrder = id => {
   const low = String(id || '').toLowerCase();
   if (low in GAUGE_ORDER) return GAUGE_ORDER[low];

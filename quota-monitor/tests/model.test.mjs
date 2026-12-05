@@ -1259,3 +1259,21 @@ test('single codex_pool_* or claude_pool_* entry resolves availability and merge
   const agDroppedClaude = mergeWithPrevious(agPrev, agGeminiOnly, {}).find(g => g.id === 'antigravity');
   assert.equal(agDroppedClaude.innerRemainingPercent, undefined, 'explicit Gemini-only entry drops Claude inner ring');
 });
+
+test('Mistral Vibe gets its own monthly gauge only when such an account exists', () => {
+  const none = gaugesFromSnapshot(snapshot([account('codex', [win('primary', 0)])], [fleet('codex', 60)]));
+  assert.ok(!none.gauges.some(g => g.brand === 'mistral'));
+  const view = gaugesFromSnapshot(snapshot([
+    account('codex', [win('primary', 0)]),
+    account('mistral-vibe', [{ name: 'monthly', window_minutes: 43200, remaining_percent: 88 }, { name: 'api-monthly', remaining_percent: 10 }])
+  ], [fleet('codex', 60), { key: 'mistral', remaining_percent: 88, accounts: 1, tiers: [{ tier: 'edu', label: 'Student', remaining_percent: 88, accounts: 1 }] }]));
+  assert.deepEqual(rem(view), [['claude', null], ['gpt', 60], ['mistral', 88], ['antigravity', null]]);
+  const mv = view.gauges.find(g => g.brand === 'mistral');
+  assert.equal(mv.label, 'Mistral');
+  assert.equal(mv.shortPercent, undefined);
+  assert.deepEqual(mv.rows, [{ label: '월간 · Student', value: 88, tier: 'Student' }]);
+  const node = gaugeData(mv, null);
+  assert.equal(node.rings.length, 1);
+  assert.equal(node.rings[0].value, 88);
+  assert.ok(node.icon && node.icon.paths.length === 1);
+});

@@ -18,7 +18,7 @@
 
 ## What it does
 
-- Shows one ring gauge per provider in the pipaya header on desktop: **Claude**, **GPT (Codex)** and **Antigravity**. On mobile (`≤600px`), moves to a single row at the top of the sidebar right under the pipaya logo. A directly connected Gemini account gets its own gauge too.
+- Shows one ring gauge per provider in the pipaya header on desktop: **Claude**, **GPT (Codex)**, **Mistral** (Vibe monthly allowance; needs plugin v0.10.0 or later) and **Antigravity**. On mobile (`≤600px`), moves to a single row at the top of the sidebar right under the pipaya logo. A directly connected Gemini account gets its own gauge too.
 - The ring is the **overall remaining quota (%)** computed by your CLIProxyAPI server. It is not a token or cost estimate.
 - **Antigravity** shows Gemini and Claude on paid plans with Claude access, and Gemini only on Trial/Free pools without Claude.
 - **Only providers you actually have are shown.** With no GPT account, there is no GPT gauge.
@@ -97,7 +97,7 @@ The gauges appear in the header within a few seconds.
 Providers → CLIProxyAPI + quota-monitor plugin ──GET (management key)──▶ worker (polls) ──▶ Gauge component (draws) ──▶ pipaya header
 ```
 
-The plugin measures every account and aggregates the tier-weighted remaining quota (`availability`: `claude`, `codex`, `antigravity_gemini`, `antigravity_claude`, plus `antigravity_lite_gemini` — and optional legacy `antigravity_lite_claude` — when full-access and restricted Trial/Free Antigravity pools are mixed, and optional per-tier `tiers`; legacy `antigravity_4_*` / `antigravity_3_8_*` split keys remain supported). The extension labels each Antigravity pool from its official plan tier (for example `Antigravity · AI Ultra`, `Antigravity · AI Pro Trial`, `Antigravity · Free`, or `Antigravity · Trial/Free` when mixed) and maps the server's values to rings and popover rows without recalculating them.
+The plugin measures every account and aggregates the tier-weighted remaining quota (`availability`: `claude`, `codex`, `mistral`, `antigravity_gemini`, `antigravity_claude`, plus `antigravity_lite_gemini` — and optional legacy `antigravity_lite_claude` — when full-access and restricted Trial/Free Antigravity pools are mixed, and optional per-tier `tiers`; legacy `antigravity_4_*` / `antigravity_3_8_*` split keys remain supported). The extension labels each Antigravity pool from its official plan tier (for example `Antigravity · AI Ultra`, `Antigravity · AI Pro Trial`, `Antigravity · Free`, or `Antigravity · Trial/Free` when mixed) and maps the server's values to rings and popover rows without recalculating them.
 
 ## Development
 
