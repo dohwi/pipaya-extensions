@@ -1373,7 +1373,7 @@ test('accountRows: per-pool lines, limit_reached, disabled and stale last, falsy
     { account: 'ag4', status: 'known', windows: [{ name: 'weekly-opus', used_percent: 5 }] }
   ], ['gemini', 'other'], now);
   assert.deepEqual(rows.map(({ label, value, caption }) => ({ label, value, caption })), [
-    { label: 'ag1', value: 0, caption: 'Gemini 5시간 100%\nClaude 주간 0% · 1일 후 초기화' },
+    { label: 'ag1', value: 0, caption: 'Gemini 5시간 100% · 1시간 후 초기화\nClaude 주간 0% · 1일 후 초기화' },
     { label: '계정 3', value: 100, caption: '이전 관측값\nGemini 5시간 100%' },
     { label: 'ag4', value: null, caption: '잔량 미확인' },
     { label: 'ag2', value: null, caption: '비활성화됨\nGemini 5시간 50%' }
@@ -1442,4 +1442,13 @@ test('account percentage tones match the CLIProxyAPI dashboard: >=60 high, >=30 
     return node.details.rows.find(r => r.label === 'a@x.com').lines[0].tone;
   });
   assert.deepEqual(tones, ['high', 'high', 'med', 'med', 'med', 'warn', 'warn', 'low', 'low']);
+});
+
+test('a full (100%) window still shows its reset time, like the dashboard', () => {
+  const now = 1_000_000_000_000;
+  const [row] = accountRows([
+    { account_name: 'a@x.com', windows: [{ name: 'five-hour', window_minutes: 300, used_percent: 0, reset_at: new Date(now + 4 * 3600000 + 14 * 60000).toISOString() }] },
+    { account_name: 'b@x.com', windows: [{ name: 'five-hour', window_minutes: 300, used_percent: 50 }] }
+  ], [null], now).filter(r => r.label === 'a@x.com');
+  assert.deepEqual(row.windows, [{ label: '5시간', value: 100, reset: '4시간 14분 후 초기화' }]);
 });
