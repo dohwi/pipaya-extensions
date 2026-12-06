@@ -164,16 +164,22 @@
 	$effect(() => {
 		if (!open || !popEl) return;
 		place();
-		const dismiss = () => hide();
-		const onScroll = (event) => { if (!popEl?.contains(event.target)) hide(); };
+		// Mobile browsers fire resize when the address bar slides, so a resize re-places instead of closing.
+		const replace = () => place();
+		// Only a scroll that moves the anchor closes it; a streaming chat scrolling elsewhere leaves it open.
+		const onScroll = (event) => {
+			const target = event.target;
+			if (popEl?.contains(target)) return;
+			if (target === document || target === window || (typeof target?.contains === "function" && target.contains(el))) hide();
+		};
 		const onKey = (event) => { if (event.key === "Escape") hide(); };
 		const onOutside = (event) => { if (!el?.contains(event.target) && !popEl?.contains(event.target)) hide(); };
-		window.addEventListener("resize", dismiss);
+		window.addEventListener("resize", replace);
 		window.addEventListener("scroll", onScroll, true);
 		window.addEventListener("keydown", onKey);
 		window.addEventListener("pointerdown", onOutside, true);
 		return () => {
-			window.removeEventListener("resize", dismiss);
+			window.removeEventListener("resize", replace);
 			window.removeEventListener("scroll", onScroll, true);
 			window.removeEventListener("keydown", onKey);
 			window.removeEventListener("pointerdown", onOutside, true);
