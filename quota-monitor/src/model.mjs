@@ -470,7 +470,9 @@ export function accountRows(accounts, pools, now = Date.now()) {
         if (value === null) continue;
         values.push(value);
         const at = typeof w.reset_at === 'string' ? Date.parse(w.reset_at) : NaN;
-        const reset = resetCaption(at, now);
+        // No reset time: an untouched window (100% left) has not started its clock yet; a past one awaits the next read.
+        const reset = resetCaption(at, now)
+          || (Number.isFinite(at) ? t('resetPending') : value >= 100 ? t('windowUnused') : undefined);
         const prefix = pool && pools.length > 1 ? `${POOL_NAMES[pool]} ` : '';
         const part = { label: `${prefix}${t(kind === 'short' ? 'shortWindow' : 'weeklyWindow')}`, value };
         if (reset) part.reset = reset;
