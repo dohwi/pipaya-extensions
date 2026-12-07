@@ -16,8 +16,17 @@ test('provider aliases normalize to their displayed brands', () => {
 });
 
 test('fixed order is Claude, GPT, Antigravity; missing availability stays unknown', () => {
-  const view = gaugesFromSnapshot(snapshot([account('codex', [win('primary', 0), win('secondary', 40)])], [fleet('codex', 60)]));
+  const view = gaugesFromSnapshot(snapshot([account('codex', [win('primary', 0), win('secondary', 40)]), account('antigravity', [])], [fleet('codex', 60)]));
   assert.deepEqual(rem(view), [['claude', null], ['gpt', 60], ['antigravity', null]]);
+});
+
+test('Antigravity tile is omitted when no active Antigravity account or entry exists', () => {
+  const none = gaugesFromSnapshot(snapshot([account('codex', [win('secondary', 40)])], [fleet('codex', 60)]));
+  assert.ok(!none.gauges.some(g => String(g.id).startsWith('antigravity')));
+  const disabledOnly = gaugesFromSnapshot(snapshot([{ ...account('antigravity', []), status: 'disabled' }], []));
+  assert.ok(!disabledOnly.gauges.some(g => String(g.id).startsWith('antigravity')));
+  const entryOnly = gaugesFromSnapshot(snapshot([], [fleet('antigravity_gemini', 0)]));
+  assert.deepEqual(rem(entryOnly).filter(([id]) => id === 'antigravity'), [['antigravity', 0]]);
 });
 
 test('Antigravity families and native Claude never merge', () => {
@@ -34,12 +43,12 @@ test('Antigravity families and native Claude never merge', () => {
 
 test('native Gemini is shown only when present, between Claude and Antigravity', () => {
   const view = gaugesFromSnapshot(snapshot([account('gemini-cli', [win('daily', 17)])], [fleet('gemini', 83)]));
-  assert.deepEqual(rem(view), [['claude', null], ['gemini', 83], ['antigravity', null]]);
+  assert.deepEqual(rem(view), [['claude', null], ['gemini', 83]]);
 });
 
 test('GPT gauge is omitted entirely when there is no GPT account', () => {
   const view = gaugesFromSnapshot(snapshot([account('claude', [win('weekly', 10)])], [fleet('claude', 90), fleet('codex', 50)]));
-  assert.deepEqual(rem(view), [['claude', 90], ['antigravity', null]]);
+  assert.deepEqual(rem(view), [['claude', 90]]);
   assert.ok(!view.gauges.some(g => g.id === 'gpt'));
 });
 
@@ -1277,7 +1286,7 @@ test('Mistral gauge shows Vibe allowance and API budget with amounts, only when 
       { name: 'api-monthly', remaining_percent: 10, budget_used: 13.5, budget_total: 15, currency: 'USD', reset_at: reset }
     ])
   ], [fleet('codex', 60), { key: 'mistral', remaining_percent: 88, accounts: 1, tiers: [{ tier: 'edu', label: 'Student', remaining_percent: 88, accounts: 1 }] }]));
-  assert.deepEqual(rem(view), [['claude', null], ['gpt', 60], ['mistral', 88], ['antigravity', null]]);
+  assert.deepEqual(rem(view), [['claude', null], ['gpt', 60], ['mistral', 88]]);
   const mv = view.gauges.find(g => g.brand === 'mistral');
   assert.equal(mv.shortPercent, 88);
   assert.equal(mv.weeklyPercent, 10);
