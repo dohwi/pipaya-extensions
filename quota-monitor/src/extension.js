@@ -21,8 +21,7 @@ let settings = initialSettings;
 let model = {
   label: t('title'),
   gauges: [
-    { id: 'claude', label: 'Claude', brand: 'claude', remainingPercent: null },
-    { id: 'antigravity', label: 'Antigravity', brand: 'antigravity', remainingPercent: null }
+    { id: 'claude', label: 'Claude', brand: 'claude', remainingPercent: null }
   ]
 };
 // pipaya's own agent-CLI accounts, read from the pipaya server this extension runs on (permission `server-api`).

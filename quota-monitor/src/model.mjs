@@ -185,6 +185,7 @@ export function gaugesFromSnapshot(snapshot) {
     return out;
   };
   const ag = byProvider('antigravity');
+  const isActiveAccount = account => account.operational?.disabled !== true && account.status !== 'disabled' && account.operational?.status !== 'disabled';
   const gemini = byProvider('gemini');
   const claude = byProvider('claude');
   const gpt = byProvider('gpt');
@@ -396,7 +397,8 @@ export function gaugesFromSnapshot(snapshot) {
     }
     pushDynamicAgPools();
     if (hasLite) gauges.push(antigravityGauge('antigravity_lite', 'Antigravity · Trial/Free', 'antigravity_lite', agLite.length ? agLite : ag, 'antigravity_lite_gemini', 'antigravity_lite_claude', { restricted: true, deriveLabel: true }));
-  } else {
+  } else if (hasUnified || ag.some(isActiveAccount)) {
+    // No Antigravity entry and no active Antigravity account: the provider is gone, so no tile.
     const unifiedGem = availability.find(item => item?.key === 'antigravity_gemini') || null;
     const standaloneLite = unifiedGem !== null && !hasKey('antigravity_claude') && isLiteAgPool(unifiedGem, false);
     gauges.push(antigravityGauge(

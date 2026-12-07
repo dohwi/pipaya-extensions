@@ -13,7 +13,7 @@ test('later network failure keeps the previous actual reading without stale badg
     components: { setData: async data => calls.push(JSON.parse(JSON.stringify(data))) },
     http: { requestJson: async () => {
       if (++reads > 1) throw new Error('조회 실패');
-      return { status: 200, body: { configured: true, snapshot_complete: true, availability: [{ key: 'claude', remaining_percent: 64.7, accounts: 2 }], accounts: [{ provider: 'claude', windows: [{ name: 'weekly', used_percent: 96 }] }] } };
+      return { status: 200, body: { configured: true, snapshot_complete: true, availability: [{ key: 'claude', remaining_percent: 64.7, accounts: 2 }], accounts: [{ provider: 'claude', windows: [{ name: 'weekly', used_percent: 96 }] }, { provider: 'antigravity', windows: [] }] } };
     } },
     events: { on: async handler => { handlers.event = handler; } }
   };

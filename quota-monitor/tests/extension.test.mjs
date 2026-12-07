@@ -39,7 +39,7 @@ test('startup paints unknown immediately, then renders quota and schedules read-
   const run = await boot(async () => ({ configured: true, snapshot_complete: true, next_poll_hint_ms: 120000,
     availability: [{ key: 'codex', remaining_percent: 83, accounts: 1 }],
     accounts: [{ provider: 'codex', windows: [{ name: 'primary', used_percent: 97 }] }] }));
-  assert.equal(ring(run.calls[0], 1), null);
+  assert.deepEqual(run.calls[0].gauges.map(g => [g.id, g.rings[0].value]), [['claude', null]], 'startup paints only the Claude placeholder');
   assert.equal(ring(run.calls.at(-1), 1), 83, 'GPT ring uses upstream availability, not raw account quota');
   assert.equal(run.scheduled.at(-1).ms, 120000);
   await run.handlers.event({ type: 'run_finished' });
@@ -694,17 +694,17 @@ test('CLI accounts: one tile per CLI with the mean left per window, accounts lis
 test('CLI accounts sit after the CLIProxyAPI gauges when a key is set', async () => {
   const run = await bootAcp(async () => ({ status: 200, body: acpBody }), { settings: { httpToken: 'k' } });
   assert.equal(run.requests.length, 1);
-  assert.deepEqual(run.calls.at(-1).gauges.map(g => g.id), ['claude', 'antigravity', 'acp_claude', 'acp_codex', 'acp_agy']);
+  assert.deepEqual(run.calls.at(-1).gauges.map(g => g.id), ['claude', 'acp_claude', 'acp_codex', 'acp_agy']);
 });
 
 test('an older pipaya server without the route is asked once; no CLI accounts means no extra tiles', async () => {
   const run = await bootAcp(async () => ({ status: 404, body: { error: 'Not Found' } }), { settings: { httpToken: 'k' } });
-  assert.deepEqual(run.calls.at(-1).gauges.map(g => g.id), ['claude', 'antigravity']);
+  assert.deepEqual(run.calls.at(-1).gauges.map(g => g.id), ['claude']);
   await run.next();
   assert.equal(run.requests.length, 2, 'the CLIProxyAPI poll went on');
   assert.equal(run.apiCalls.length, 1, 'not asked again');
   const none = await bootAcp(async () => ({ status: 200, body: { quotas: [] } }));
-  assert.deepEqual(none.calls.at(-1).gauges.map(g => g.id), ['claude', 'antigravity'], 'no accounts: the old key note stays');
+  assert.deepEqual(none.calls.at(-1).gauges.map(g => g.id), ['claude'], 'no accounts: the old key note stays');
   assert.match(JSON.stringify(none.calls.at(-1)), /관리 키를 설정하세요/);
 });
 
@@ -718,7 +718,7 @@ test('a failed CLI-usage read keeps the last accounts, marked stale with the err
   assert.equal(claude.rings[0].value, 80);
   assert.match(claude.hint, /CLI 계정 사용량에 오류/);
   const rejected = await bootAcp(async () => { throw new Error('boom'); });
-  assert.deepEqual(rejected.calls.at(-1).gauges.map(g => g.id), ['claude', 'antigravity']);
+  assert.deepEqual(rejected.calls.at(-1).gauges.map(g => g.id), ['claude']);
 });
 
 test('malformed CLI-usage bodies never throw or show made-up numbers', async () => {
