@@ -81,7 +81,7 @@ test('summary rows come from the server only; accounts are listed separately, lo
   assert.equal(view.gauges[1].remainingPercent, 67.5);
   assert.deepEqual(view.gauges[0].rows, [{ label: '잔량', value: 40.1 }]);
   assert.deepEqual(view.gauges[0].accountRows.map(({ label, value, caption }) => ({ label, value, caption })), [
-    { label: 'b***b@x.com', value: 0, caption: '5시간 100%\n주간 0%' },
+    { label: 'b***b@x.com', value: 0, caption: '5시간 100% · 사용 전 · 첫 사용 시 시작\n주간 0%' },
     { label: 'a***a@x.com', value: 5, caption: '5시간 80%\n주간 5%' }
   ]);
   assert.equal(view.gauges[1].accountRows, undefined, 'a single account only repeats the summary');
@@ -1383,7 +1383,7 @@ test('accountRows: per-pool lines, limit_reached, disabled and stale last, falsy
   ], ['gemini', 'other'], now);
   assert.deepEqual(rows.map(({ label, value, caption }) => ({ label, value, caption })), [
     { label: 'ag1', value: 0, caption: 'Gemini 5시간 100% · 1시간 후 초기화\nClaude 주간 0% · 1일 후 초기화' },
-    { label: '계정 3', value: 100, caption: '이전 관측값\nGemini 5시간 100%' },
+    { label: '계정 3', value: 100, caption: '이전 관측값\nGemini 5시간 100% · 사용 전 · 첫 사용 시 시작' },
     { label: 'ag4', value: null, caption: '잔량 미확인' },
     { label: 'ag2', value: null, caption: '비활성화됨\nGemini 5시간 50%' }
   ]);
@@ -1460,4 +1460,18 @@ test('a full (100%) window still shows its reset time, like the dashboard', () =
     { account_name: 'b@x.com', windows: [{ name: 'five-hour', window_minutes: 300, used_percent: 50 }] }
   ], [null], now).filter(r => r.label === 'a@x.com');
   assert.deepEqual(row.windows, [{ label: '5시간', value: 100, reset: '4시간 14분 후 초기화' }]);
+});
+
+test('accountRows: a window without reset time says unused (100%) or awaiting update (past), never blank', () => {
+  const now = Date.parse('2026-12-07T00:00:00Z');
+  const past = new Date(now - 60000).toISOString();
+  const rows = accountRows([
+    { account_name: 'a', windows: [{ name: 'five-hour', window_minutes: 300, used_percent: 0 }] },
+    { account_name: 'b', windows: [{ name: 'five-hour', window_minutes: 300, used_percent: 40, reset_at: past }] },
+    { account_name: 'c', windows: [{ name: 'five-hour', window_minutes: 300, used_percent: 40 }] },
+  ], [null], now);
+  const by = Object.fromEntries(rows.map(r => [r.label, r.windows?.[0]?.reset]));
+  assert.equal(by.a, '사용 전 · 첫 사용 시 시작');
+  assert.equal(by.b, '초기화됨 · 갱신 대기');
+  assert.equal(by.c, undefined, 'a partly used window without a reset time stays silent');
 });
