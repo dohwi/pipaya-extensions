@@ -10,6 +10,11 @@
   </p>
 </div>
 
+> [!IMPORTANT]
+> **지원 종료.** 이제 pipaya 앱이 에이전트 CLI 계정 잔량을 직접 보여 주고(상단 바의 잔량 표시줄), CLIProxyAPI 계정은
+> 화면을 직접 그리지 않는 [cliproxy-quota](../cliproxy-quota)로 들어옵니다. 그 확장을 설치해 같은 주소와 키를 넣고 이 확장은 지우세요.
+> 이 폴더는 계정 잔량이 없는 이전 pipaya 앱을 위해 남겨 두며 새 기능은 넣지 않습니다.
+
 | 상단 바 게이지 | 마우스 오버 팝오버 |
 | :---: | :---: |
 | <img src="docs/preview-desktop.png" alt="상단 바 게이지" width="100%" /> | <img src="docs/preview-hover.png" alt="마우스 오버 팝오버" width="100%" /> |

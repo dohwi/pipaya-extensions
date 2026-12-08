@@ -10,6 +10,11 @@
   </p>
 </div>
 
+> [!IMPORTANT]
+> **Deprecated.** pipaya now shows agent-CLI account limits itself (the limit strip in the header), and the CLIProxyAPI
+> accounts come in through [cliproxy-quota](../cliproxy-quota), which draws nothing of its own. Install that, enter the
+> same address and key, and remove this one. This folder stays for pipaya apps without account limits; it gets no new features.
+
 | Header gauges | Hover popover |
 | :---: | :---: |
 | <img src="docs/preview-desktop.png" alt="Header gauges" width="100%" /> | <img src="docs/preview-hover.png" alt="Hover popover" width="100%" /> |

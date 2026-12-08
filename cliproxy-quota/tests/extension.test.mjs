@@ -1,0 +1,113 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
+
+const pkg = JSON.parse(await readFile(new URL('../dist/cliproxy-quota.json', import.meta.url), 'utf8'));
+
+async function boot(read, settings = { httpOrigin: 'http://proxy:8317', httpToken: 'test-key' }, { appLanguage = '', withLimits = true } = {}) {
+  const sets = [], statuses = [], scheduled = [], handlers = {}, requests = [];
+  const ui = { language: appLanguage };
+  const state = { settings };
+  const sdk = {
+    settings: { get: async () => state.settings },
+    context: { get: async () => ({ language: ui.language }) },
+    status: { set: async (id, text) => statuses.push([id, String(text)]), remove: async id => statuses.push([id, null]) },
+    http: { requestJson: async request => { requests.push(JSON.parse(JSON.stringify(request))); return read(request); } },
+    events: { on: async handler => { handlers.event = handler; } },
+    ...(withLimits ? { accountLimits: { set: async accounts => sets.push(JSON.parse(JSON.stringify(accounts))), clear: async () => sets.push(null) } } : {})
+  };
+  let now = 1_000_000;
+  const clock = { now: () => now };
+  const FakeDate = class extends Date { static now() { return clock.now(); } };
+  const context = vm.createContext({ sdk, console, Date: FakeDate, setTimeout: (fn, ms) => { scheduled.push({ fn, ms }); return scheduled.length; }, clearTimeout() {} });
+  await vm.runInContext(`(async () => { ${pkg.code}\n })()`, context);
+  const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+  await settle();
+  // run the last scheduled timer, a few seconds later
+  const tick = async (ms = 60000) => { now += ms; scheduled.at(-1).fn(); await settle(); };
+  return { sets, statuses, scheduled, handlers, requests, ui, state, tick, settle };
+}
+const ok = body => ({ status: 200, body });
+const snapshot = accounts => ({ configured: true, snapshot_complete: true, next_poll_hint_ms: 120000, accounts });
+
+test('package: data only, narrow permissions, one GET route, no drawing code', () => {
+  assert.deepEqual(pkg.manifest.permissions, ['account-limits', 'http-write', 'events', 'context', 'status']);
+  assert.equal(pkg.components, undefined);
+  assert.equal(pkg.mounts, undefined);
+  assert.equal(pkg.manifest.sdkVersion, 1);
+  assert.match(pkg.code, /const QUOTA_PATH = '\/v0\/management\/plugins\/quota-monitor\/data\/accounts';/);
+  assert.ok(!/serverApi|fetch\(|localStorage|document\.|importScripts|components\.setData|method:/.test(pkg.code));
+});
+
+test('a snapshot becomes app accounts and the poll follows the hint', async () => {
+  const run = await boot(async () => ok(snapshot([{ provider: 'codex', account: 'a', windows: [{ name: 'primary', used_percent: 97 }] }])));
+  assert.deepEqual(run.sets.at(-1), [{ id: 'a', provider: 'CLIProxy · Codex', name: 'a', status: 'ok', windows: [{ label: '5-hour', usedPercent: 97, windowMinutes: null, resetsAt: null }] }]);
+  assert.deepEqual(run.requests, [{ path: '/v0/management/plugins/quota-monitor/data/accounts' }]);
+  assert.equal(run.scheduled.at(-1).ms, 120000);
+  assert.deepEqual(run.statuses, [], 'no status line while all is well');
+  await run.handlers.event({ type: 'run_finished' });
+  assert.equal(run.scheduled.at(-1).ms, 2500);
+});
+
+test('a failure keeps the last accounts, says why, and backs off', async () => {
+  let fail = false;
+  const run = await boot(async () => { if (fail) throw new Error('network down'); return ok(snapshot([{ provider: 'claude', account: 'a', windows: [{ name: 'five-hour', used_percent: 10 }] }])); });
+  const before = run.sets.length;
+  fail = true;
+  await run.tick();
+  assert.equal(run.sets.length, before, 'no new (empty) set on failure');
+  assert.deepEqual(run.statuses.at(-1), ['problem', 'network down']);
+  assert.equal(run.scheduled.at(-1).ms, 10000);
+  await run.tick(); assert.equal(run.scheduled.at(-1).ms, 20000);
+  fail = false;
+  await run.tick();
+  assert.deepEqual(run.statuses.at(-1), ['problem', null], 'the status clears once it reads again');
+});
+
+test('a rejected key is never sent again until it changes (CLIProxyAPI bans after five)', async () => {
+  const run = await boot(async () => ({ status: 401, body: {} }));
+  assert.equal(run.requests.length, 1);
+  assert.match(run.statuses.at(-1)[1], /rejected/);
+  for (let i = 0; i < 5; i++) await run.tick(16000);
+  assert.equal(run.requests.length, 1);
+  assert.equal(run.scheduled.at(-1).ms, 15000);
+  run.state.settings = { ...run.state.settings, httpToken: 'new-key' };
+  await run.tick(16000);
+  assert.equal(run.requests.length, 2);
+});
+
+test('no key: nothing is requested and nothing shown; an address without a key asks for it', async () => {
+  const none = await boot(async () => ok(snapshot([])), {});
+  assert.equal(none.requests.length, 0);
+  assert.deepEqual(none.sets, [[]]);
+  assert.deepEqual(none.statuses, []);
+  const half = await boot(async () => ok(snapshot([])), { httpOrigin: 'http://p:1' });
+  assert.equal(half.requests.length, 0);
+  assert.match(half.statuses.at(-1)[1], /management key/);
+});
+
+test('first collection still running: retries in 2 s and keeps what is shown', async () => {
+  const run = await boot(async () => ok({ configured: true, snapshot_complete: false }));
+  assert.deepEqual(run.sets, []);
+  assert.equal(run.scheduled.at(-1).ms, 2000);
+  assert.deepEqual(run.statuses, []);
+});
+
+test('plugin not configured says so', async () => {
+  const run = await boot(async () => ok({ configured: false }));
+  assert.match(run.statuses.at(-1)[1], /quota plugin/);
+});
+
+test('Korean follows the app language; the setting wins', async () => {
+  const ko = await boot(async () => ({ status: 500, body: {} }), undefined, { appLanguage: 'ko' });
+  assert.equal(ko.statuses.at(-1)[1], 'CLIProxy 잔량: 서버 오류 (500)');
+  const pinned = await boot(async () => ({ status: 500, body: {} }), { httpOrigin: 'http://p:1', httpToken: 'k', language: 'en' }, { appLanguage: 'ko' });
+  assert.equal(pinned.statuses.at(-1)[1], 'CLIProxy quota: server error (500)');
+});
+
+test('an app without account limits gets a clear status and no requests', async () => {
+  const run = await boot(async () => ok(snapshot([])), undefined, { withLimits: false });
+  assert.equal(run.requests.length, 0);
+  assert.match(run.statuses.at(-1)[1], /update the pipaya app/);
+});
