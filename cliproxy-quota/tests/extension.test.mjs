@@ -111,3 +111,44 @@ test('an app without account limits gets a clear status and no requests', async 
   assert.equal(run.requests.length, 0);
   assert.match(run.statuses.at(-1)[1], /update the pipaya app/);
 });
+
+test('another address or key drops the previous server accounts at once, even when the new one fails', async () => {
+  let failing = false;
+  const run = await boot(async () => (failing ? { status: 502, body: {} } : ok(snapshot([{ provider: 'codex', account: 'old', windows: [{ name: 'primary', used_percent: 5 }] }]))));
+  assert.equal(run.sets.at(-1).length, 1);
+  failing = true;
+  await run.tick();
+  assert.equal(run.sets.at(-1).length, 1, 'same server failing keeps its last numbers');
+  run.state.settings = { httpOrigin: 'http://other:8317', httpToken: 'test-key' };
+  await run.tick();
+  assert.deepEqual(run.sets.at(-1), [], 'a new address starts empty');
+  failing = false;
+  await run.tick();
+  run.state.settings = { httpOrigin: 'http://other:8317', httpToken: 'other-key' };
+  failing = true;
+  await run.tick();
+  assert.deepEqual(run.sets.at(-1), [], 'a new key starts empty');
+  run.state.settings = { httpOrigin: 'http://other:8317' };
+  await run.tick();
+  assert.deepEqual(run.sets.at(-1), [], 'removing the key clears');
+});
+
+test('a rejected key is blocked by fingerprint; a new address with the same key may try once', async () => {
+  const run = await boot(async () => ({ status: 403, body: {} }));
+  assert.equal(run.requests.length, 1);
+  await run.tick(16000);
+  assert.equal(run.requests.length, 1);
+  run.state.settings = { ...run.state.settings, httpOrigin: 'http://elsewhere:8317' };
+  await run.tick(16000);
+  assert.equal(run.requests.length, 2);
+  await run.tick(16000);
+  assert.equal(run.requests.length, 2);
+});
+
+test('the key never leaves the worker: not in requests, statuses or accounts', async () => {
+  const key = 'sk-unique-marker-9f3';
+  const run = await boot(async () => ({ status: 401, body: {} }), { httpOrigin: 'http://p:1', httpToken: key });
+  const seen = JSON.stringify([run.requests, run.statuses, run.sets]);
+  assert.ok(!seen.includes(key));
+  assert.ok(!pkg.code.includes('console.'), 'no logging');
+});

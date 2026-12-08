@@ -90,3 +90,61 @@ test('observedAt never invents a time; poll delay follows settings, then the hin
   assert.equal(pollDelay({ next_poll_hint_ms: 120000 }), 120000);
   assert.equal(pollDelay({ next_poll_hint_ms: 10e6 }), 900000);
 });
+
+test('a named window keeps its name even when its length is a week (no two windows called "Weekly")', () => {
+  const [a] = accountsFromSnapshot(snap([{ provider: 'claude', account: 'a', windows: [
+    { name: 'weekly', window_minutes: 10080, used_percent: 10 },
+    { name: 'weekly-opus', window_minutes: 10080, used_percent: 20 },
+    { name: 'weekly_sonnet', window_minutes: 10080, used_percent: 30 },
+    { name: 'monthly', window_minutes: 300, used_percent: 40 },
+    { window_minutes: 300, used_percent: 50 },
+    { name: '  ', window_minutes: 10080, used_percent: 60 },
+    { window_minutes: 'x', used_percent: 70 }
+  ] }]));
+  assert.deepEqual(a.windows.map(w => w.label), ['Weekly', 'Weekly · opus', 'Weekly · sonnet', 'Monthly', '5-hour', 'Weekly']);
+  assert.equal(new Set(a.windows.slice(0, 4).map(w => w.label)).size, 4);
+});
+
+test('only numbers and numeric strings are percentages: bool, list, blank, object never read as 0%', () => {
+  const junk = [false, true, [], [5], '', '  ', {}, null, undefined, NaN, Infinity, '5%', '0x10'];
+  for (const v of junk) {
+    const [a] = accountsFromSnapshot(snap([{ provider: 'codex', account: 'a', windows: [{ name: 'primary', used_percent: v, remaining_percent: v }] }]));
+    assert.deepEqual(a.windows, [], `used/remaining ${JSON.stringify(v)} must be left out`);
+    assert.equal(a.status, 'unavailable');
+  }
+  const [b] = accountsFromSnapshot(snap([{ provider: 'codex', account: 'b', windows: [
+    { name: 'primary', used_percent: ' 12.5 ' }, { name: 'secondary', used_percent: false, remaining_percent: '80' }, { name: 'monthly', used_percent: '1e1' }
+  ] }]));
+  assert.deepEqual(b.windows.map(w => w.usedPercent), [12.5, 20, 10]);
+  const [c] = accountsFromSnapshot(snap([{ provider: 'codex', account: 'c', windows: [{ name: 'primary', used_percent: 5, window_minutes: true }] }]));
+  assert.equal(c.windows[0].windowMinutes, null);
+  assert.equal(pollDelay({}, { pollSeconds: true }), 60000);
+  assert.equal(pollDelay({}, { pollSeconds: ' ' }), 60000);
+  assert.equal(pollDelay({}, { pollSeconds: '30' }), 30000);
+});
+
+test('inherited keys are not providers or window names', () => {
+  for (const p of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf']) {
+    assert.notEqual(typeof providerLabel(p), 'function');
+    assert.equal(typeof providerLabel(p), 'string');
+  }
+  assert.equal(providerLabel('constructor'), 'Constructor');
+  assert.equal(providerLabel('__proto__'), '__proto__');
+  assert.equal(providerLabel(true), '');
+  assert.equal(providerLabel(['claude']), '');
+  const [a] = accountsFromSnapshot(snap([{ provider: 'claude', account: 'a', windows: [
+    { name: 'constructor', used_percent: 1 }, { name: '__proto__', used_percent: 2 }, { name: 'toString', used_percent: 3 }
+  ] }]));
+  assert.deepEqual(a.windows.map(w => w.label), ['constructor', '__proto__', 'toString']);
+  assert.ok(a.windows.every(w => typeof w.label === 'string'));
+});
+
+test('names and ids take text only, never "[object Object]"', () => {
+  const [a, b] = accountsFromSnapshot(snap([
+    { provider: 'codex', account_name: { x: 1 }, account: ['y'], account_key: 7 },
+    { provider: 'codex', account_name: true, account: 'plain' }
+  ]));
+  assert.equal(a.id, '7');
+  assert.equal(a.name, '7');
+  assert.equal(b.name, 'plain');
+});

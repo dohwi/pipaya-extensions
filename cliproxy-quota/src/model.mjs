@@ -3,16 +3,20 @@
 // window they have used. Nothing here is a guess: a value the plugin did not report is left out, never shown as 0%.
 
 /** The provider an account belongs to, as the strip names its tile. Unknown providers keep their own name. */
-const PROVIDERS = {
+const PROVIDERS = Object.freeze(Object.assign(Object.create(null), {
   claude: 'Claude', anthropic: 'Claude',
   codex: 'Codex', openai: 'Codex', gpt: 'Codex',
   gemini: 'Gemini', 'gemini-cli': 'Gemini', google: 'Gemini',
   antigravity: 'Antigravity',
   mistral: 'Mistral', 'mistral-vibe': 'Mistral'
-};
+}));
+// Own keys only: a provider named "constructor" or "__proto__" must not read an inherited value.
+const own = (table, key) => (Object.prototype.hasOwnProperty.call(table, key) ? table[key] : undefined);
 export function providerLabel(provider) {
-  const key = String(provider || '').toLowerCase().trim();
-  if (PROVIDERS[key]) return PROVIDERS[key];
+  if (typeof provider !== 'string') return '';
+  const key = provider.toLowerCase().trim();
+  const known = own(PROVIDERS, key);
+  if (known) return known;
   const clean = key.replace(/[^\w .-]/g, '').slice(0, 30);
   return clean ? clean[0].toUpperCase() + clean.slice(1) : '';
 }
@@ -21,36 +25,48 @@ export function providerLabel(provider) {
 export const tileName = provider => `CLIProxy · ${provider}`;
 
 // Window names the plugin uses for the main 5-hour / weekly windows; anything else keeps its own name.
-const WINDOW_NAMES = {
+const WINDOW_NAMES = Object.freeze(Object.assign(Object.create(null), {
   'five-hour': '5-hour', '5h': '5-hour', primary: '5-hour', 'five hour limit remaining': '5-hour',
   weekly: 'Weekly', '7d': 'Weekly', secondary: 'Weekly', 'weekly limit remaining': 'Weekly',
   monthly: 'Monthly', 'api-monthly': 'API monthly'
-};
+}));
 function windowLabel(w) {
-  const parts = String(w?.name || '').split(' / ');
+  const parts = String(typeof w?.name === 'string' ? w.name : '').split(' / ');
   const base = parts.at(-1).trim();
-  const minutes = Number(w?.window_minutes);
-  if (minutes === 300) return '5-hour';
-  if (minutes === 10080) return 'Weekly';
-  const known = WINDOW_NAMES[base.toLowerCase()];
+  // The name wins: a model-scoped weekly window ("weekly-opus") is also 10080 minutes long, and naming it by its length
+  // would give two accounts' windows the same "Weekly" label. The length only names a window the plugin left unnamed.
+  const known = own(WINDOW_NAMES, base.toLowerCase());
   if (known) return known;
   // model-scoped weekly windows ("weekly-opus") read as "Weekly · opus", like the app's own CLI windows
   const scoped = /^weekly[-_ ](.+)$/i.exec(base);
   if (scoped) return `Weekly · ${scoped[1].slice(0, 24)}`;
-  return base.slice(0, 40);
+  if (base) return base.slice(0, 40);
+  const minutes = finiteNumber(w?.window_minutes);
+  if (minutes === 300) return '5-hour';
+  if (minutes === 10080) return 'Weekly';
+  return '';
 }
 /** Antigravity keeps model pools apart ("Gemini Models / Five Hour Limit Remaining"): the pool becomes the group. */
 function windowGroup(w) {
-  const parts = String(w?.name || '').split(' / ');
+  const parts = String(typeof w?.name === 'string' ? w.name : '').split(' / ');
   return parts.length > 1 ? parts[0].trim().slice(0, 40) : undefined;
+}
+/**
+ * A real number, or null. Only numbers and numeric strings count: `Number(false)`, `Number([])`, `Number(' ')` and
+ * `Number(null)` are all 0, which would show an unknown window as 0% (or 100%) used.
+ */
+function finiteNumber(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string' && /^\s*[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?\s*$/.test(v)) return Number(v);
+  return null;
 }
 function usedPercent(w) {
   if (!w || typeof w !== 'object') return null;
   if (w.limit_reached === true) return 100;
-  const u = Number(w.used_percent);
-  if (w.used_percent !== null && w.used_percent !== undefined && w.used_percent !== '' && Number.isFinite(u)) return Math.min(100, Math.max(0, u));
-  const r = Number(w.remaining_percent);
-  if (w.remaining_percent !== null && w.remaining_percent !== undefined && w.remaining_percent !== '' && Number.isFinite(r)) return Math.min(100, Math.max(0, 100 - r));
+  const u = finiteNumber(w.used_percent);
+  if (u !== null) return Math.min(100, Math.max(0, u));
+  const r = finiteNumber(w.remaining_percent);
+  if (r !== null) return Math.min(100, Math.max(0, 100 - r));
   return null;
 }
 const epoch = value => {
@@ -63,7 +79,8 @@ export function observedAt(account) {
     .map(v => (typeof v === 'string' ? Date.parse(v) : NaN)).filter(t => Number.isFinite(t) && t > 0);
   return times.length ? Math.max(...times) : null;
 }
-const clean = s => String(s ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+// text fields only: an object or list as a name would read "[object Object]"
+const clean = s => (typeof s === 'string' || (typeof s === 'number' && Number.isFinite(s)) ? String(s) : '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
 
 export const MAX_ACCOUNTS = 50;
 export const MAX_WINDOWS = 12;
@@ -98,8 +115,8 @@ export function accountsFromSnapshot(snapshot) {
       const label = windowLabel(w);
       if (used === null || !label) continue;
       const group = windowGroup(w);
-      const minutes = Number(w.window_minutes);
-      windows.push({ label, ...(group ? { group } : {}), usedPercent: used, windowMinutes: Number.isFinite(minutes) && minutes > 0 ? minutes : null, resetsAt: epoch(w.reset_at) });
+      const minutes = finiteNumber(w.window_minutes);
+      windows.push({ label, ...(group ? { group } : {}), usedPercent: used, windowMinutes: minutes !== null && minutes > 0 ? minutes : null, resetsAt: epoch(w.reset_at) });
       if (windows.length >= MAX_WINDOWS) break;
     }
     const failed = a.status === 'error' || a.status === 'stale' || a.stale === true;
@@ -117,8 +134,8 @@ export function accountsFromSnapshot(snapshot) {
 
 export function pollDelay(snapshot, settings = {}) {
   if (snapshot?.snapshot_complete === false || snapshot?.collection_in_progress === true) return 2000;
-  const seconds = Number(settings.pollSeconds);
-  if (Number.isFinite(seconds) && seconds > 0) return Math.min(900000, Math.max(10000, seconds * 1000));
+  const seconds = finiteNumber(settings?.pollSeconds);
+  if (seconds !== null && seconds > 0) return Math.min(900000, Math.max(10000, seconds * 1000));
   const hint = snapshot?.next_poll_hint_ms;
   return typeof hint === 'number' && Number.isFinite(hint) && hint > 0 ? Math.min(900000, Math.max(10000, hint)) : 60000;
 }

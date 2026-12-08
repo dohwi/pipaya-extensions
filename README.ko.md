@@ -18,8 +18,8 @@
 
 | 폴더 | 종류 | 설명 |
 |---|---|---|
-| [cliproxy-quota](cliproxy-quota) | client | CLIProxyAPI 서버(`cliproxyapi-plugin-quota-monitor`)의 계정 잔량을 pipaya 앱의 잔량 표시줄에 넣음 |
-| [quota-monitor](quota-monitor) | client | **지원 종료**. `cliproxy-quota`와 앱 자체 잔량 표시줄로 대체. 이전 pipaya 앱용으로 남겨 둠 |
+| [cliproxy-quota](cliproxy-quota) | client | CLIProxyAPI 서버(`cliproxyapi-plugin-quota-monitor`)의 계정 잔량을 pipaya 앱의 잔량 표시줄에 넣음 (지금은 카나리 앱만) |
+| [quota-monitor](quota-monitor) | client | **교체 예정**. 카나리 앱은 `cliproxy-quota`와 앱 자체 잔량 표시줄로 대체. stable 앱은 계속 이 확장을 씀 |
 | [server-sync](server-sync) | server | 두 pipaya 서버의 설정·확장·스킬·모델 연결을 동기화 |
 
 ## 설치

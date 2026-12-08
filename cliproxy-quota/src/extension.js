@@ -13,13 +13,22 @@ await readAppLanguage();
 let settings = await sdk.settings.get();
 setLanguage(settings?.language, appLanguage);
 
-// Quota data is served only on the authenticated management route. The host adds `Authorization: Bearer <httpToken>`
-// from this extension's own settings; the extension never sees the token and cannot choose another origin or header.
+// Quota data is served only on the authenticated management route. The host sends the request to `httpOrigin` and adds
+// `Authorization: Bearer <httpToken>` from this extension's settings; the worker cannot pick another origin or header.
+// The worker can read its own settings, the key included (`sdk.settings.get`): it uses the key only to tell whether it
+// changed, never sends, logs or shows it, and keeps only a one-way fingerprint of a rejected one.
 const QUOTA_PATH = '/v0/management/plugins/quota-monitor/data/accounts';
 // CLIProxyAPI bans an IP for 30 minutes after five rejected management requests, so a missing or rejected key is never
-// retried: requests resume only once the stored key itself changes.
-let rejectedKey = null;
-const keyOf = value => (typeof value?.httpToken === 'string' ? value.httpToken.trim() : '');
+// retried: requests resume only once the stored key (or the address) changes.
+let rejected = null;
+/** A short one-way fingerprint (FNV-1a) of origin + key: enough to notice a change, useless as the key itself. */
+function fingerprint(origin, key) {
+  let h = 0x811c9dc5;
+  for (const ch of `${origin}\u0000${key}`) { h ^= ch.codePointAt(0); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(16);
+}
+const originOf = value => (typeof value?.httpOrigin === 'string' ? value.httpOrigin.trim() : '');
+const hasKey = value => typeof value?.httpToken === 'string' && value.httpToken.trim() !== '';
 
 let problem = '';
 let shown = '';
@@ -35,9 +44,16 @@ async function showProblem(text) {
 
 /** The last accounts the app was given; a failed read keeps them (marked by the app as old by their checkedAt). */
 let accounts = [];
-async function publish(next) {
+/** Which server (origin + key fingerprint) `accounts` came from: a failed read keeps them only for that same server. */
+let accountsFrom = null;
+async function publish(next, from) {
   accounts = next;
+  accountsFrom = next.length ? from : null;
   if (typeof limits?.set === 'function') await limits.set(accounts);
+}
+/** Another server or key than the shown accounts came from: drop them before anything else can fail. */
+async function forgetOther(from) {
+  if (accountsFrom !== null && accountsFrom !== from) await publish([], null);
 }
 
 let pending = null;
@@ -66,18 +82,20 @@ function refresh() {
       // Re-read the (local, free) settings so a corrected key or interval applies without a reload.
       settings = await sdk.settings.get();
       setLanguage(settings?.language, appLanguage);
-      const key = keyOf(settings);
-      if (!key) {
-        // nothing configured: no accounts, and no nagging (the form says what to fill in)
-        await publish([]);
-        await showProblem(settings?.httpOrigin ? t('needKey') : '');
+      const origin = originOf(settings);
+      if (!origin || !hasKey(settings)) {
+        // nothing (or half) configured: no accounts, and no nagging beyond what the form asks for
+        await publish([], null);
+        await showProblem(origin ? t('needKey') : '');
         delay = 15000;
         return;
       }
-      if (key === rejectedKey) throw Object.assign(new Error(t('badKey')), { authBlocked: true });
+      const from = fingerprint(origin, settings.httpToken.trim());
+      await forgetOther(from);
+      if (from === rejected) throw Object.assign(new Error(t('badKey')), { authBlocked: true });
       const response = await sdk.http.requestJson({ path: QUOTA_PATH });
       if (response.status === 401 || response.status === 403) {
-        rejectedKey = key;
+        rejected = from;
         throw Object.assign(new Error(t('badKey')), { authBlocked: true });
       }
       if (response.status < 200 || response.status >= 300) throw new Error(t('serverError', { status: response.status }));
@@ -89,7 +107,7 @@ function refresh() {
         if (error?.code === 'waiting') { delay = 2000; return; } // first collection still running: keep what is shown
         throw Object.assign(new Error(t(error?.code === 'checkConfig' ? 'checkConfig' : 'cannotRead')), { code: error?.code });
       }
-      await publish(next);
+      await publish(next, from);
       await showProblem('');
       failures = 0;
     } catch (error) {

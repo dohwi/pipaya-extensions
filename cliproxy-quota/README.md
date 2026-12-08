@@ -26,13 +26,18 @@ Replaces **quota-monitor**, which drew its own gauges and also read pipaya's CLI
 
 ## Requirements
 
-- A pipaya app with account limits (the `account-limits` extension permission). Older apps refuse to install the package.
+- A pipaya app with account limits (the `account-limits` extension permission): **canary builds for now**. Stable apps refuse to install the package until account limits reach stable.
 - A CLIProxyAPI server with the [cliproxyapi-plugin-quota-monitor](https://github.com/dohwi/cliproxyapi-plugin-quota-monitor) plugin (v0.9.12+ for full account names).
 - The CLIProxyAPI **management key**.
 
 ## Install
 
-**Settings → Extensions → Marketplace → CLIProxy Quota**, or import `dist/cliproxy-quota.json`. Fill in:
+While account limits are in canary, this extension is not in the stable marketplace yet. On a **canary** app:
+
+- **Marketplace (canary):** Settings → Extensions → Marketplace → CLIProxy Quota, when the canary catalog lists it.
+- **File:** download `dist/cliproxy-quota.json` from this folder (the commit the canary catalog pins), then Settings → Extensions → Add from file.
+
+The stable marketplace listing follows once account limits ship in a stable app. Then fill in:
 
 | Setting | Default | Description |
 | --- | :---: | --- |
@@ -53,8 +58,10 @@ Coming from quota-monitor: settings do not carry over (a new id). Enter the addr
 | `context` | Read the app's language for the status line. |
 | `status` | One status line when something is wrong. |
 
-- Runs in pipaya's sandboxed worker. It only sends `GET <httpOrigin>/v0/management/plugins/quota-monitor/data/accounts`; the host adds the `Authorization: Bearer` header itself, so the key is never in the URL or the extension's code. No cookies, no redirects.
-- **CLIProxyAPI bans an IP for 30 minutes after five rejected management requests.** A rejected key is never sent again until you change it.
+- Runs in pipaya's sandboxed worker. It only sends `GET <httpOrigin>/v0/management/plugins/quota-monitor/data/accounts`; the host sends it to the address you set and adds the `Authorization: Bearer` header itself, so the key never goes in the URL and the worker cannot send it anywhere else. No cookies, no redirects.
+- The worker **can read its own settings, the key included**. It reads the key only to notice when it changes: it never sends, logs or displays it, and remembers a rejected one only as a one-way fingerprint.
+- **CLIProxyAPI bans an IP for 30 minutes after five rejected management requests.** A rejected key is never sent again until you change it (or the address).
+- Changing the address or key drops the accounts read from the previous server at once, even if the new one cannot be read.
 - The management key is stored on the pipaya server (a `secret` field: masked, left out of exports) and shared by its devices.
 - Account names (the plugin's `account_name`, else its masked `account`) are shown in the sheet, on your devices only.
 
