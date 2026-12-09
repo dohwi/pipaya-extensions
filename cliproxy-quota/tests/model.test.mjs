@@ -159,3 +159,27 @@ test('the account CLIProxyAPI serves now (current_account) is marked inUse; only
   ]));
   assert.deepEqual(out.map((a) => [a.id, a.inUse === true, 'inUse' in a]), [['a', true, true], ['b', false, false], ['c', false, false], ['d', false, false], ['e', false, false]]);
 });
+
+test('codex: a slot is named by its measured length; a feature limit becomes its own pool', () => {
+  const [a] = accountsFromSnapshot(snap([{ provider: 'codex', account_key: 'pro', windows: [
+    { name: 'primary', window_minutes: 10080, used_percent: 100, limit_reached: true },
+    { name: 'imagegen-primary', limit_name: 'GPT Image', window_minutes: 1440, used_percent: 0 },
+    { name: 'code-review-secondary', used_percent: 10 },
+    { name: 'codex-bengalfox-primary', window_minutes: 300, remaining_percent: 80 },
+    { name: 'secondary', window_minutes: 43200, used_percent: 5 },
+    { name: 'primary', used_percent: 1 }
+  ] }]));
+  assert.deepEqual(a.windows.map(w => [w.group ?? '', w.label, w.usedPercent]), [
+    ['', 'Weekly', 100], ['GPT Image', '1-day', 0], ['Code Review', 'Weekly', 10], ['Spark', '5-hour', 20], ['', '30-day', 5], ['', '5-hour', 1]
+  ]);
+  // a model-scoped weekly name still wins over its length
+  const [b] = accountsFromSnapshot(snap([{ provider: 'claude', account: 'c', windows: [{ name: 'weekly-opus', window_minutes: 10080, used_percent: 1 }] }]));
+  assert.equal(b.windows[0].label, 'Weekly · opus');
+});
+
+test('claude: the pay-as-you-go overage row is no plan window', () => {
+  const [a] = accountsFromSnapshot(snap([{ provider: 'claude', account: 'c', windows: [
+    { name: 'five-hour', window_minutes: 300, used_percent: 10 }, { name: 'overage', used_percent: 100 }, { name: 'Overage_extra', used_percent: 100 }, { name: 'overaged', used_percent: 1 }
+  ] }]));
+  assert.deepEqual(a.windows.map(w => w.label), ['5-hour', 'overaged']);
+});
