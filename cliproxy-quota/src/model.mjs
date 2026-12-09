@@ -125,6 +125,8 @@ export function accountsFromSnapshot(snapshot) {
       id, provider: tileName(provider), name: name || id,
       status: failed && !windows.length ? 'error' : windows.length ? 'ok' : 'unavailable',
       ...(checked ? { checkedAt: checked } : {}),
+      // the plugin marks per provider the account CLIProxyAPI served last (`current_account`): the app puts it first, framed
+      ...(a.current_account === true ? { inUse: true } : {}),
       windows
     });
     if (out.length >= MAX_ACCOUNTS) break;
