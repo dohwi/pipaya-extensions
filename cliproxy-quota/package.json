@@ -1,0 +1,26 @@
+{
+  "name": "pipaya-extension-cliproxy-quota",
+  "version": "1.0.0",
+  "description": "Feeds the accounts of a CLIProxyAPI server (with the cliproxyapi-plugin-quota-monitor plugin) into pipaya's own limit strip: each provider (Claude, Codex, Gemini, Antigravity, Mistral) gets a CLIProxy tile beside the agent CLIs, every account with its 5-hour, weekly and monthly windows in the sheet. Draws nothing itself; needs a pipaya app with account limits.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "check": "npm run build && npm test"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dohwi/pipaya-extensions.git",
+    "directory": "cliproxy-quota"
+  },
+  "author": "dohwi",
+  "pipaya": {
+    "title": "CLIProxy Quota",
+    "descriptions": {
+      "en": "Feeds the accounts of a CLIProxyAPI server (with the cliproxyapi-plugin-quota-monitor plugin) into pipaya's own limit strip: each provider (Claude, Codex, Gemini, Antigravity, Mistral) gets a CLIProxy tile beside the agent CLIs, every account with its 5-hour, weekly and monthly windows in the sheet. Draws nothing itself; needs a pipaya app with account limits.",
+      "ko": "CLIProxyAPI 서버(cliproxyapi-plugin-quota-monitor 플러그인 설치)의 계정 잔량을 pipaya 앱의 잔량 표시줄에 넣어 줍니다. 공급자(Claude · Codex · Gemini · Antigravity · Mistral)마다 에이전트 CLI 옆에 CLIProxy 타일이 생기고, 계정별 5시간 · 주간 · 월간 잔량은 시트에서 봅니다. 화면은 앱이 그리며, 계정 잔량을 지원하는 pipaya 앱이 필요합니다."
+    }
+  }
+}

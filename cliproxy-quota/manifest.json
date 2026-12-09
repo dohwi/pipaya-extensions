@@ -1,0 +1,78 @@
+{
+  "id": "cliproxy-quota",
+  "name": "CLIProxy Quota",
+  "version": "1.0.0",
+  "sdkVersion": 1,
+  "description": "Feeds the accounts of a CLIProxyAPI server (with the cliproxyapi-plugin-quota-monitor plugin) into pipaya's own limit strip: each provider (Claude, Codex, Gemini, Antigravity, Mistral) gets a CLIProxy tile beside the agent CLIs, every account with its 5-hour, weekly and monthly windows in the sheet. Draws nothing itself; needs a pipaya app with account limits.",
+  "descriptions": {
+    "en": "Feeds the accounts of a CLIProxyAPI server (with the cliproxyapi-plugin-quota-monitor plugin) into pipaya's own limit strip: each provider (Claude, Codex, Gemini, Antigravity, Mistral) gets a CLIProxy tile beside the agent CLIs, every account with its 5-hour, weekly and monthly windows in the sheet. Draws nothing itself; needs a pipaya app with account limits.",
+    "ko": "CLIProxyAPI 서버(cliproxyapi-plugin-quota-monitor 플러그인 설치)의 계정 잔량을 pipaya 앱의 잔량 표시줄에 넣어 줍니다. 공급자(Claude · Codex · Gemini · Antigravity · Mistral)마다 에이전트 CLI 옆에 CLIProxy 타일이 생기고, 계정별 5시간 · 주간 · 월간 잔량은 시트에서 봅니다. 화면은 앱이 그리며, 계정 잔량을 지원하는 pipaya 앱이 필요합니다."
+  },
+  "translations": {
+    "ko": {
+      "CLIProxyAPI address": "CLIProxyAPI 주소",
+      "Origin only, no path or credentials": "경로·계정 없이 origin만",
+      "Management key": "관리 키",
+      "Stored on the pipaya server and shared by its devices; left out of settings exports.": "pipaya 서버에 저장되어 연결된 기기가 함께 씁니다. 설정 내보내기에서는 제외됩니다.",
+      "Language": "언어",
+      "For this extension's status line. Auto follows the app.": "이 확장의 상태 줄 언어입니다. 자동은 앱 언어를 따릅니다.",
+      "Auto (app language)": "자동 (앱 언어)",
+      "Refresh interval (seconds)": "갱신 주기(초)",
+      "Empty follows the server's hint (about a minute)": "비우면 서버가 알려 준 간격(약 1분)을 따릅니다"
+    }
+  },
+  "permissions": [
+    "account-limits",
+    "http-write",
+    "events",
+    "context",
+    "status"
+  ],
+  "settings": [
+    {
+      "key": "httpOrigin",
+      "type": "string",
+      "label": "CLIProxyAPI address",
+      "description": "Origin only, no path or credentials",
+      "placeholder": "http://localhost:8317",
+      "format": "origin"
+    },
+    {
+      "key": "httpToken",
+      "type": "string",
+      "label": "Management key",
+      "description": "Stored on the pipaya server and shared by its devices; left out of settings exports.",
+      "secret": true
+    },
+    {
+      "key": "language",
+      "type": "select",
+      "label": "Language",
+      "description": "For this extension's status line. Auto follows the app.",
+      "default": "auto",
+      "options": [
+        {
+          "value": "auto",
+          "label": "Auto (app language)"
+        },
+        {
+          "value": "ko",
+          "label": "한국어"
+        },
+        {
+          "value": "en",
+          "label": "English"
+        }
+      ]
+    },
+    {
+      "key": "pollSeconds",
+      "type": "number",
+      "label": "Refresh interval (seconds)",
+      "description": "Empty follows the server's hint (about a minute)",
+      "min": 10,
+      "max": 900
+    }
+  ],
+  "settingsScope": "server"
+}

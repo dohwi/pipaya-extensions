@@ -18,7 +18,8 @@
 
 | Folder | Kind | What it does |
 |---|---|---|
-| [quota-monitor](quota-monitor) | client | Claude, GPT and Antigravity quota gauges in the header (requires CLIProxyAPI + `cliproxyapi-plugin-quota-monitor`) |
+| [cliproxy-quota](cliproxy-quota) | client | Puts a CLIProxyAPI server's accounts (`cliproxyapi-plugin-quota-monitor`) into pipaya's own limit strip (canary apps for now) |
+| [quota-monitor](quota-monitor) | client | **Being replaced** by `cliproxy-quota` and the app's own limit strip (canary). Still the one for stable apps |
 | [server-sync](server-sync) | server | Keeps two pipaya servers in step (settings, extensions, skills, models) |
 
 ## Install
