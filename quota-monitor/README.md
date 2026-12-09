@@ -11,10 +11,7 @@
 </div>
 
 > [!IMPORTANT]
-> **Being replaced.** pipaya canary builds show agent-CLI account limits themselves (the limit strip in the header), and
-> the CLIProxyAPI accounts come in through [cliproxy-quota](../cliproxy-quota), which draws nothing of its own. On a
-> canary app, install that, enter the same address and key, and remove this one. Stable apps keep using this extension
-> until account limits reach stable; it gets no new features.
+> **Legacy extension.** pipaya v0.11.2 shows CLI limits natively. For CLIProxyAPI accounts, install [CLIProxy Quota](../cliproxy-quota) and re-enter the address and management key. Once the new readings appear, disable or remove this extension. Older apps can keep using it.
 
 | Header gauges | Hover popover |
 | :---: | :---: |

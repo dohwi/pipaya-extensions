@@ -26,18 +26,15 @@ Replaces **quota-monitor**, which drew its own gauges and also read pipaya's CLI
 
 ## Requirements
 
-- A pipaya app with account limits (the `account-limits` extension permission): **canary builds for now**. Stable apps refuse to install the package until account limits reach stable.
+- pipaya stable v0.11.2 or later, or a canary with the `account-limits` permission. Older stable clients can keep Quota Monitor.
 - A CLIProxyAPI server with the [cliproxyapi-plugin-quota-monitor](https://github.com/dohwi/cliproxyapi-plugin-quota-monitor) plugin (v0.9.12+ for full account names).
 - The CLIProxyAPI **management key**.
 
 ## Install
 
-While account limits are in canary, this extension is not in the stable marketplace yet. On a **canary** app:
+Install **CLIProxy Quota** from **Settings → Extensions → Marketplace**, or import `dist/cliproxy-quota.json` from this release.
 
-- **Marketplace (canary):** Settings → Extensions → Marketplace → CLIProxy Quota, when the canary catalog lists it.
-- **File:** download `dist/cliproxy-quota.json` from this folder (the commit the canary catalog pins), then Settings → Extensions → Add from file.
-
-The stable marketplace listing follows once account limits ship in a stable app. Then fill in:
+Configuration:
 
 | Setting | Default | Description |
 | --- | :---: | --- |
