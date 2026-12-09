@@ -26,18 +26,15 @@ pipaya는 에이전트 CLI 계정의 잔량을 **잔량 표시줄**(데스크톱
 
 ## 필요한 것
 
-- 계정 잔량(확장 권한 `account-limits`)을 지원하는 pipaya 앱. **지금은 카나리 빌드만** 해당합니다. 계정 잔량이 stable에 들어가기 전까지 stable 앱은 패키지 설치를 거부합니다.
+- pipaya 정식 v0.11.2 이상 또는 `account-limits` 권한을 지원하는 카나리 앱. 이전 정식 버전에서는 Quota Monitor를 그대로 사용하세요.
 - [cliproxyapi-plugin-quota-monitor](https://github.com/dohwi/cliproxyapi-plugin-quota-monitor) 플러그인을 설치한 CLIProxyAPI 서버(계정 전체 이름은 v0.9.12 이상).
 - CLIProxyAPI **관리 키**.
 
 ## 설치
 
-계정 잔량이 카나리 단계라 아직 stable 마켓플레이스에는 없습니다. **카나리** 앱에서:
+**설정 → 확장 → 마켓플레이스 → CLIProxy Quota**에서 설치합니다. 파일로 설치하려면 이 릴리스의 `dist/cliproxy-quota.json`을 선택하세요.
 
-- **마켓플레이스(카나리):** 카나리 카탈로그에 올라와 있으면 설정 → 확장 → 마켓플레이스 → CLIProxy Quota.
-- **파일:** 이 폴더의 `dist/cliproxy-quota.json`(카나리 카탈로그가 고정한 커밋)을 받아 설정 → 확장 → 파일로 추가.
-
-stable 마켓플레이스 등록은 계정 잔량이 stable 앱에 들어간 뒤에 합니다. 설정 항목:
+설정 항목:
 
 | 설정 | 기본값 | 설명 |
 | --- | :---: | --- |
