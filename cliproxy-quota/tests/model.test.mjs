@@ -148,3 +148,14 @@ test('names and ids take text only, never "[object Object]"', () => {
   assert.equal(a.name, '7');
   assert.equal(b.name, 'plain');
 });
+
+test('the account CLIProxyAPI serves now (current_account) is marked inUse; only a literal true counts', () => {
+  const out = accountsFromSnapshot(snap([
+    { provider: 'claude', account_key: 'a', current_account: true, windows: [{ name: 'five_hour', window_minutes: 300, used_percent: 10 }] },
+    { provider: 'claude', account_key: 'b', windows: [{ name: 'five_hour', window_minutes: 300, used_percent: 10 }] },
+    { provider: 'claude', account_key: 'c', current_account: 'true', windows: [{ name: 'five_hour', window_minutes: 300, used_percent: 10 }] },
+    { provider: 'codex', account_key: 'd', current_account: 1, windows: [{ name: 'primary', window_minutes: 10080, used_percent: 10 }] },
+    { provider: 'codex', account_key: 'e', current_account: false, windows: [{ name: 'primary', window_minutes: 10080, used_percent: 10 }] }
+  ]));
+  assert.deepEqual(out.map((a) => [a.id, a.inUse === true, 'inUse' in a]), [['a', true, true], ['b', false, false], ['c', false, false], ['d', false, false], ['e', false, false]]);
+});

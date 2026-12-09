@@ -16,6 +16,7 @@ pipaya shows how much of each agent-CLI account's plan limit is left in its **li
 
 - One tile per provider, named `CLIProxy · Claude`, `CLIProxy · Codex`, `CLIProxy · Gemini`, `CLIProxy · Antigravity`, `CLIProxy · Mistral`, beside the app's own CLI tiles (never merged into them). The tile shows the tightest window of its accounts.
 - The sheet lists every account with each window the plugin measured: 5-hour, weekly, per-model weekly (`Weekly · opus`), monthly, and Antigravity's model pools as groups. Reset times included.
+- The account CLIProxyAPI is serving now (the plugin's `current_account`, one per provider) leads its tile's usable accounts with a blue frame and a "사용 중" (in use) badge, in a pipaya app that supports it (older apps ignore it).
 - Disabled accounts are left out. A failed read keeps the last numbers; nothing unknown is ever shown as 0%.
 - Show or hide each tile, and set the low-limit alert, in **Settings → General → 계정 잔량 (Account limits)**. Alerts are raised only for the app's own CLI accounts.
 - Problems (no key, rejected key, server error) appear as one line in the status bar.
