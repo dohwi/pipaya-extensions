@@ -30,11 +30,43 @@ const WINDOW_NAMES = Object.freeze(Object.assign(Object.create(null), {
   weekly: 'Weekly', '7d': 'Weekly', secondary: 'Weekly', 'weekly limit remaining': 'Weekly',
   monthly: 'Monthly', 'api-monthly': 'API monthly'
 }));
+const SLOTS = new Set(['primary', 'secondary']);
+/** A window length as the app's own CLI readings name it ("5-hour", "Weekly", "1-day"), '' when unknown. */
+function byLength(minutes) {
+  if (minutes === null || minutes <= 0) return '';
+  if (minutes === 10080) return 'Weekly';
+  if (minutes % 1440 === 0) return `${minutes / 1440}-day`;
+  if (minutes % 60 === 0) return `${minutes / 60}-hour`;
+  return `${minutes}-minute`;
+}
+// Codex feature limits the plugin passes as `<feature>-primary|secondary` (WHAM additional_rate_limits)
+const FEATURES = Object.freeze(Object.assign(Object.create(null), {
+  imagegen: 'GPT Image', 'image-gen': 'GPT Image', 'gpt-image': 'GPT Image', 'code-review': 'Code Review', bengalfox: 'Spark'
+}));
+/**
+ * A Codex feature limit (`imagegen-primary`, limit_name "GPT Image", 1440 min) as its own pool, the way the app reads its
+ * own Codex CLI: group "GPT Image", label "1-day". Kept out of the account's main windows (its tile bars, "used up").
+ */
+function featureWindow(w, base) {
+  const m = /^(?:codex-)?(.+?)-(primary|secondary)$/i.exec(base);
+  if (!m) return null;
+  const slug = m[1].toLowerCase();
+  const known = own(FEATURES, slug.replace(/-\d+$/, ''));
+  const group = (clean(w?.limit_name) || known || slug.split('-').map(p => (p ? p[0].toUpperCase() + p.slice(1) : '')).join(' ')).slice(0, 40);
+  const label = byLength(finiteNumber(w?.window_minutes)) || (m[2].toLowerCase() === 'secondary' ? 'Weekly' : 'Limit');
+  return group ? { group, label } : null;
+}
 function windowLabel(w) {
   const parts = String(typeof w?.name === 'string' ? w.name : '').split(' / ');
   const base = parts.at(-1).trim();
   // The name wins: a model-scoped weekly window ("weekly-opus") is also 10080 minutes long, and naming it by its length
   // would give two accounts' windows the same "Weekly" label. The length only names a window the plugin left unnamed.
+  // Except a Codex slot (`primary`, `secondary`): it says where the window sits, not how long it is (a plan without a
+  // 5-hour window sends its weekly one as `primary`), so its measured length names it when there is one.
+  if (SLOTS.has(base.toLowerCase())) {
+    const measured = byLength(finiteNumber(w?.window_minutes));
+    if (measured) return measured;
+  }
   const known = own(WINDOW_NAMES, base.toLowerCase());
   if (known) return known;
   // model-scoped weekly windows ("weekly-opus") read as "Weekly · opus", like the app's own CLI windows
@@ -111,10 +143,14 @@ export function accountsFromSnapshot(snapshot) {
     const id = n > 1 ? `${base}#${n}` : base;
     const windows = [];
     for (const w of Array.isArray(a.windows) ? a.windows : []) {
+      // Claude's pay-as-you-go billing row (`overage`, 100% when overage is off) is no plan window: the plugin's own
+      // dashboard leaves it out too.
+      if (/^overage(?:[-_ ]|$)/i.test(String(typeof w?.name === 'string' ? w.name : ''))) continue;
       const used = usedPercent(w);
-      const label = windowLabel(w);
+      const feature = featureWindow(w, String(typeof w?.name === 'string' ? w.name : '').trim());
+      const label = feature?.label ?? windowLabel(w);
       if (used === null || !label) continue;
-      const group = windowGroup(w);
+      const group = feature?.group ?? windowGroup(w);
       const minutes = finiteNumber(w.window_minutes);
       windows.push({ label, ...(group ? { group } : {}), usedPercent: used, windowMinutes: minutes !== null && minutes > 0 ? minutes : null, resetsAt: epoch(w.reset_at) });
       if (windows.length >= MAX_WINDOWS) break;

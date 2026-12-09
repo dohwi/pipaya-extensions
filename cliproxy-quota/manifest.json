@@ -1,7 +1,7 @@
 {
   "id": "cliproxy-quota",
   "name": "CLIProxy Quota",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "sdkVersion": 1,
   "description": "Feeds the accounts of a CLIProxyAPI server (with the cliproxyapi-plugin-quota-monitor plugin) into pipaya's own limit strip: each provider (Claude, Codex, Gemini, Antigravity, Mistral) gets a CLIProxy tile beside the agent CLIs, every account with its 5-hour, weekly and monthly windows in the sheet. Draws nothing itself; needs a pipaya app with account limits.",
   "descriptions": {
