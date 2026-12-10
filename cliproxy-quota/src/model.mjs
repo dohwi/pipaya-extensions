@@ -101,6 +101,17 @@ function usedPercent(w) {
   if (r !== null) return Math.min(100, Math.max(0, 100 - r));
   return null;
 }
+/**
+ * A money budget's spend (Mistral's monthly dollars: `budget_used` of `budget_total` in `currency`), for the app to show
+ * as "$18 / $150" beside the bar. Null when the plugin sends none or nonsense; older apps ignore the field.
+ */
+export function budgetAmount(w) {
+  const used = finiteNumber(w?.budget_used);
+  const limit = finiteNumber(w?.budget_total);
+  if (used === null || limit === null || used < 0 || limit <= 0) return null;
+  const currency = typeof w.currency === 'string' && /^[A-Za-z]{3}$/.test(w.currency.trim()) ? w.currency.trim().toUpperCase() : '';
+  return { used, limit, ...(currency ? { currency } : {}) };
+}
 const epoch = value => {
   const t = typeof value === 'string' ? Date.parse(value) : typeof value === 'number' ? (value < 1e12 ? value * 1000 : value) : NaN;
   return Number.isFinite(t) && t > 0 ? t : null;
@@ -152,7 +163,8 @@ export function accountsFromSnapshot(snapshot) {
       if (used === null || !label) continue;
       const group = feature?.group ?? windowGroup(w);
       const minutes = finiteNumber(w.window_minutes);
-      windows.push({ label, ...(group ? { group } : {}), usedPercent: used, windowMinutes: minutes !== null && minutes > 0 ? minutes : null, resetsAt: epoch(w.reset_at) });
+      const amount = budgetAmount(w);
+      windows.push({ label, ...(group ? { group } : {}), usedPercent: used, windowMinutes: minutes !== null && minutes > 0 ? minutes : null, resetsAt: epoch(w.reset_at), ...(amount ? { amount } : {}) });
       if (windows.length >= MAX_WINDOWS) break;
     }
     const failed = a.status === 'error' || a.status === 'stale' || a.stale === true;
