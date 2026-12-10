@@ -28,7 +28,7 @@ export const tileName = provider => `CLIProxy · ${provider}`;
 const WINDOW_NAMES = Object.freeze(Object.assign(Object.create(null), {
   'five-hour': '5-hour', '5h': '5-hour', primary: '5-hour', 'five hour limit remaining': '5-hour',
   weekly: 'Weekly', '7d': 'Weekly', secondary: 'Weekly', 'weekly limit remaining': 'Weekly',
-  monthly: 'Monthly', 'api-monthly': 'API monthly'
+  monthly: 'Monthly', 'api-monthly': 'Monthly · API'
 }));
 const SLOTS = new Set(['primary', 'secondary']);
 /** A window length as the app's own CLI readings name it ("5-hour", "Weekly", "1-day"), '' when unknown. */

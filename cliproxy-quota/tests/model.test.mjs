@@ -186,10 +186,12 @@ test('claude: the pay-as-you-go overage row is no plan window', () => {
 
 test('mistral: a money budget carries its spend and allowance; nonsense leaves the window without one', () => {
   const [a] = accountsFromSnapshot(snap([{ provider: 'mistral-vibe', account_key: 'm', windows: [
-    { name: 'vibe-monthly', window_minutes: 43200, used_percent: 1, budget_used: 1.5, budget_total: 150, currency: 'usd' },
+    { name: 'monthly', window_minutes: 43200, used_percent: 1, budget_used: 1.5, budget_total: 150, currency: 'usd' },
     { name: 'api-monthly', window_minutes: 43200, used_percent: 2, budget_used: 0.3, budget_total: 15 }
   ] }]));
   assert.deepEqual(a.windows.map(w => w.amount), [{ used: 1.5, limit: 150, currency: 'USD' }, { used: 0.3, limit: 15 }]);
+  // the app translates the kind and keeps the scope: 월간 · API
+  assert.deepEqual(a.windows.map(w => w.label), ['Monthly', 'Monthly · API']);
   assert.deepEqual(budgetAmount({ budget_used: '0', budget_total: '15', currency: ' EUR ' }), { used: 0, limit: 15, currency: 'EUR' });
   for (const w of [{}, { budget_used: 1 }, { budget_used: 1, budget_total: 0 }, { budget_used: -1, budget_total: 5 }, { budget_used: true, budget_total: 5 }, { budget_used: 1, budget_total: [] }, null]) {
     assert.equal(budgetAmount(w), null);
