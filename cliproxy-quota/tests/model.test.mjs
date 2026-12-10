@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { accountsFromSnapshot, pollDelay, providerLabel, observedAt, MAX_ACCOUNTS } from '../src/model.mjs';
+import { accountsFromSnapshot, budgetAmount, pollDelay, providerLabel, observedAt, MAX_ACCOUNTS } from '../src/model.mjs';
 
 const snap = (accounts, extra = {}) => ({ configured: true, snapshot_complete: true, accounts, ...extra });
 
@@ -182,4 +182,19 @@ test('claude: the pay-as-you-go overage row is no plan window', () => {
     { name: 'five-hour', window_minutes: 300, used_percent: 10 }, { name: 'overage', used_percent: 100 }, { name: 'Overage_extra', used_percent: 100 }, { name: 'overaged', used_percent: 1 }
   ] }]));
   assert.deepEqual(a.windows.map(w => w.label), ['5-hour', 'overaged']);
+});
+
+test('mistral: a money budget carries its spend and allowance; nonsense leaves the window without one', () => {
+  const [a] = accountsFromSnapshot(snap([{ provider: 'mistral-vibe', account_key: 'm', windows: [
+    { name: 'vibe-monthly', window_minutes: 43200, used_percent: 1, budget_used: 1.5, budget_total: 150, currency: 'usd' },
+    { name: 'api-monthly', window_minutes: 43200, used_percent: 2, budget_used: 0.3, budget_total: 15 }
+  ] }]));
+  assert.deepEqual(a.windows.map(w => w.amount), [{ used: 1.5, limit: 150, currency: 'USD' }, { used: 0.3, limit: 15 }]);
+  assert.deepEqual(budgetAmount({ budget_used: '0', budget_total: '15', currency: ' EUR ' }), { used: 0, limit: 15, currency: 'EUR' });
+  for (const w of [{}, { budget_used: 1 }, { budget_used: 1, budget_total: 0 }, { budget_used: -1, budget_total: 5 }, { budget_used: true, budget_total: 5 }, { budget_used: 1, budget_total: [] }, null]) {
+    assert.equal(budgetAmount(w), null);
+  }
+  assert.deepEqual(budgetAmount({ budget_used: 1, budget_total: 5, currency: 'dollars' }), { used: 1, limit: 5 });
+  const [b] = accountsFromSnapshot(snap([{ provider: 'claude', account_key: 'c', windows: [{ name: 'five-hour', window_minutes: 300, used_percent: 5 }] }]));
+  assert.equal('amount' in b.windows[0], false);
 });
