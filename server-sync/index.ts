@@ -22,7 +22,11 @@ const CODE_TTL_MS = 120_000;
 const MAX_BACKUPS = 20;
 const SAFE_BACKUP_ID = /^[0-9]+-[a-f0-9]+$/;
 
-/** Rows mirrored by default. */
+/**
+ * Rows always considered, present or not (so a row deleted on one side is deleted on the other). Every other row of the
+ * `settings` table is mirrored too as soon as either side has it (`voice_input`, `fallback_model`, a key a newer app
+ * adds): settings sync by default, and what must stay on one server is listed in `NEVER_SYNCED` or the `syncignore`.
+ */
 const SYNCED_KEYS = [
 	"default_model", "default_workdir", "system_model", "image_model",
 	"mcp_servers", "compaction", "retention", "skills",
@@ -48,8 +52,20 @@ const EXTENSION_ID = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 /** This extension's own settings hold the peer address and token: never mirrored. */
 const SELF_ID = "server-sync";
 
-/** Never mirrored: per-device identity, token-adjacent or local-only rows. */
-const NEVER_SYNCED = new Set(["device_id", "default_approval", "retention_state", "session_retention_state"]);
+/**
+ * Never mirrored: per-device identity, runtime state of this server, and rows that hold this machine's folders or
+ * passwords. Keys with `:` (per-session, per-profile or per-provider rows such as `acp_catalog:<id>`,
+ * `endpoint_default:<json>`, `handoff_note:<session>`) never match `KEY` and so never travel either.
+ */
+const NEVER_SYNCED = new Set([
+	"device_id", "default_approval", "retention_state", "session_retention_state",
+	// the last voice connection test: each server tests its own path to the speech service
+	"voice_input_test",
+	// CLI accounts: local config folders, login state and proxy passwords
+	"acp_profiles", "acp_tty_migrated", "acp_session_mode",
+]);
+/** Whether a settings key may travel at all (before any `syncignore` rule). */
+const syncableKey = (k: string): boolean => KEY.test(k) && !NEVER_SYNCED.has(k);
 
 /** The same text in Korean and English: the settings page shows the reader's (`readonly` field, app 0.8.6+). */
 type Text = { ko: string; en: string };
@@ -171,10 +187,15 @@ export function followerFrom(v: unknown): FollowerInfo | null {
 export const followerSilent = (f: Pick<FollowerRecord, "interval" | "lastAt">, now = Date.now()): boolean =>
 	now - f.lastAt > Math.max(f.interval * 3, 180) * 1000;
 
-/** The effective key list: the built-ins plus the user's extras, minus the never-synced. */
-function effectiveKeys(extra: string | undefined): string[] {
+/** The effective key list: the built-ins, every row this server has, and the user's extras, minus the never-synced. */
+function effectiveKeys(extra: string | undefined, present: readonly string[] = []): string[] {
 	const list = String(extra ?? "").split(",").map((k) => k.trim()).filter(Boolean);
-	return [...new Set([...SYNCED_KEYS, ...list])].filter((k) => !NEVER_SYNCED.has(k));
+	return [...new Set([...SYNCED_KEYS, ...present, ...list])].filter(syncableKey).slice(0, MAX_KEYS);
+}
+
+/** Every key of the settings table (sorted), so a row a newer app adds is mirrored without a release of this extension. */
+function presentKeys(db: DatabaseLike): string[] {
+	return (db.query("SELECT key FROM settings ORDER BY key").all() as { key: string }[]).map((r) => r.key).filter(syncableKey);
 }
 
 /**
@@ -183,7 +204,7 @@ function effectiveKeys(extra: string | undefined): string[] {
  */
 function mirrorKeys(peerKeys: unknown, fallback: readonly string[]): string[] {
 	const raw = Array.isArray(peerKeys) ? peerKeys.filter((k): k is string => typeof k === "string" && KEY.test(k)) : [];
-	const keys = [...new Set(raw)].filter((k) => !NEVER_SYNCED.has(k)).slice(0, MAX_KEYS);
+	const keys = [...new Set(raw)].filter(syncableKey).slice(0, MAX_KEYS);
 	return keys.length ? keys : [...fallback];
 }
 
@@ -636,9 +657,8 @@ const RULES_HEADER = [
 	"# Matching paths are excluded from both pull and push on this server.",
 	"#",
 	"# Namespaces:",
-	"#   settings/<key>             default_model, default_workdir, system_model, image_model,",
-	"#                              compaction, retention, skills, disabled_tools,",
-	"#                              disabled_subagents, delegate_policy",
+	"#   settings/<key>             every app settings row (default_model, voice_input, compaction, ...);",
+	"#                              local state (voice_input_test, acp_profiles, ...) never syncs",
 	"#   mcp/<name>                 individual MCP server by name",
 	"#   extensions/<id>            extension install, settings, client state, code",
 	"#                              (or extensions/<id>/{install,settings,client,code})",
@@ -1066,7 +1086,15 @@ export default (pi: any) => {
 		return { list, states };
 	};
 
-	const keys = (): string[] => effectiveKeys(String(settings().keys ?? ""));
+	/** `list` plus the syncable keys a follower offers (at most `MAX_KEYS` in all). */
+	const withOffered = (list: readonly string[], offer: unknown): string[] =>
+		[...new Set([...list, ...(Array.isArray(offer) ? offer.filter((k): k is string => typeof k === "string" && syncableKey(k)) : [])])].slice(0, MAX_KEYS);
+	/** The rows this server mirrors: the built-ins, every row it holds (bar the never-synced), and the `keys` extras. */
+	const keys = (): string[] => {
+		let present: string[] = [];
+		try { present = withDb((conn) => presentKeys(conn)); } catch { /* no database yet: the built-ins */ }
+		return effectiveKeys(String(settings().keys ?? ""), present);
+	};
 	/** Of the keys in `list`, the ones allowed by `rules` (`mcp_servers` is kept whenever any `mcp/*` may be included). */
 	const allowedKeys = (list: readonly string[], rules: readonly SyncRule[] = activeRules()): string[] =>
 		list.filter((k) => (k === "mcp_servers" ? mayIncludeNamespace(rules, "mcp") : !isIgnoredPath(rules, `settings/${k}`)));
@@ -1255,7 +1283,12 @@ export default (pi: any) => {
 	 * cannot delete its row gets the route's own default, which is what a missing row means). null: no route (`skills`,
 	 * a key added in `keys`), or nothing that clears it (`delegate_policy`): the row is written directly.
 	 */
-	const DEFAULTS_OF: Record<string, string> = { system_model: "/system-model", image_model: "/image-model", compaction: "/compaction", retention: "/retention" };
+	/** Rows whose route a server older than the feature lacks (404): written directly there instead of refused. */
+	const NEWER_ROUTES = new Set(["voice_input", "fallback_model", "guard", "model_roles", "default_system_prompt", "schedule_history_days", "acp_failover", "acp_compaction"]);
+	const DEFAULTS_OF: Record<string, string> = {
+		system_model: "/system-model", image_model: "/image-model", compaction: "/compaction", retention: "/retention",
+		fallback_model: "/fallback-model", guard: "/guard",
+	};
 	const rowRequest = async (key: string, value: unknown): Promise<[string, unknown] | null> => {
 		const gone = value === undefined;
 		if (key === "default_model") return ["/configuration/defaults", gone ? null : value];
@@ -1263,6 +1296,18 @@ export default (pi: any) => {
 		if (key === "mcp_servers") return ["/mcp", { servers: gone ? [] : value }];
 		if (key === "disabled_tools") return ["/configuration/tools", { disabled: gone ? [] : value }];
 		if (key === "delegate_policy") return gone ? null : ["/configuration/delegate", value];
+		// Voice input: the settings only. Each server keeps its own key (pinned to the address it was saved for): the
+		// key is never part of this request, and a key saved for the same address keeps working.
+		if (key === "voice_input") {
+			if (!gone) return ["/voice", { settings: value }];
+			const defaults = (await ownRead("/voice"))?.defaults;
+			return plain(defaults) ? ["/voice", { settings: defaults }] : null;
+		}
+		if (key === "model_roles") return ["/model-roles", { roles: gone ? {} : value }];
+		if (key === "default_system_prompt") return ["/configuration/system-prompt", { prompt: gone ? null : value }];
+		if (key === "schedule_history_days") return gone ? null : ["/schedules/settings", { historyDays: value }];
+		if (key === "acp_failover") return gone ? null : ["/acp/failover", value];
+		if (key === "acp_compaction") return gone ? null : ["/acp/compaction", value];
 		const path = DEFAULTS_OF[key];
 		if (!path) return null;
 		if (!gone) return [path, value];
@@ -1317,6 +1362,8 @@ export default (pi: any) => {
 			if (!req) { direct.push(key); continue; }
 			const res = await own("PUT", req[0], req[1]);
 			if (res.ok) changed.push(key);
+			// an app older than the feature has no route for it yet: the row waits in the table for its update
+			else if (res.status === 404 && NEWER_ROUTES.has(key)) direct.push(key);
 			else if (res.status === 400 || res.status === 404 || res.status === 409) refused.push({ key, reason: reason(res) });
 			else throw new Error(`could not save ${key} on this server (${res.status}: ${reason(res)})`);
 		}
@@ -1385,7 +1432,11 @@ export default (pi: any) => {
 		mcp_servers: { ko: "MCP 서버", en: "MCP servers" }, skills: { ko: "스킬", en: "Skills" },
 		disabled_tools: { ko: "꺼 둔 도구", en: "Disabled tools" }, disabled_subagents: { ko: "꺼 둔 도우미", en: "Disabled helpers" },
 		delegate_policy: { ko: "위임 정책", en: "Delegation policy" }, compaction: { ko: "대화 압축", en: "Compaction" },
-		retention: { ko: "보관 기간", en: "Retention" },
+		retention: { ko: "보관 기간", en: "Retention" }, voice_input: { ko: "음성 입력", en: "Voice input" },
+		fallback_model: { ko: "대체 모델", en: "Fallback model" }, model_roles: { ko: "모델 역할", en: "Model roles" },
+		guard: { ko: "명령 가드", en: "Command guard" }, default_system_prompt: { ko: "기본 시스템 프롬프트", en: "Default system prompt" },
+		schedule_history_days: { ko: "예약 작업 기록 보관", en: "Scheduled task history" },
+		acp_failover: { ko: "CLI 계정 전환", en: "CLI account failover" }, acp_compaction: { ko: "CLI 자동 압축", en: "CLI auto-compaction" },
 	};
 	const keyLabel = (k: string): Text => {
 		if (k.startsWith("up:")) { const t = keyLabel(k.slice(3)); return { ko: `↑ 기준 서버에 반영: ${t.ko}`, en: `↑ Sent to the primary: ${t.en}` }; }
@@ -2035,7 +2086,8 @@ export default (pi: any) => {
 	pi.registerMethod("snapshot", async (params: unknown): Promise<Snapshot> => {
 		if (isPaused()) throw new Error("sync is paused on the primary");
 		const rules = activeRules();
-		const list = allowedKeys(keys(), rules);
+		// A follower (0.20.0+) offers the rows it holds: one this server lacks is mirrored too (it goes up), unless excluded here.
+		const list = allowedKeys(withOffered(keys(), plain(params) ? params.offer : undefined), rules);
 		const rawSettings = withDb((conn) => readSettings(conn, list));
 		let ignoredMcp: string[] | undefined;
 		if ("mcp_servers" in rawSettings) {
@@ -2238,7 +2290,8 @@ export default (pi: any) => {
 		if (!plain(params)) throw new Error("nothing to push");
 		const rules = activeRules();
 		const changed: string[] = [];
-		const list = allowedKeys(keys(), rules);
+		const sentKeys = [...Object.keys(plain(params.settings) ? params.settings : {}), ...(Array.isArray(params.deleted) ? params.deleted : [])];
+		const list = allowedKeys(withOffered(keys(), sentKeys), rules);
 		let refused: string[] = [];
 		const hasMcpParam = plain(params.mcp);
 		const before = await captureBefore({
@@ -2461,6 +2514,8 @@ export default (pi: any) => {
 			body: JSON.stringify({
 				...(withExtensions ? { extensions: true, ...(wantSecrets() && mayIncludeNamespace(rules, "secrets/extensions") ? { secrets: true } : {}) } : {}),
 				...(parts.length ? { parts } : {}),
+				// the rows this server holds, so one the primary lacks is mirrored too (it goes up); key names only
+				offer: allowedKeys(keys(), rules),
 				// who is pulling, for the primary's page: never the token or anything secret
 				from: { id: selfId(), name: followerLabel(), url: publicUrl(), interval: cfg().interval },
 			}),

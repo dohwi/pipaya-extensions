@@ -9,13 +9,24 @@ folder extension kept running its old helper after a reload and failed with "Exp
 
 ## What it syncs
 
-Settings rows of the server's `settings` table:
+**Every row of the server's `settings` table** by default: the eleven core rows (`default_model`, `default_workdir`,
+`system_model`, `image_model`, `mcp_servers`, `compaction`, `retention`, `skills`, `disabled_tools`,
+`disabled_subagents`, `delegate_policy`) and any other row either side holds, such as `voice_input`, `fallback_model`,
+`model_roles`, `guard`, `default_system_prompt`, `schedule_history_days`, `acp_failover`, `acp_compaction`, or a key a
+newer app adds. Nothing has to be listed: to keep a row on one server, exclude it with `settings/<key>` in `syncignore`.
 
-`default_model`, `default_workdir`, `system_model`, `image_model`, `mcp_servers`, `compaction`, `retention`, `skills`, `disabled_tools`, `disabled_subagents`, `delegate_policy`
+**Never synced, whatever the rules say** (`NEVER_SYNCED`): this server's own state and machine-bound rows —
+`device_id`, `default_approval`, `retention_state`, `session_retention_state`, `voice_input_test` (each server tests its
+own path to the speech service), `acp_profiles` (CLI accounts: local config folders, login state, proxy passwords),
+`acp_tty_migrated`, `acp_session_mode`. Rows keyed per session, profile or provider (`acp_catalog:<id>`,
+`endpoint_default:<…>`, `handoff_note:<session>`, `account_email:<id>`, `upstream_missing:<id>`) never travel either.
+Voice input keys stay in each server's `credentials`, pinned to the address they were saved for.
 
-Extra keys can be added in the settings form (`keys`, comma separated). Keys that are per-device or secret-adjacent (`device_id`, retention run state) are never synced, even when listed.
+Extra keys can still be added in the settings form (`keys`, comma separated) to mirror a row neither side holds yet.
 
-**The primary decides the list.** The follower asks for exactly the keys the primary says it mirrors, so a row that is missing on the primary means "deleted there" and is deleted here too — it never means "this side happens to mirror one more key".
+**The primary decides the list.** The follower offers the keys it holds (names only); the primary answers with the
+keys both sides mirror — its own rows plus the follower's, minus what its `syncignore` excludes. A row then missing on
+one side means "deleted there" or "made here first": the two-way rules below decide which.
 
 **Never synced:** conversations, sessions, events, logins (oauth), and this extension's own settings. Those stay per-server. API keys and tokens only with the option in "Secrets" below.
 
@@ -65,7 +76,7 @@ app never clobber hand-edited server rules (and server file edits never wipe cli
 
 | Namespace | What it matches |
 |---|---|
-| `settings/<key>` | App settings rows (`default_model`, `default_workdir`, `system_model`, `image_model`, `compaction`, `retention`, `skills`, `disabled_tools`, `disabled_subagents`, `delegate_policy`, or extra keys) |
+| `settings/<key>` | App settings rows: every row of the `settings` table (`default_model`, `voice_input`, `fallback_model`, …) except `NEVER_SYNCED` |
 | `mcp/<name>` | Individual MCP servers by name (merged per server on both pull and push; `settings/mcp_servers` aliases `mcp/*`) |
 | `extensions/<id>` | Server extension install, settings, client list/states, and local code (or target one aspect via `extensions/<id>/{install,settings,client,code}`) |
 | `skills/<name>[/<file>]` | `~/.agents/skills/<name>` folders and individual files inside them (excluded local files are never pruned) |
@@ -96,7 +107,7 @@ settings/default_workdir
 - **Security switches stay in the form** and can never be bypassed by `!` rules:
   - **직접 만든 확장도 복사** (`syncLocalExtensions`, follower, off by default): copying unreviewed extension code and `~/.agents/extensions`.
   - **API 키·토큰도 가져오기** (`syncSecrets`, follower, off) + **비밀값 내보내기 허용** (`shareSecrets`, primary, off): model API keys and extension secrets.
-  - `NEVER_SYNCED` (`device_id`, `default_approval`, `retention_state`, `session_retention_state`) and `server-sync` itself are always excluded.
+  - `NEVER_SYNCED` (see "What it syncs"), rows keyed with `:`, and `server-sync` itself are always excluded.
 - **Backwards compatibility**: servers upgraded from pre-0.19 with legacy box settings (`syncApp`, `syncMcpServers`, `syncExtensions`, `syncAgent`, `syncProviders`) keep working seamlessly until `syncignore` is saved, at which point `syncignore` becomes the sole source of truth and obsolete keys are removed.
 
 **Extensions (`extensions/<id>`).** The primary lists its extensions and versions; the follower installs each one it lacks (or has at
@@ -155,7 +166,13 @@ item below names the route.
 | `disabled_tools` | 〃 | `PUT /configuration/tools` `{disabled}` |
 | `delegate_policy` | 〃 | `PUT /configuration/delegate` |
 | `disabled_subagents` | 〃 | `PUT /configuration/subagents/:name/enabled` `{scope, enabled}`, one per role |
-| `skills` (on/off), keys added in `keys` | 〃 | **written to the table directly** (see below) |
+| `voice_input` | 〃 | `PUT /voice` `{settings}` (never a key; a missing row gets the route's defaults) |
+| `fallback_model`, `guard` | 〃 | `PUT /fallback-model`, `PUT /guard` |
+| `model_roles` | 〃 | `PUT /model-roles` `{roles}` (`{}` removes it) |
+| `default_system_prompt` | 〃 | `PUT /configuration/system-prompt` `{prompt}` (`null` removes it) |
+| `schedule_history_days` | 〃 | `PUT /schedules/settings` `{historyDays}` |
+| `acp_failover`, `acp_compaction` | 〃 | `PUT /acp/failover`, `PUT /acp/compaction` |
+| `skills` (on/off), any other row | 〃 | **written to the table directly** (see below); so is a row above on an app too old for its route (404) |
 | Extension settings | `GET /extensions/settings` | `PUT /extensions/:id/settings` |
 | Installed server extensions | `GET /server-extensions` | `POST /server-extensions/install`, `POST /server-extensions/reload` |
 | The apps' extension list and on/off | `GET /client-settings/:key` | `PUT /client-settings/:key` |

@@ -137,6 +137,19 @@ const routes = (s: Side) => async (method: string, path: string, body?: any): Pr
 		put("disabled_subagents", [...next].sort());
 		return { status: 200, body: {} };
 	}
+	// voice input: the settings row through `/voice`; keys live in credentials and a body without one keeps it
+	const VOICE_DEFAULTS = { enabled: false, baseUrl: "", path: "", model: "", language: "", mode: "file" };
+	if (path === "/voice" && method === "GET") return { status: 200, body: { settings: { ...VOICE_DEFAULTS, ...(row(s, "voice_input") ?? {}) }, defaults: VOICE_DEFAULTS, hasKey: false } };
+	if (path === "/voice" && method === "PUT") {
+		if (Object.keys(body).some((k) => k !== "settings" && k !== "apiKey" && k !== "realtimeApiKey")) return fail(400, "unknown field");
+		put("voice_input", { ...VOICE_DEFAULTS, ...body.settings });
+		dropRow(s, "voice_input_test");
+		return { status: 200, body: { settings: row(s, "voice_input") } };
+	}
+	if (path === "/model-roles" && method === "PUT") {
+		if (Object.keys(body.roles).length) put("model_roles", body.roles); else dropRow(s, "model_roles");
+		return { status: 200, body: { roles: body.roles } };
+	}
 	const single: Record<string, [string, Record<string, unknown>]> = {
 		"/system-model": ["system_model", { model: null }],
 		"/image-model": ["image_model", { model: null }],
@@ -393,6 +406,36 @@ describe("settings rows go through the app's routes", () => {
 		} finally {
 			MODELS.add("echo/two");
 		}
+	});
+
+	test("voice input settings come down through /voice without a key; each side's last test and keys stay its own", async () => {
+		sql(F.db, "INSERT OR REPLACE INTO credentials (provider_id, data) VALUES ('voice_input', ?)", JSON.stringify({ type: "api_key", key: "f-key", origin: "https://stt.example" }));
+		setRow(F, "voice_input_test", { ok: true, at: 5, reason: null });
+		setRow(P, "voice_input_test", { ok: false, at: 9, reason: "rejected_key" });
+		setRow(P, "voice_input", { enabled: true, baseUrl: "https://stt.example", path: "", model: "whisper", language: "ko", mode: "file" });
+		F.calls.length = 0;
+		expect((await f.sync()).applied).toEqual(["voice_input"]);
+		expect(bodyOf(F, "/voice")).toEqual({ settings: { enabled: true, baseUrl: "https://stt.example", path: "", model: "whisper", language: "ko", mode: "file" } });
+		expect(row(F, "voice_input").model).toBe("whisper");
+		// the route forgot the follower's old test (new settings); the primary's failed test never came over
+		expect(row(F, "voice_input_test")).toBeUndefined();
+		expect(JSON.parse(all(F.db, "SELECT data FROM credentials WHERE provider_id = 'voice_input'")[0]!.data).key).toBe("f-key");
+		expect((await f.sync()).applied).toEqual([]);
+	});
+
+	test("a row only the follower has (a setting made there first) goes up through the primary's route", async () => {
+		await routes(F)("PUT", "/model-roles", { roles: { fast: { provider: "echo", model: "one" } } });
+		expect(row(P, "model_roles")).toBeUndefined();
+		P.calls.length = 0;
+		const res = await f.sync();
+		expect(res.applied).toEqual(["up:model_roles"]);
+		expect(pathsOf(P)).toEqual(["/model-roles"]);
+		expect(row(P, "model_roles")).toEqual({ fast: { provider: "echo", model: "one" } });
+		expect((await f.sync()).applied).toEqual([]);
+		// and a change made later on the primary comes back down
+		setRow(P, "model_roles", { fast: { provider: "echo", model: "two" } });
+		expect((await f.sync()).applied).toEqual(["model_roles"]);
+		expect(row(F, "model_roles")).toEqual({ fast: { provider: "echo", model: "two" } });
 	});
 
 	test("a helper switched off for a role this server does not have yet: the list is written as is", async () => {

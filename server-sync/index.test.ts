@@ -50,20 +50,50 @@ const boot = (settings: Record<string, unknown>): Harness => {
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("snapshot", () => {
-	beforeEach(() => seed({ default_model: { provider: "a", model: "b" }, skills: { global: {} }, device_id: "x", unrelated: 1 }));
+	beforeEach(() => seed({
+		default_model: { provider: "a", model: "b" }, skills: { global: {} }, device_id: "x", unrelated: 1,
+		voice_input: { enabled: true, baseUrl: "https://stt.example" }, voice_input_test: { ok: true, at: 1, reason: null },
+		acp_profiles: [{ id: "p" }], retention_state: { lastRun: 1 }, "acp_catalog:p": { models: [] }, "handoff_note:s1": "text",
+	}));
 
-	test("serves the mirror set with the keys it covers", async () => {
+	test("serves every settings row by default, minus local state and per-session/profile rows", async () => {
 		const h = boot({ role: "primary" });
 		const snap = await h.methods.get("snapshot")!() as { keys: string[]; settings: Record<string, unknown> };
 		expect(snap.keys).toContain("default_model");
-		expect(snap.keys).not.toContain("device_id");
-		expect(snap.settings).toEqual({ default_model: { provider: "a", model: "b" }, skills: { global: {} } });
+		for (const k of ["device_id", "voice_input_test", "acp_profiles", "retention_state", "acp_catalog:p", "handoff_note:s1"]) expect(snap.keys).not.toContain(k);
+		expect(snap.settings).toEqual({
+			default_model: { provider: "a", model: "b" }, skills: { global: {} }, unrelated: 1,
+			voice_input: { enabled: true, baseUrl: "https://stt.example" },
+		});
+		h.unload();
+	});
+
+	test("a settings/<key> rule hides that row; a never-synced key stays hidden even with !", async () => {
+		const h = boot({ role: "primary" });
+		const file = join(dir, "extension-data", "server-sync", "syncignore");
+		mkdirSync(join(file, ".."), { recursive: true });
+		writeFileSync(file, "settings/voice_input\n!settings/voice_input_test\n");
+		const snap = await h.methods.get("snapshot")!() as { keys: string[]; settings: Record<string, unknown> };
+		expect(snap.keys).not.toContain("voice_input");
+		expect(snap.keys).not.toContain("voice_input_test");
+		expect(snap.settings.voice_input).toBeUndefined();
+		rmSync(file, { force: true });
+		h.unload();
+	});
+
+	test("a key a follower offers is mirrored even when this server lacks the row", async () => {
+		const h = boot({ role: "primary" });
+		const snap = await h.methods.get("snapshot")!({ offer: ["model_roles", "voice_input_test", "acp_catalog:x", 5] }) as { keys: string[] };
+		expect(snap.keys).toContain("model_roles");
+		expect(snap.keys).not.toContain("voice_input_test");
+		expect(snap.keys).not.toContain("acp_catalog:x");
 		h.unload();
 	});
 
 	test("extra keys from the settings form are mirrored too", async () => {
-		const h = boot({ role: "primary", keys: "unrelated" });
+		const h = boot({ role: "primary", keys: "not_here_yet" });
 		const snap = await h.methods.get("snapshot")!() as { keys: string[]; settings: Record<string, unknown> };
+		expect(snap.keys).toContain("not_here_yet");
 		expect(snap.keys).toContain("unrelated");
 		expect(snap.settings.unrelated).toBe(1);
 		h.unload();
