@@ -104,7 +104,8 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		expect((await api(P, "GET", "/retention")).json.settings).toEqual({ enabled: false, days: 40, onlyClosed: true });
 		expect((await api(P, "PUT", "/compaction", { auto: true, model: null, thresholdPercent: 60 })).status).toBe(200);
 		expect(await sync()).toEqual(["compaction"]);
-		expect((await api(F, "GET", "/compaction")).json.settings).toEqual({ auto: true, model: null, thresholdPercent: 60 });
+		// a newer app fills in more fields (keepRecentTokens, prompt, ...): only what was set matters here
+		expect((await api(F, "GET", "/compaction")).json.settings).toMatchObject({ auto: true, model: null, thresholdPercent: 60 });
 		expect(await sync()).toEqual([]);
 	});
 
@@ -131,5 +132,23 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		expect((await api(F, "PUT", "/extensions/quota-monitor/settings", { settings: { httpOrigin: "http://changed", httpToken: "tok-f" } })).status).toBe(200);
 		expect(await sync()).toEqual(["up:ext:quota-monitor"]);
 		expect((await api(P, "GET", "/extensions/quota-monitor/settings")).json.value).toEqual({ httpOrigin: "http://changed", httpToken: "tok-p" });
+	});
+
+	test("voice input and other rows without a listed key travel both ways through their routes; voice keys stay each side's own", async () => {
+		const voice = { enabled: true, baseUrl: "https://stt.example", path: "", model: "whisper-1", language: "ko", mode: "file" };
+		expect((await api(P, "PUT", "/voice", { settings: voice, apiKey: "p-key" })).status).toBe(200);
+		expect((await api(F, "PUT", "/voice", { settings: { ...voice, model: "old" }, apiKey: "f-key" })).status).toBe(200);
+		const pulled = await sync();
+		expect(pulled).toContain("voice_input");
+		const fv = (await api(F, "GET", "/voice")).json;
+		expect(fv.settings).toMatchObject(voice);
+		// the follower's own key, saved for the same address, still works there; the primary's never came over
+		expect(fv.hasKey).toBe(true);
+		expect(await sync()).toEqual([]);
+		// a setting made on the follower first goes up through the primary's route
+		expect((await api(F, "PUT", "/fallback-model", { model: { provider: "echo", model: "echo-model" } })).status).toBe(200);
+		expect(await sync()).toEqual(["up:fallback_model"]);
+		expect((await api(P, "GET", "/fallback-model")).json.settings.model).toMatchObject({ provider: "echo", model: "echo-model" });
+		expect(await sync()).toEqual([]);
 	});
 });
