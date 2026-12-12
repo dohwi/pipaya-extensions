@@ -361,14 +361,14 @@ describe("the primary's page says whether secrets can leave", () => {
 });
 
 describe("the primary's page lists its followers", () => {
-	const primaryPage = (dataDir: string) => {
+	const primaryPage = (dataDir: string, features?: string[]) => {
 		const panels: string[] = [];
 		const methods = new Map<string, (p?: unknown) => unknown>();
 		const hooks: (() => void)[] = [];
 		factory({
 			dataDir,
 			settings: { get: () => ({ role: "primary" }), set: () => ({}), onChange: () => () => {} },
-			ui: { setPanel: (n: unknown) => void panels.push(JSON.stringify(n)), onEvent: () => {} },
+			ui: { setPanel: (n: unknown) => void panels.push(JSON.stringify(n)), onEvent: () => {}, ...(features ? { features } : {}) },
 			log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => void methods.set(n, f), emit: () => {},
 			on: (ev: string, fn: () => void) => { if (ev === "extension_unload") hooks.push(fn); },
 		});
@@ -396,7 +396,6 @@ describe("the primary's page lists its followers", () => {
 		expect(items[0].description.ko).toBe("100.64.0.8:8787 · 마지막 동기화 방금");
 		expect(items[0].description.en).toBe("100.64.0.8:8787 · last synced just now");
 		expect(items[0].badge).toBeUndefined();
-		expect(p.panels().some((c) => c.id === "followers-silent")).toBe(false);
 		p.unload();
 		// a follower silent for over three intervals gets a badge and a warning box naming it
 		const file = join(data, "followers.json");
@@ -404,11 +403,17 @@ describe("the primary's page lists its followers", () => {
 		const rows = Array.isArray(stored) ? stored : stored.followers;
 		for (const f of rows) if (f.name === "노트북") f.lastAt = Date.now() - 3_600_000;
 		writeFileSync(file, JSON.stringify(stored));
+		// the row itself says it: badge and words; tinted only on an app that draws a toned row
 		const quiet = primaryPage(data);
-		expect(quiet.list().items.find((i: any) => i.title === "노트북").badge.ko).toBe("연락 없음");
-		const box = quiet.panels().find((c) => c.id === "followers-silent");
-		expect(box).toMatchObject({ type: "alert", tone: "warning", title: { ko: "노트북 연락 없음" } });
+		const row = quiet.list().items.find((i: any) => i.title === "노트북");
+		expect(row.badge.ko).toBe("연락 없음");
+		expect(row.description.ko).toContain("닿지 않음");
+		expect(row.tone).toBeUndefined();
 		quiet.unload();
+		const toned = primaryPage(data, ["list.tone"]);
+		expect(toned.list().items.find((i: any) => i.title === "노트북").tone).toBe("warning");
+		expect(toned.list().items.find((i: any) => i.title === "집 데스크톱").tone).toBeUndefined();
+		toned.unload();
 		// a restart keeps the list
 		const again = primaryPage(data);
 		expect(again.list().items.length).toBe(2);

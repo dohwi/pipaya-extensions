@@ -2354,6 +2354,9 @@ export default (pi: any) => {
 				: [];
 			// One list of machines: this one first, then each follower, every row the same shape (name, address and
 			// facts, a badge only for what needs a look). No summary badge or run-on status line above it.
+			// An app that draws a toned row (`list.tone`) shades a silent follower's row; an older one would refuse the
+			// whole page over the unknown field, so it only gets the badge and the words.
+			const rowTone = Array.isArray(pi.ui?.features) && pi.ui.features.includes("list.tone");
 			const self = {
 				id: "self", title: { ko: "이 기기", en: "This device" },
 				description: {
@@ -2370,27 +2373,17 @@ export default (pi: any) => {
 					{ type: "list", id: "followers", items: flist.map((f, i) => {
 						const when = ago(f.lastAt);
 						const where = f.url ? `${hostOf(f.url)} · ` : "";
+						const silent = followerSilent(f);
+						// A silent follower says so in its own row: the badge, and the line says what is likely wrong.
 						return {
 							id: `f${i}`, title: f.name,
-							description: { ko: `${where}마지막 동기화 ${when.ko}`, en: `${where}last synced ${when.en}` },
-							...(followerSilent(f) ? { badge: { ko: "연락 없음", en: "Not checking in" } } : {}),
+							description: silent
+								? { ko: `${where}마지막 동기화 ${when.ko} · pipaya가 꺼졌거나 이 서버에 닿지 않음`, en: `${where}last synced ${when.en} · pipaya off or cannot reach this server` }
+								: { ko: `${where}마지막 동기화 ${when.ko}`, en: `${where}last synced ${when.en}` },
+							...(silent ? { badge: { ko: "연락 없음", en: "Not checking in" }, ...(rowTone ? { tone: "warning" } : {}) } : {}),
 						};
 					}),
 					emptyText: { ko: "연결된 팔로워가 없습니다. 기기 탭 → [연결 링크 복사]로 연결하세요.", en: "No followers yet. Connect via Devices → [Copy connection link]." } },
-					// A silent follower needs a look: a toned box names it under the list (a list row cannot take a colour).
-					...(() => {
-						const quiet = flist.filter((f) => followerSilent(f));
-						if (!quiet.length) return [];
-						const names = quiet.map((f) => f.name).join(", ");
-						return [{
-							type: "alert", id: "followers-silent", tone: "warning",
-							title: { ko: `${names} 연락 없음`, en: `${names} not checking in` },
-							text: {
-								ko: "동기화 주기가 세 번 넘게 지나도록 요청이 없습니다. 그 기기의 pipaya가 켜져 있고 이 서버 주소에 닿는지 확인하세요.",
-								en: "No pull for over three sync intervals. Check that pipaya runs on that machine and can reach this server.",
-							},
-						}];
-					})(),
 					...(secretsOn ? [{ type: "alert", id: "secrets-on", tone: "warning", text: { ko: "비밀값 내보내기가 켜져 있습니다. 팔로워가 요청하면 모델 API 키와 확장 토큰을 건네줍니다.", en: "Sharing secrets is on. Followers that ask receive model API keys and extension tokens." } }] : []),
 					...(primaryActions.length ? [{ type: "stack", id: "actions", direction: "horizontal", gap: "small", children: primaryActions }] : []),
 					...rulesListNodes(rules, editingRules || confirming, ruleActions),
