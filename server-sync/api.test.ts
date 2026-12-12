@@ -276,7 +276,8 @@ describe("this server itself, through pi.api and pi.server", () => {
 		// stored as the server stores it: what GET /configuration adds to describe a connection is not part of it
 		expect(snap.environment.providers).toEqual({ echo: { id: "echo", name: "Echo", baseUrl: "http://e/v1", api: "openai-completions", authRequired: false, models: [{ id: "one" }] } });
 		expect(P.calls.map((c) => `${c.method} ${c.path}`).sort()).toEqual([
-			"GET /client-settings/extensionStates", "GET /client-settings/extensions", "GET /configuration", "GET /extensions/settings", "GET /server-extensions",
+			// the apps' list is read twice: once to send it, once for the settings its manifests mark secret
+			"GET /client-settings/extensionStates", "GET /client-settings/extensions", "GET /client-settings/extensions", "GET /configuration", "GET /extensions/settings", "GET /server-extensions",
 		]);
 	});
 });
@@ -309,13 +310,13 @@ describe("settings rows go through the app's routes", () => {
 		F.calls.length = 0;
 		f = follower({ syncApp: true }, { panels });
 		const res = await f.sync();
-		expect(res.applied.sort()).toEqual(["compaction", "default_model", "default_workdir", "delegate_policy", "disabled_subagents", "disabled_tools", "image_model", "mcp_servers", "my_extra", "retention", "skills", "system_model"]);
+		// the working directory is each PC's own (built-in rule): it does not come down
+		expect(res.applied.sort()).toEqual(["compaction", "default_model", "delegate_policy", "disabled_subagents", "disabled_tools", "image_model", "mcp_servers", "my_extra", "retention", "skills", "system_model"]);
 		expect(pathsOf(F).sort()).toEqual([
-			"/compaction", "/configuration/defaults", "/configuration/delegate", "/configuration/subagents/explore/enabled", "/configuration/tools", "/configuration/workdir",
+			"/compaction", "/configuration/defaults", "/configuration/delegate", "/configuration/subagents/explore/enabled", "/configuration/tools",
 			"/image-model", "/mcp", "/retention", "/system-model",
 		]);
 		expect(bodyOf(F, "/configuration/defaults")).toEqual({ provider: "echo", model: "one" });
-		expect(bodyOf(F, "/configuration/workdir")).toEqual({ path: work });
 		expect(bodyOf(F, "/mcp")).toEqual({ servers: [{ name: "remote", enabled: false, transport: "http", url: "http://mcp.local/x" }] });
 		expect(bodyOf(F, "/configuration/tools")).toEqual({ disabled: ["delegate", "web_fetch"] });
 		expect(bodyOf(F, "/configuration/subagents/explore/enabled")).toEqual({ scope: "global", enabled: false });
@@ -466,6 +467,39 @@ describe("the rest through pi.api", () => {
 		expect((await f.sync()).applied).toEqual([]);
 		expect(pathsOf(F)).toEqual([]);
 		expect(strays).toEqual([]);
+	});
+
+	test("a connection that moved on the primary keeps its address here while this server holds its key", async () => {
+		primary = boot(P, { role: "primary", shareSecrets: true });
+		const f = follower({ syncApp: false, syncProviders: true, syncSecrets: true });
+		await f.sync();
+		sql(F.db, "INSERT OR REPLACE INTO credentials (provider_id, data) VALUES ('echo', ?)", JSON.stringify({ type: "api_key", key: "sk-follower" }));
+		const moved = JSON.parse(all(P.db, "SELECT data FROM custom_providers WHERE id = 'echo'")[0]!.data);
+		sql(P.db, "UPDATE custom_providers SET data = ? WHERE id = 'echo'", JSON.stringify({ ...moved, baseUrl: "https://elsewhere.example/v1" }));
+		F.calls.length = 0;
+		await f.sync();
+		expect(pathsOf(F)).not.toContain("/configuration/providers/echo");
+		expect(JSON.parse(all(F.db, "SELECT data FROM custom_providers WHERE id = 'echo'")[0]!.data).baseUrl).toBe("http://e/v1");
+		expect(JSON.parse(all(F.db, "SELECT data FROM credentials WHERE provider_id = 'echo'")[0]!.data).key).toBe("sk-follower");
+		sql(P.db, "UPDATE custom_providers SET data = ? WHERE id = 'echo'", JSON.stringify(moved));
+		sql(F.db, "DELETE FROM credentials WHERE provider_id = 'echo'");
+		f.unload();
+	});
+
+	test("a key goes only to a connection at the same address as on the primary", async () => {
+		sql(P.db, "INSERT OR REPLACE INTO credentials (provider_id, data) VALUES ('echo', ?)", JSON.stringify({ type: "api_key", key: "sk-p" }));
+		primary = boot(P, { role: "primary", shareSecrets: true });
+		// the follower already has its own `echo`, pointing somewhere else
+		sql(F.db, "INSERT OR REPLACE INTO custom_providers (id, data) VALUES ('echo', ?)", JSON.stringify({ id: "echo", name: "Echo", baseUrl: "https://other.example/v1", api: "openai-completions", models: [{ id: "one" }] }));
+		const f = follower({ syncApp: false, syncProviders: false, syncSecrets: true });
+		F.calls.length = 0;
+		const res = await f.sync();
+		expect(res.applied).not.toContain("key:echo");
+		expect(pathsOf(F)).not.toContain("/providers/echo/credential");
+		expect(all(F.db, "SELECT provider_id FROM credentials WHERE provider_id = 'echo'")).toEqual([]);
+		sql(F.db, "DELETE FROM custom_providers WHERE id = 'echo'");
+		sql(P.db, "DELETE FROM credentials WHERE provider_id = 'echo'");
+		f.unload();
 	});
 
 	test("an install reloads every extension, this one too: the old instance stops touching anything", async () => {

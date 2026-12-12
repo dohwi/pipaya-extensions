@@ -1,6 +1,7 @@
 // Two real pipaya servers, each its own process, with this extension installed: the rows go through the app's routes
 // and stay quiet afterwards, both ways. Runs against a pipaya checkout: PIPAYA_APP=/path/to/pipaya/server bun test
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -63,7 +64,11 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		expect((await api(P, "PUT", "/compaction", { auto: false, model: null })).status).toBe(200);
 		expect((await api(P, "PUT", "/retention", { enabled: true, days: 12, onlyClosed: false })).status).toBe(200);
 		expect((await api(P, "PUT", "/system-model", { model: { provider: "echo", model: ECHO.id } })).status).toBe(200);
-		expect((await api(P, "PUT", "/mcp", { servers: [{ name: "remote", enabled: false, transport: "http", url: "http://127.0.0.1:9/mcp" }] })).status).toBe(200);
+		// a remote server travels; one at this machine's own address (127.0.0.1) stays on the primary
+		expect((await api(P, "PUT", "/mcp", { servers: [
+			{ name: "remote", enabled: false, transport: "http", url: "http://mcp.invalid/mcp", headers: { Authorization: "Bearer primary-only" } },
+			{ name: "loop", enabled: false, transport: "http", url: "http://127.0.0.1:9/mcp" },
+		] })).status).toBe(200);
 		const toggleable = (await api(P, "GET", "/configuration")).json.tools.toggleable as string[];
 		expect((await api(P, "PUT", "/configuration/tools", { disabled: toggleable.slice(0, 1) })).status).toBe(200);
 		expect((await api(P, "PUT", "/configuration/delegate", { policy: "any", models: [], maxConcurrent: 2, maxCalls: 5, maxTurns: 10 })).status).toBe(200);
@@ -90,7 +95,14 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		expect(f.defaults).toEqual(p.defaults);
 		expect(f.tools.disabled).toEqual(p.tools.disabled);
 		expect(f.tools.delegate).toEqual(p.tools.delegate);
-		expect((await api(F, "GET", "/mcp")).json.servers.map((s: any) => s.name)).toEqual(["remote"]);
+		const fm = (await api(F, "GET", "/mcp")).json.servers;
+		expect(fm.map((s: any) => s.name)).toEqual(["remote"]);
+		// the header did not come along (the API masks values: only whether one is there shows)
+		expect(fm[0].headers ?? {}).toEqual({});
+		const fdb = new Database(join(root, "follower", "data", "pipaya.db"), { readonly: true });
+		const raw = (fdb.query("SELECT data FROM settings WHERE key = 'mcp_servers'").get() as { data: string }).data;
+		fdb.close();
+		expect(raw).not.toContain("primary-only");
 	});
 
 	test("nothing moves again, whichever way a route stored it", async () => {
@@ -123,15 +135,16 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 	});
 
 	test("extension settings come through GET /extensions/settings and go in through PUT, credentials staying each side's own", async () => {
-		expect((await api(P, "PUT", "/extensions/quota-monitor/settings", { settings: { httpOrigin: "http://p", httpToken: "tok-p" } })).status).toBe(200);
-		expect((await api(F, "PUT", "/extensions/quota-monitor/settings", { settings: { httpOrigin: "http://f", httpToken: "tok-f" } })).status).toBe(200);
+		expect((await api(P, "PUT", "/extensions/quota-monitor/settings", { settings: { httpOrigin: "http://p", language: "ko", httpToken: "tok-p" } })).status).toBe(200);
+		expect((await api(F, "PUT", "/extensions/quota-monitor/settings", { settings: { httpOrigin: "http://f", language: "en", httpToken: "tok-f" } })).status).toBe(200);
 		expect((await api(F, "PUT", "/extensions/server-sync/settings", { settings: { syncExtensions: true }, keys: ["syncExtensions"] })).status).toBe(200);
 		expect(await sync()).toContain("ext:quota-monitor");
-		expect((await api(F, "GET", "/extensions/quota-monitor/settings")).json.value).toEqual({ httpOrigin: "http://p", httpToken: "tok-f" });
+		// the token typed on the follower stays with the address it was typed for
+		expect((await api(F, "GET", "/extensions/quota-monitor/settings")).json.value).toEqual({ httpOrigin: "http://f", language: "ko", httpToken: "tok-f" });
 		expect(await sync()).toEqual([]);
-		expect((await api(F, "PUT", "/extensions/quota-monitor/settings", { settings: { httpOrigin: "http://changed", httpToken: "tok-f" } })).status).toBe(200);
+		expect((await api(F, "PUT", "/extensions/quota-monitor/settings", { settings: { httpOrigin: "http://f", language: "en", httpToken: "tok-f" } })).status).toBe(200);
 		expect(await sync()).toEqual(["up:ext:quota-monitor"]);
-		expect((await api(P, "GET", "/extensions/quota-monitor/settings")).json.value).toEqual({ httpOrigin: "http://changed", httpToken: "tok-p" });
+		expect((await api(P, "GET", "/extensions/quota-monitor/settings")).json.value).toEqual({ httpOrigin: "http://p", language: "en", httpToken: "tok-p" });
 	});
 
 	test("voice input and other rows without a listed key travel both ways through their routes; voice keys stay each side's own", async () => {

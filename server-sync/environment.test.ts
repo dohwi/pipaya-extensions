@@ -420,6 +420,135 @@ describe("secrets: only when both sides allow it", () => {
 	});
 });
 
+describe("what never leaves a machine by default", () => {
+	const row = (file: string, key: string) => {
+		const r = rows(file, `SELECT data FROM settings WHERE key = '${key}'`)[0];
+		return r ? JSON.parse(r.data as string) : undefined;
+	};
+	const setRow = (file: string, key: string, v: unknown) => sql(file, "INSERT OR REPLACE INTO settings (key, data) VALUES (?, ?)", key, JSON.stringify(v));
+	/** The primary's answer, asked as a follower would (its side stays in effect until it is ready). */
+	const snapshot = async (params: Record<string, unknown> = {}) => {
+		const r = await fetch(`http://127.0.0.1:${peer.port}/server-extensions/server-sync/methods/snapshot`, { method: "POST", body: JSON.stringify(params) });
+		return ((await r.json()) as { result: any }).result;
+	};
+
+	test("MCP header values never travel either way; each side keeps its own token, and a local program stays", async () => {
+		primary = boot(P, { role: "primary" });
+		setRow(P.db, "mcp_servers", [
+			{ name: "docs", enabled: true, transport: "http", url: "https://doc.example/mcp", headers: { Authorization: "Bearer primary-token" } },
+			{ name: "obs", enabled: true, transport: "stdio", command: "/home/me/bin/obs", env: { OBS_KEY: "k" } },
+			{ name: "lan", enabled: true, transport: "http", url: "http://127.0.0.1:7000/mcp" },
+		]);
+		setRow(F.db, "mcp_servers", [{ name: "docs", enabled: false, transport: "http", url: "https://doc.example/mcp", headers: { Authorization: "Bearer follower-token" } }]);
+		const snap = await snapshot();
+		expect(JSON.stringify(snap)).not.toContain("primary-token");
+		expect(JSON.stringify(snap)).not.toContain("OBS_KEY");
+		expect(snap.settings.mcp_servers.map((s: any) => s.name)).toEqual(["docs"]);
+		const f = follower({ syncApp: true });
+		await f.sync();
+		expect(row(F.db, "mcp_servers")).toEqual([{ name: "docs", enabled: true, transport: "http", url: "https://doc.example/mcp", headers: { Authorization: "Bearer follower-token" } }]);
+		// the follower's own token never goes up either
+		setRow(F.db, "mcp_servers", [{ name: "docs", enabled: false, transport: "http", url: "https://doc.example/mcp", headers: { Authorization: "Bearer follower-token" } }]);
+		await f.sync();
+		const docs = row(P.db, "mcp_servers").find((s: any) => s.name === "docs");
+		expect(docs.enabled).toBe(false);
+		expect(docs.headers).toEqual({ Authorization: "Bearer primary-token" });
+		expect(row(P.db, "mcp_servers").map((s: any) => s.name).sort()).toEqual(["docs", "lan", "obs"]);
+		await f.sync();
+		expect((await f.sync()).applied).toEqual([]);
+	});
+
+	test("with secrets on both sides, an MCP header this server lacks comes along; one it has stays", async () => {
+		primary = boot(P, { role: "primary", shareSecrets: true });
+		setRow(P.db, "mcp_servers", [{ name: "docs", enabled: true, transport: "http", url: "https://doc.example/mcp", headers: { Authorization: "Bearer primary-token" } }]);
+		setRow(F.db, "mcp_servers", []);
+		await follower({ syncApp: true, syncSecrets: true }).sync();
+		expect(row(F.db, "mcp_servers")[0].headers).toEqual({ Authorization: "Bearer primary-token" });
+	});
+
+	test("a settings row with a secret field or a local address stays; a voice row pointing at a LAN host travels", async () => {
+		primary = boot(P, { role: "primary" });
+		setRow(P.db, "future_service", { url: "https://svc.example", apiKey: "sk-123" });
+		setRow(P.db, "fallback_model", { model: { provider: "echo", model: "x" }, endpoint: "http://localhost:1234" });
+		setRow(P.db, "voice_input", { enabled: true, baseUrl: "https://ai.local.dohwi.com", path: "", model: "w", language: "ko", mode: "file" });
+		const snap = await snapshot();
+		expect(snap.keys).not.toContain("future_service");
+		expect(snap.keys).not.toContain("fallback_model");
+		expect(snap.settings.voice_input.baseUrl).toBe("https://ai.local.dohwi.com");
+		expect(JSON.stringify(snap)).not.toContain("sk-123");
+		// a follower's own such row is neither replaced nor sent up
+		setRow(F.db, "future_service", { url: "https://mine.example", apiKey: "sk-mine" });
+		const f = follower({ syncApp: true });
+		await f.sync();
+		await f.sync();
+		expect(row(F.db, "future_service").apiKey).toBe("sk-mine");
+		expect(row(P.db, "future_service").apiKey).toBe("sk-123");
+		for (const k of ["future_service", "fallback_model", "voice_input"]) sql(P.db, `DELETE FROM settings WHERE key = '${k}'`);
+		for (const k of ["future_service", "fallback_model", "voice_input"]) sql(F.db, `DELETE FROM settings WHERE key = '${k}'`);
+	});
+
+	test("model connections travel without keys or proxy, and never touch this server's keys; a localhost one stays", async () => {
+		primary = boot(P, { role: "primary" });
+		sql(P.db, "DELETE FROM custom_providers");
+		sql(F.db, "DELETE FROM custom_providers");
+		sql(P.db, "INSERT INTO custom_providers (id, data) VALUES ('cloud', ?)", JSON.stringify({ id: "cloud", name: "Cloud", baseUrl: "https://ai.example/v1", api: "openai-completions", authRequired: true, models: [], keys: [{ id: "k1", hint: "…ab12" }], proxy: "http://u:p@proxy:1" }));
+		sql(P.db, "INSERT INTO custom_providers (id, data) VALUES ('ollama', ?)", JSON.stringify({ id: "ollama", name: "Ollama", baseUrl: "http://localhost:11434/v1", api: "openai-completions", authRequired: false, models: [] }));
+		calls.length = 0;
+		await follower({ syncProviders: true }).sync();
+		const put = calls.filter((c) => c.method === "PUT" && c.path.startsWith("/configuration/providers/"));
+		expect(put.map((c) => c.path)).toEqual(["/configuration/providers/cloud"]);
+		expect(Object.keys(put[0]!.body as object).sort()).toEqual(["api", "authRequired", "baseUrl", "models", "name"]);
+		sql(P.db, "DELETE FROM custom_providers");
+		sql(F.db, "DELETE FROM custom_providers");
+	});
+
+	test("the realtime voice key and a key for a local service never leave, even with secrets on", async () => {
+		primary = boot(P, { role: "primary", shareSecrets: true });
+		sql(P.db, "DELETE FROM credentials");
+		sql(F.db, "DELETE FROM credentials");
+		sql(P.db, "INSERT INTO credentials (provider_id, data) VALUES ('voice_realtime', ?)", JSON.stringify({ type: "api_key", key: "rt-key", origin: "https://rt.example" }));
+		sql(P.db, "INSERT INTO credentials (provider_id, data) VALUES ('ollama', ?)", JSON.stringify({ type: "api_key", key: "local-key", origin: "http://localhost:11434" }));
+		sql(P.db, "INSERT INTO credentials (provider_id, data) VALUES ('cloud', ?)", JSON.stringify({ type: "api_key", key: "cloud-key", origin: "https://ai.example" }));
+		const snap = await snapshot({ parts: ["apiKeys"] });
+		expect(Object.keys(snap.environment.apiKeys)).toEqual(["cloud"]);
+		sql(P.db, "DELETE FROM credentials");
+	});
+
+	test("logs, env files and dependencies inside a skill neither leave nor get pruned here", async () => {
+		primary = boot(P, { role: "primary" });
+		const skill = (s: typeof P) => join(s.home, ".agents", "skills", "bridge");
+		rmSync(skill(P), { recursive: true, force: true });
+		rmSync(skill(F), { recursive: true, force: true });
+		write(join(skill(P), "SKILL.md"), "# bridge");
+		write(join(skill(P), "bridge.log"), "token=abc");
+		write(join(skill(P), ".env"), "KEY=1");
+		write(join(skill(P), "node_modules", "dep", "index.js"), "x");
+		write(join(skill(F), "bridge.log"), "follower log");
+		write(join(skill(F), "node_modules", "mine", "index.js"), "mine");
+		write(join(skill(F), "cache", "big.json"), "{}");
+		const snap = await snapshot({ parts: ["skills"] });
+		expect(Object.keys(snap.environment.skills.bridge)).toEqual(["SKILL.md"]);
+		await follower({ syncAgent: true }).sync();
+		expect(readFileSync(join(skill(F), "SKILL.md"), "utf8")).toBe("# bridge");
+		expect(readFileSync(join(skill(F), "bridge.log"), "utf8")).toBe("follower log");
+		expect(existsSync(join(skill(F), "node_modules", "mine", "index.js"))).toBe(true);
+		expect(existsSync(join(skill(F), "cache", "big.json"))).toBe(true);
+		expect(existsSync(join(skill(F), "node_modules", "dep"))).toBe(false);
+		rmSync(skill(P), { recursive: true, force: true });
+		rmSync(skill(F), { recursive: true, force: true });
+	});
+
+	test("a field an extension declares secret stays, even when its name does not say so", async () => {
+		primary = boot(P, { role: "primary" });
+		sql(P.db, "INSERT OR REPLACE INTO client_settings (key, data, updated_at) VALUES ('extensions', ?, 1)", JSON.stringify([{ manifest: { id: "lock", settings: [{ key: "pin", type: "string", secret: true }] } }]));
+		write(join(P.data, "extensions", "lock", "settings.json"), JSON.stringify({ pin: "1234", theme: "dark" }));
+		const snap = await snapshot({ extensions: true });
+		expect(snap.extensions.lock).toEqual({ theme: "dark" });
+		sql(P.db, "DELETE FROM client_settings WHERE key = 'extensions'");
+		rmSync(join(P.data, "extensions", "lock"), { recursive: true, force: true });
+	});
+});
+
 describe("two ways: what changed on one side goes to the other, the primary wins a conflict", () => {
 	const row = (file: string, key: string) => {
 		const r = rows(file, `SELECT data FROM settings WHERE key = '${key}'`)[0];
@@ -501,11 +630,15 @@ describe("two ways: what changed on one side goes to the other, the primary wins
 		write(join(P.data, "extensions", "quota-monitor", "settings.json"), JSON.stringify({ httpOrigin: "http://p", httpToken: "tok-primary" }));
 		write(join(F.data, "extensions", "quota-monitor", "settings.json"), JSON.stringify({ httpOrigin: "http://p" }));
 		await f.sync();
-		write(join(F.data, "extensions", "quota-monitor", "settings.json"), JSON.stringify({ httpOrigin: "http://changed-here", httpToken: "tok-follower" }));
+		write(join(F.data, "extensions", "quota-monitor", "settings.json"), JSON.stringify({ httpOrigin: "http://p", language: "en", httpToken: "tok-follower" }));
 		const res = await f.sync();
 		expect(res.applied).toContain("up:ext:quota-monitor");
-		expect(extOf(P, "quota-monitor")).toEqual({ httpOrigin: "http://changed-here", httpToken: "tok-primary" });
+		expect(extOf(P, "quota-monitor")).toEqual({ httpOrigin: "http://p", language: "en", httpToken: "tok-primary" });
 		expect(extOf(F, "quota-monitor").httpToken).toBe("tok-follower");
+		// an address moved here while the primary keeps a token: the primary's address stays (its token is for that server)
+		write(join(F.data, "extensions", "quota-monitor", "settings.json"), JSON.stringify({ httpOrigin: "http://changed-here", language: "en", httpToken: "tok-follower" }));
+		await f.sync();
+		expect(extOf(P, "quota-monitor")).toEqual({ httpOrigin: "http://p", language: "en", httpToken: "tok-primary" });
 	});
 
 	test("a skill made or edited on the follower goes up; a skill only on the follower from before stays there", async () => {
@@ -553,15 +686,31 @@ describe("what belongs to one PC", () => {
 	const here = mkdtempSync(join(root, "wd-here-"));
 	const there = join(root, "only-on-the-primary", "work");
 
-	test("a working directory this PC does not have is not taken, and the page says so", async () => {
+	test("the working directory is this PC's own: it never comes down nor goes up, unless a rule asks for it", async () => {
 		primary = boot(P, { role: "primary" });
 		setRow(P.db, "default_workdir", there);
 		setRow(F.db, "default_workdir", here);
+		const f = follower({ syncApp: true });
+		await f.sync();
+		expect(row(F.db, "default_workdir")).toBe(here);
+		await f.sync();
+		expect(row(P.db, "default_workdir")).toBe(there);
+		// asked for with `!settings/default_workdir` on both sides: taken once the folder exists here, as before
+		const primaryData = mkdtempSync(join(root, "pc-primary-"));
+		write(join(primaryData, "syncignore"), "!settings/default_workdir\n");
+		primary = new Map();
+		as(P, () => factory({
+			home: P.home, dataDir: primaryData,
+			settings: { get: () => ({ role: "primary" }), set: (n: Record<string, unknown>) => n, onChange: () => () => {} },
+			log: () => {}, registerMethod: (n: string, fn: (p?: unknown) => unknown) => void primary.set(n, fn), emit: () => {}, on: () => {},
+		}));
 		const panels: string[] = [];
 		const settings: Record<string, unknown> = { role: "follower", remoteUrl: `http://127.0.0.1:${peer.port}`, remoteToken: "t", syncApp: true };
 		const methods = new Map<string, (p?: unknown) => unknown>();
+		const dataDir = mkdtempSync(join(root, "pc-"));
+		write(join(dataDir, "syncignore"), "!settings/default_workdir\n");
 		as(F, () => factory({
-			home: F.home, dataDir: mkdtempSync(join(root, "pc-")),
+			home: F.home, dataDir,
 			settings: { get: () => settings, set: (n: Record<string, unknown>) => { Object.assign(settings, n); return settings; }, onChange: () => () => {} },
 			ui: { setPanel: (n: unknown) => void panels.push(JSON.stringify(n)), onEvent: () => {} },
 			log: () => {}, registerMethod: (n: string, fn: (p?: unknown) => unknown) => void methods.set(n, fn), emit: () => {}, on: () => {},
@@ -570,11 +719,7 @@ describe("what belongs to one PC", () => {
 		await sync();
 		expect(row(F.db, "default_workdir")).toBe(here);
 		expect(panels.at(-1)).toContain("이 PC에 없어서");
-		await sync(); // and it does not go up either: the primary keeps its own
-		expect(row(P.db, "default_workdir")).toBe(there);
-		// once the folder exists here too, the primary's comes down
 		mkdirSync(there, { recursive: true });
-		setRow(P.db, "default_workdir", there);
 		await sync();
 		expect(row(F.db, "default_workdir")).toBe(there);
 	});
@@ -588,7 +733,9 @@ describe("what belongs to one PC", () => {
 		expect(row(F.db, "mcp_servers")).toEqual([{ name: "local", command: "my-tool" }]);
 		const on = follower({ syncApp: true });
 		await on.sync();
-		expect(row(F.db, "mcp_servers")).toEqual([{ name: "remote", url: "http://mcp" }]);
+		// the program this PC starts stays; the remote one comes along
+		expect(row(F.db, "mcp_servers")).toEqual([{ name: "local", command: "my-tool" }, { name: "remote", url: "http://mcp" }]);
+		expect(row(P.db, "mcp_servers")).toEqual([{ name: "remote", url: "http://mcp" }]);
 	});
 });
 
@@ -614,8 +761,8 @@ describe("automatic pre-change backups and restore", () => {
 		primary = boot(P, { role: "primary" });
 		setRow(P.db, "default_model", { provider: "anthropic", model: "claude-sonnet" });
 		setRow(F.db, "default_model", { provider: "openai", model: "gpt-4o" });
-		write(join(P.data, "extensions", "quota-monitor", "settings.json"), JSON.stringify({ httpOrigin: "http://primary:1", apiToken: "p-secret" }));
-		write(join(F.data, "extensions", "quota-monitor", "settings.json"), JSON.stringify({ httpOrigin: "http://follower:1", apiToken: "f-secret" }));
+		write(join(P.data, "extensions", "quota-monitor", "settings.json"), JSON.stringify({ httpOrigin: "http://primary:1", language: "ko", apiToken: "p-secret" }));
+		write(join(F.data, "extensions", "quota-monitor", "settings.json"), JSON.stringify({ httpOrigin: "http://follower:1", language: "en", apiToken: "f-secret" }));
 		write(join(P.home, ".agents", "AGENTS.md"), "primary rules");
 		write(join(F.home, ".agents", "AGENTS.md"), "follower rules");
 		write(join(P.home, ".agents", "skills", "new-skill", "SKILL.md"), "brand new");
@@ -653,8 +800,35 @@ describe("automatic pre-change backups and restore", () => {
 		expect(existsSync(join(F.home, ".agents", "skills", "new-skill"))).toBe(false);
 		expect(JSON.parse(readFileSync(join(F.data, "extensions", "quota-monitor", "settings.json"), "utf8"))).toEqual({
 			httpOrigin: "http://follower:1",
+			language: "en",
 			apiToken: "f-secret",
 		});
+	});
+
+	test("a backup never holds MCP headers or this machine's own servers, and restoring keeps them", async () => {
+		primary = boot(P, { role: "primary" });
+		setRow(P.db, "mcp_servers", [{ name: "docs", transport: "http", url: "https://docs.example/mcp", enabled: true }]);
+		setRow(F.db, "mcp_servers", [
+			{ name: "docs", transport: "http", url: "https://docs.example/mcp", enabled: false, headers: { Authorization: "Bearer f-mcp-secret" } },
+			{ name: "local-run", transport: "stdio", command: "/home/me/bin/tool", env: { TOKEN: "f-env-secret" } },
+		]);
+		const f = bootSide(F, { role: "follower", remoteUrl: `http://127.0.0.1:${peer.port}`, remoteToken: "t", syncApp: true });
+		await as(F, () => f.methods.get("sync")!());
+		const after = row(F.db, "mcp_servers") as Record<string, any>[];
+		expect(after.find((e) => e.name === "docs")).toMatchObject({ enabled: true, headers: { Authorization: "Bearer f-mcp-secret" } });
+		expect(after.find((e) => e.name === "local-run")).toBeDefined();
+
+		const list = (await as(F, () => f.methods.get("backups")!())) as { backups: { id: string; summary: string[] }[] };
+		const id = list.backups.find((b) => b.summary.includes("mcp_servers"))!.id;
+		const json = readFileSync(join(f.backupDir, `${id}.json`), "utf8");
+		expect(json).not.toContain("f-mcp-secret");
+		expect(json).not.toContain("f-env-secret");
+		expect(json).not.toContain("/home/me/bin/tool");
+
+		await as(F, () => f.methods.get("restore")!({ id }));
+		const back = row(F.db, "mcp_servers") as Record<string, any>[];
+		expect(back.find((e) => e.name === "docs")).toMatchObject({ enabled: false, headers: { Authorization: "Bearer f-mcp-secret" } });
+		expect(back.find((e) => e.name === "local-run")).toMatchObject({ command: "/home/me/bin/tool", env: { TOKEN: "f-env-secret" } });
 	});
 
 	test("push creates a backup on the primary and the primary can restore from it", async () => {
