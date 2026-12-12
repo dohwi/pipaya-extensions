@@ -104,6 +104,8 @@ type LocalReason = "secret" | "secret-url" | "loopback" | "home-path";
 /** Why a settings row stays on this server, or null. `mcp_servers` is judged per server instead (`localMcp`). */
 export function rowLocalReason(key: string, v: unknown): LocalReason | null {
 	if (key === "mcp_servers") return null;
+	// a row named like a secret (`api_key`, `github_token`) is one, whatever shape its value has
+	if (SECRET_FIELD.test(key) && populated(v)) return "secret";
 	if (holdsSecret(v)) return "secret";
 	return machineBound(v);
 }
@@ -128,7 +130,17 @@ const SECRET_QUERY = /^(access[_-]?token|token|auth|authorization|key|api[_-]?ke
  * value that is a path as a whole (one line, no spaces after the first segment), so prose that starts with one is not.
  */
 const HOME_PATH = /^(~[\\/]|\/home\/[^/\s]+|\/Users\/[^/\s]+|\/root(?:\/|$)|[A-Za-z]:[\\/]Users[\\/])[^\n]*$/;
-const pathLike = (s: string) => HOME_PATH.test(s) && !/\s\S+\s/.test(s);
+/**
+ * A path, not prose: one line, and either no whitespace after the home part, or every whitespace-separated word after
+ * it still has a path separator or extension somewhere later (`/home/me/My Docs/a.txt`). A sentence ("~/notes is where
+ * I keep drafts") has words with neither after its first space.
+ */
+const pathLike = (s: string): boolean => {
+	if (!HOME_PATH.test(s)) return false;
+	const sp = s.search(/\s/);
+	if (sp < 0) return true;
+	return /[\\/]/.test(s.slice(sp)) || /\.[A-Za-z0-9]{1,8}$/.test(s);
+};
 
 /**
  * Why a value must stay on this machine, or null: a URL that carries a credential (user:pass@, a token in the query),
@@ -138,9 +150,11 @@ const pathLike = (s: string) => HOME_PATH.test(s) && !/\s\S+\s/.test(s);
 export function machineBound(v: unknown, depth = 0): "secret-url" | "loopback" | "home-path" | null {
 	if (typeof v === "string") {
 		const s = v.trim();
-		if (/^(https?|wss?):\/\//i.test(s)) {
+		// Whatever the URL parser takes as an address is judged as one: `http:/host`, `HTTP:\\host`, `//host` (a
+		// relative-scheme spelling some clients resolve against http) and surrounding whitespace included.
+		if (/^(https?|wss?):/i.test(s) || /^\/\/[^/]/.test(s)) {
 			let u: URL;
-			try { u = new URL(s); } catch { return null; }
+			try { u = new URL(s.startsWith("//") ? `http:${s}` : s); } catch { return /@/.test(s) ? "secret-url" : null; }
 			if (u.username || u.password) return "secret-url";
 			for (const k of u.searchParams.keys()) if (SECRET_QUERY.test(k)) return "secret-url";
 			if (loopbackHost(u.hostname)) return "loopback";
@@ -210,10 +224,14 @@ export const localMcp = (e: Record<string, unknown> | undefined): boolean =>
 /** The fields of an MCP server that hold secrets (header values, environment values). */
 const MCP_SECRET_FIELDS = ["headers", "env"] as const;
 /** An MCP server without its secrets: what every side compares and what travels without the secret switches. */
+/** The fields of an MCP server that travel (the server's own schema, less `headers` and `env`): anything else stays. */
+const MCP_PUBLIC = new Set(["name", "enabled", "transport", "command", "args", "inheritEnv", "url", "allowTools", "denyTools", "skills", "allowSkills"]);
 export function mcpPublic(e: Record<string, unknown>): Record<string, unknown> {
-	const { headers: _h, env: _e, ...rest } = e;
-	return rest;
+	return Object.fromEntries(Object.entries(e).filter(([k]) => MCP_PUBLIC.has(k)));
 }
+/** Whether this server keeps a header or environment value of its own for an MCP server. */
+export const mcpHasSecret = (e: Record<string, unknown> | undefined): boolean =>
+	!!e && MCP_SECRET_FIELDS.some((f) => plainObject(e[f]) && Object.values(e[f] as object).some((x) => typeof x === "string" && x !== ""));
 /**
  * A peer's MCP server merged with this server's own: everything but the secrets comes from the peer; a header or
  * environment value this server already has always stays, and one it lacks comes from the peer only when `secrets`.
@@ -221,14 +239,17 @@ export function mcpPublic(e: Record<string, unknown>): Record<string, unknown> {
 export function mcpMerged(incoming: Record<string, unknown>, current: Record<string, unknown> | undefined, secrets: boolean): Record<string, unknown> {
 	const out: Record<string, unknown> = mcpPublic(incoming);
 	// A header kept here was entered for this server's address: it never goes to another one. The address stays then.
-	const keptSecret = !!current && MCP_SECRET_FIELDS.some((f) => plainObject(current[f]) && Object.values(current[f] as object).some((x) => typeof x === "string" && x));
-	if (keptSecret && originOf(current!.url) !== originOf(incoming.url)) {
+	const sameServer = sameOrigin(current?.url, incoming.url);
+	if (mcpHasSecret(current) && !sameServer) {
 		out.url = current!.url;
 		if (current!.transport !== undefined) out.transport = current!.transport;
 	}
+	// A peer's header was entered for the peer's address: it lands only where this server's address is the same one
+	// (a new server here takes the peer's address, so it is the same).
+	const takeTheirs = secrets && (!current || sameServer);
 	for (const f of MCP_SECRET_FIELDS) {
 		const mine = current && plainObject(current[f]) ? (current[f] as Record<string, unknown>) : {};
-		const theirs = secrets && plainObject(incoming[f]) ? (incoming[f] as Record<string, unknown>) : {};
+		const theirs = takeTheirs && plainObject(incoming[f]) ? (incoming[f] as Record<string, unknown>) : {};
 		const merged: Record<string, unknown> = {};
 		for (const [k, v] of Object.entries(theirs)) if (typeof v === "string" && v) merged[k] = v;
 		for (const [k, v] of Object.entries(mine)) if (typeof v === "string" && (v || !(k in merged))) merged[k] = v;
@@ -240,9 +261,16 @@ const plainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof 
 /** The scheme, host and port of an address (bare hosts are compared as written), or null when there is none. */
 export function originOf(v: unknown): string | null {
 	if (typeof v !== "string" || !v.trim()) return null;
-	try { return new URL(v).origin; } catch { /* a bare host */ }
-	try { return new URL(`http://${v.trim()}`).host.toLowerCase(); } catch { return v.trim().toLowerCase(); }
+	const s = v.trim();
+	// a URL with a real host: its origin (the parser normalizes case, default ports, IP spellings)
+	try { const u = new URL(s); if (u.host && u.origin !== "null") return u.origin; } catch { /* a bare host */ }
+	// `host`, `host:port`: compared as the host part of an http URL, so `a.example:8080` and `b.example:8080` differ
+	try { const u = new URL(`http://${s}`); if (u.host) return `//${u.host}`; } catch { /* unparseable */ }
+	// anything else is compared as written, marked so it never equals a parsed one
+	return `?${s.toLowerCase()}`;
 }
+/** Whether two addresses name the same server. Two absent addresses do (both the default); an absent and a set one do not. */
+export const sameOrigin = (a: unknown, b: unknown): boolean => originOf(a) === originOf(b);
 
 /** Folders inside a copied folder (a skill, an extension) that are this machine's runtime, never copied or pruned. */
 const LOCAL_DIRS = new Set(["node_modules", "__pycache__", "venv", "tmp", "temp", "cache", "logs", "coverage"]);
@@ -455,8 +483,22 @@ const isSecretField = (k: string, declared?: ReadonlySet<string>): boolean => CR
 const extensionFieldStays = (k: string, v: unknown, withSecrets: boolean, declared?: ReadonlySet<string>): boolean => {
 	// a machine-bound value stays whatever the switches say, a secret one too
 	if (machineBound(v) !== null) return true;
-	return isSecretField(k, declared) && !withSecrets;
+	// a value with a secret inside (`connection: { apiKey }`) is a secret as a whole
+	return (isSecretField(k, declared) || holdsSecret(v) || containsCredentialKey(v)) && !withSecrets;
 };
+/** Whether any key inside a value looks like a credential (the app's own list, wider than `SECRET_FIELD`). */
+function containsCredentialKey(v: unknown, depth = 0): boolean {
+	if (!v || typeof v !== "object") return false;
+	if (depth > MAX_DEPTH) return true;
+	for (const [k, x] of Array.isArray(v) ? v.map((x, i) => [String(i), x] as const) : Object.entries(v)) {
+		if (!Array.isArray(v) && CREDENTIAL_KEY.test(k) && populated(x)) return true;
+		if (containsCredentialKey(x, depth + 1)) return true;
+	}
+	return false;
+}
+/** A setting whose value names a server: by its name, or because it is a URL or host as a whole. */
+const addressLike = (k: string, v: unknown): boolean =>
+	ADDRESS_FIELD.test(k) || (typeof v === "string" && (/^[a-z][a-z0-9+.-]*:\/\//i.test(v.trim()) || /^[a-z0-9.-]+\.[a-z]{2,}(:\d+)?(\/.*)?$/i.test(v.trim())));
 /** One extension's settings as they travel. */
 const extensionPublic = (value: Record<string, unknown>, withSecrets = false, declared?: ReadonlySet<string>): Record<string, unknown> =>
 	Object.fromEntries(Object.entries(value).filter(([k, v]) => !extensionFieldStays(k, v, withSecrets, declared)));
@@ -475,14 +517,18 @@ const ADDRESS_FIELD = /(origin|url|endpoint|host|server|base)$/i;
 export function extensionMerged(incoming: Record<string, unknown>, current: Record<string, unknown> | undefined, withSecrets: boolean, declared?: ReadonlySet<string>): Record<string, unknown> {
 	const cur = current ?? {};
 	const out: Record<string, unknown> = {};
-	const ownToken = Object.entries(cur).some(([k, v]) => isSecretField(k, declared) && filled(v));
+	const secretAt = (k: string, v: unknown) => isSecretField(k, declared) || holdsSecret(v) || containsCredentialKey(v);
+	const ownToken = Object.entries(cur).some(([k, v]) => secretAt(k, v) && filled(v));
 	for (const k of new Set([...Object.keys(cur), ...Object.keys(incoming)])) {
 		const mine = cur[k];
 		const theirs = incoming[k];
-		const keepMine = isSecretField(k, declared)
+		const secret = secretAt(k, mine) || secretAt(k, theirs);
+		// Any value that names a server (by its field name, or by being a URL or host) keeps this server's while a token
+		// is kept here and the two differ: the token may be sent to whatever that field names.
+		const keepMine = secret
 			? filled(mine) || !withSecrets || !filled(theirs) || machineBound(theirs) !== null
 			: machineBound(mine) !== null || (k in incoming && machineBound(theirs) !== null)
-				|| (ownToken && ADDRESS_FIELD.test(k) && originOf(filled(mine) ? mine : null) !== originOf(filled(theirs) ? theirs : null));
+				|| (ownToken && (addressLike(k, mine) || addressLike(k, theirs)) && !sameOrigin(filled(mine) ? mine : null, filled(theirs) ? theirs : null));
 		if (keepMine) { if (k in cur) out[k] = mine; }
 		else if (k in incoming) out[k] = theirs;
 	}
@@ -692,10 +738,21 @@ type Kind = "rows" | "mcp" | "ext" | "skill" | "helper" | "agentsMd" | "provider
  * in a PUT replaces or deletes them), its outbound proxy, and what the server reports about them. A save without them
  * keeps this server's keys and proxy (the route's own rule: left out = keep).
  */
-const PROVIDER_LOCAL = new Set(["id", "keys", "proxy", "configured", "hasStoredKey", "storedCredential", "accountEmail"]);
-/** A model connection as it travels and is saved: secrets and this server's own fields left out. */
-export const providerPublic = (row: Record<string, unknown>): Record<string, unknown> =>
-	Object.fromEntries(Object.entries(publicOf(row)).filter(([k]) => !PROVIDER_LOCAL.has(k)));
+/** The fields of a model connection that travel (the server's own `PUT` schema, less `keys` and `proxy`). */
+const PROVIDER_PUBLIC = new Set(["name", "baseUrl", "api", "authRequired", "maxConcurrent", "models"]);
+/** The fields of one model that travel (the server's own schema). */
+const MODEL_PUBLIC = new Set(["id", "name", "contextWindow", "maxTokens", "reasoning", "vision", "imageGeneration", "imageApi", "icon", "disabled", "fromUpstream", "thinkingLevels", "catalogId", "defaultThinkingLevel", "defaultServiceTier", "maxConcurrent", "compaction", "serviceTiers"]);
+/** A model connection as it travels and is saved: only the known public fields, nothing that holds a secret. */
+export const providerPublic = (row: Record<string, unknown>): Record<string, unknown> => {
+	const out: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(row)) {
+		if (!PROVIDER_PUBLIC.has(k)) continue;
+		if (k === "models") {
+			out.models = Array.isArray(v) ? v.map((m) => plain(m) ? Object.fromEntries(Object.entries(m).filter(([mk, mv]) => MODEL_PUBLIC.has(mk) && !holdsSecret({ [mk]: mv }) && machineBound(mv) !== "secret-url")) : m) : v;
+		} else out[k] = v;
+	}
+	return out;
+};
 /** A connection that points at this machine (a loopback address): another machine's same-named one is a different service. */
 export const localProvider = (row: Record<string, unknown> | undefined): boolean => !!row && machineBound(row.baseUrl) !== null;
 const providerHash = (row: Record<string, unknown> | undefined) => itemHash(row ? providerPublic(row) : undefined);
@@ -1579,6 +1636,25 @@ export default (pi: any) => {
 				try { add(e.name, JSON.parse(readFileSync(pkg, "utf8"))?.pipaya?.settings); } catch { unknown.add(e.name); }
 			}
 		} catch { unknown.add("*"); }
+		// Once a field was seen marked secret on this server, it stays secret here: a peer that sends a manifest without
+		// the mark (a newer version, or a crafted one) cannot make this server's value travel. Kept beside the sync base.
+		const file = join(dirname(peerFile()), "secret-fields.json");
+		let known: Record<string, string[]> = {};
+		try { const v = JSON.parse(readFileSync(file, "utf8")); if (plain(v)) known = v as Record<string, string[]>; } catch { /* first time */ }
+		let grew = false;
+		for (const [id, keys] of Object.entries(known)) if (Array.isArray(keys)) for (const k of keys) if (typeof k === "string") (out[id] ??= new Set()).add(k);
+		for (const [id, set] of Object.entries(out)) {
+			const before = new Set(Array.isArray(known[id]) ? known[id] : []);
+			if ([...set].some((k) => !before.has(k))) { known[id] = [...set].sort(); grew = true; }
+		}
+		if (grew) {
+			try {
+				mkdirSync(dirname(file), { recursive: true });
+				const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
+				writeFileSync(tmp, JSON.stringify(known), { mode: 0o600 });
+				renameSync(tmp, file);
+			} catch { /* kept in memory for this run */ }
+		}
 		return Object.assign(out, { [UNKNOWN_FIELDS]: unknown });
 	};
 	/** Whether an extension's secret declarations could not be read: its settings then stay on each server. */
@@ -1598,8 +1674,10 @@ export default (pi: any) => {
 	const storedProviders = async (): Promise<Record<string, Record<string, unknown>>> => {
 		if (!hasApi) return legacy.providers();
 		const body = await ownRead("/configuration");
+		// an answer without a list is not "no connections": nothing is written on the strength of it
+		if (!plain(body) || !Array.isArray(body.providers)) throw new Error("this server's connection list could not be read");
 		const out: Record<string, Record<string, unknown>> = {};
-		for (const p of Array.isArray(body?.providers) ? body.providers : []) {
+		for (const p of body.providers) {
 			if (!plain(p) || typeof p.id !== "string") continue;
 			const { configured: _c, hasStoredKey: _k, ...rest } = p;
 			const models = Array.isArray(rest.models) ? rest.models.map((m: unknown) => {
@@ -1615,7 +1693,8 @@ export default (pi: any) => {
 	const storedKeys = async (): Promise<Set<string>> => {
 		if (!hasApi) return legacy.storedKeys();
 		const body = await ownRead("/providers");
-		return new Set((Array.isArray(body?.providers) ? body.providers : []).filter((p: any) => plain(p) && typeof p.id === "string" && p.storedCredential).map((p: any) => p.id as string));
+		if (!plain(body) || !Array.isArray(body.providers)) throw new Error("this server's key list could not be read");
+		return new Set(body.providers.filter((p: any) => plain(p) && typeof p.id === "string" && p.storedCredential).map((p: any) => p.id as string));
 	};
 
 	/**
@@ -2690,7 +2769,7 @@ export default (pi: any) => {
 				if (k === "mcp_servers") {
 					// Legacy follower pushing whole mcp_servers row: preserve MCP servers ignored on primary.
 					const curMcp = mcpMap(curRows.mcp_servers);
-					const keptIgnored = Object.fromEntries(Object.entries(curMcp).filter(([n, e]) => isIgnoredPath(rules, `mcp/${n}`) || mcpStays(rules, n, e)));
+					const keptIgnored = Object.fromEntries(Object.entries(curMcp).filter(([n, e]) => isIgnoredPath(rules, `mcp/${n}`) || mcpStays(rules, n, e) || (mcpHasSecret(e) && !(n in mcpMap(rows[k])))));
 					if (k in rows) {
 						const incoming = Object.fromEntries(Object.entries(mcpMap(rows[k]))
 							.filter(([n, e]) => !isIgnoredPath(rules, `mcp/${n}`) && !(n in keptIgnored) && !mcpStays(rules, n, e))
@@ -2731,7 +2810,9 @@ export default (pi: any) => {
 			}
 			for (const name of deleted) {
 				const trimmed = name.trim();
-				if (!trimmed || isIgnoredPath(rules, `mcp/${trimmed}`) || mcpStays(rules, trimmed, nextMap[trimmed])) continue;
+				// a server holding a header or env value of this server's own is removed here by hand only: a follower's
+				// removal would lose a secret that never left this machine (and is in no backup)
+				if (!trimmed || isIgnoredPath(rules, `mcp/${trimmed}`) || mcpStays(rules, trimmed, nextMap[trimmed]) || mcpHasSecret(nextMap[trimmed])) continue;
 				delete nextMap[trimmed];
 				pushedMcpNames.push(trimmed);
 				touchedMcp = true;
@@ -2881,6 +2962,8 @@ export default (pi: any) => {
 		const { url, token } = cfg();
 		if (!url || !token) throw new Error("set the peer server URL and its admin token first");
 		const rules = activeRules();
+		// what this server marks secret now is recorded before anything from the peer can replace the manifests
+		if (mayIncludeNamespace(rules, "extensions")) await secretFieldsOf();
 		const withExtensions = syncExtensions(rules);
 		const parts: Part[] = [];
 		if (mayIncludeNamespace(rules, "extensions", "install")) parts.push("serverExtensions");
@@ -3036,12 +3119,16 @@ export default (pi: any) => {
 		up.push({ kind: "rows", ids: rows.push, mine: rows.mine });
 
 		if (mcpPlan) {
+			const keptMcp: string[] = [];
 			if (mcpPlan.pull.length) {
 				const curRaw = withDb((conn) => readSettings(conn, ["mcp_servers"])).mcp_servers;
 				const nextMap = mcpMap(curRaw);
 				for (const name of mcpPlan.pull) {
 					// header and environment values: this server's own stay; one it lacks comes only with secrets on both sides
 					if (name in peerMcp) nextMap[name] = mcpMerged(peerMcp[name]!, nextMap[name], wantSecrets() && !isIgnoredPath(rules, `secrets/mcp/${name}`));
+					// removed on the primary, but it holds a header or env value of this server's own: it stays here, as
+					// this server's own from now on (a secret that never left this machine is in no backup)
+					else if (mcpHasSecret(nextMap[name])) { keptMcp.push(name); }
 					else delete nextMap[name];
 				}
 				const hasKept = Object.keys(nextMap).length > 0;
@@ -3049,7 +3136,10 @@ export default (pi: any) => {
 				const mcpApplied = await applyRows(["mcp_servers"], mergedVal);
 				changed.push(...mcpApplied.changed);
 				if (mcpApplied.refused.length) refusedRows = [...refusedRows, ...mcpApplied.refused];
-				else await settle("mcp", mcpPlan.pull, mcpPlan.p);
+				else {
+					await settle("mcp", mcpPlan.pull.filter((n) => !keptMcp.includes(n)), mcpPlan.p);
+					for (const n of keptMcp) (base.items.mcp ??= {})[n] = "local";
+				}
 			}
 			// With secrets on both sides, a header or env value this server lacks fills in even when nothing else differs
 			// (secrets are not part of the comparison). Never for a server this server's rules keep its secrets from.
@@ -3059,10 +3149,11 @@ export default (pi: any) => {
 				let filledAny = false;
 				for (const [name, theirs] of Object.entries(peerMcp)) {
 					if (!(name in cur) || mcpPlan.pull.includes(name) || isIgnoredPath(rules, `secrets/mcp/${name}`)) continue;
+					// only for the same server as the primary's (compared before any merge), and only the secret fields
+					if (!sameOrigin(theirs.url, cur[name]!.url)) continue;
 					const next = mcpMerged(theirs, cur[name], true);
-					// only the secret fields are taken here; the rest is the two-way sync's business
 					const secretsOf = (e: Record<string, unknown> | undefined) => itemHash(Object.fromEntries(MCP_SECRET_FIELDS.map((f) => [f, e?.[f] ?? null])));
-					if (originOf(next.url) !== originOf(cur[name]!.url) || secretsOf(next) === secretsOf(cur[name])) continue;
+					if (secretsOf(next) === secretsOf(cur[name])) continue;
 					cur[name] = { ...cur[name], ...Object.fromEntries(MCP_SECRET_FIELDS.filter((f) => f in next).map((f) => [f, next[f]])) };
 					filledAny = true;
 				}
@@ -3305,15 +3396,17 @@ export default (pi: any) => {
 		rmSync(staging, { recursive: true, force: true });
 		for (const [path, text] of Object.entries(incoming)) writeIfChanged(join(staging, ...path.split("/")), text);
 		for (const keep of EXTENSION_RUNTIME) if (existsSync(join(to, keep))) writeFileSync(join(staging, keep), readFileSync(join(to, keep)));
-		// This machine's own files inside the folder (installed dependencies, caches, logs, env files, at any depth) move
-		// along. If one cannot be moved, the copy is abandoned and the folder stays as it was.
+		// Everything in the folder that the sync does not manage moves along: installed dependencies, caches, logs, env
+		// files, hidden files, binaries, files too large to copy, at any depth. Only a file the sync would have sent
+		// (`extensionFiles`, the managed set) is replaced or removed. If one cannot be moved, the copy is abandoned.
 		const carry: string[] = [];
 		const find = (dir: string, rel: string) => {
 			for (const e of readdirSync(dir, { withFileTypes: true })) {
 				const r = rel ? `${rel}/${e.name}` : e.name;
-				if (e.isSymbolicLink()) { if (localDir(e.name) || localFile(e.name)) carry.push(r); continue; }
-				if (e.isDirectory()) { if (localDir(e.name)) carry.push(r); else find(join(dir, e.name), r); continue; }
-				if (e.isFile() && localFile(e.name)) carry.push(r);
+				if (EXTENSION_RUNTIME.has(r)) continue; // copied above
+				if (e.isDirectory() && !e.isSymbolicLink() && SAFE_NAME.test(e.name) && !localDir(e.name)) { find(join(dir, e.name), r); continue; }
+				if (r in current || r in incoming) continue; // managed: the incoming copy (or its absence) wins
+				carry.push(r);
 			}
 		};
 		if (existsSync(to)) find(to, "");
@@ -3542,7 +3635,9 @@ export default (pi: any) => {
 			if (k.startsWith("up:") || k.startsWith("srv:") || k.startsWith("key:") || k.startsWith("agent-ext:")) continue;
 			if (k.startsWith("ext:")) {
 				const id = k.slice(4);
-				(rec.extensions ??= {})[id] = extensionPublic(before.extensions[id] ?? {}, false, backupDeclared?.[id]);
+				// an extension whose secret fields are unknown is left out of the backup entirely
+				if (!backupDeclared || undeclared(backupDeclared, id)) continue;
+				(rec.extensions ??= {})[id] = extensionPublic(before.extensions[id] ?? {}, false, backupDeclared[id]);
 				rec.summary.push(k);
 			} else if (k === "client:extensions") {
 				(rec.clientExtensions ??= {}).list = before.clientExtensions?.list ?? null;
@@ -3669,6 +3764,8 @@ export default (pi: any) => {
 			for (const [pid, val] of Object.entries(target.providers)) {
 				if (!/^[a-z][a-z0-9_-]{0,63}$/.test(pid)) continue;
 				if (val === null) {
+					// a connection that has keys now is not removed by a restore: deleting it would delete them
+					if (pid in current && (await hasProviderKeys(pid, (await storedProviders())[pid] ?? {}))) { log(`restore kept ${pid}: it holds keys`); continue; }
 					if (pid in current) {
 						if (hasApi) {
 							const res = await own("DELETE", `/configuration/providers/${pid}`);
@@ -3760,7 +3857,10 @@ export default (pi: any) => {
 		// shown as a backup keeps them: never a secret or this machine's own value (older backups are projected too)
 		for (const [k, v] of Object.entries(target.rows ?? {})) add(k, k in cur.rows ? backupRow(k, cur.rows[k]) : null, v === null ? null : backupRow(k, v));
 		const declared = await secretFieldsOf();
-		for (const [extId, v] of Object.entries(target.extensions ?? {})) add(`ext:${extId}`, extensionPublic(cur.extensions[extId] ?? {}, false, declared[extId]), extensionPublic(v ?? {}, false, declared[extId]));
+		for (const [extId, v] of Object.entries(target.extensions ?? {})) {
+			if (undeclared(declared, extId)) continue;
+			add(`ext:${extId}`, extensionPublic(cur.extensions[extId] ?? {}, false, declared[extId]), extensionPublic(v ?? {}, false, declared[extId]));
+		}
 		if (target.clientExtensions) {
 			if ("list" in target.clientExtensions) add("client:extensions", cur.clientExtensions?.list ?? null, target.clientExtensions.list ?? null);
 			if ("states" in target.clientExtensions) add("client:extensionStates", cur.clientExtensions?.states ?? null, target.clientExtensions.states ?? null);

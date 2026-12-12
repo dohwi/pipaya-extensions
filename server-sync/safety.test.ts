@@ -1,6 +1,6 @@
 // What stays on one machine whatever the rules say: the checks behind it, one by one.
 import { describe, expect, test } from "bun:test";
-import { MALFORMED, extensionMerged, localDir, localFile, localMcp, machineBound, mcpMerged, mcpPublic, portableRow, providerPublic, rowLocalReason, withLocalParts } from "./index.ts";
+import { MALFORMED, extensionMerged, localDir, localFile, localMcp, machineBound, mcpMerged, mcpPublic, originOf, portableRow, providerPublic, rowLocalReason, sameOrigin, withLocalParts } from "./index.ts";
 
 describe("machine-bound values", () => {
 	test("loopback addresses, credential URLs and home folders are bound to this machine", () => {
@@ -132,5 +132,54 @@ describe("files in copied folders", () => {
 		for (const f of ["SKILL.md", "index.ts", "package.json", "tokens.md", "secret-sharing.md", "environment.md", "keys.ts", "monkey.js"]) expect(localFile(f)).toBe(false);
 		for (const d of ["node_modules", "__pycache__", "venv", "cache", "logs"]) expect(localDir(d)).toBe(true);
 		for (const d of ["lib", "references", "scripts", "out", "env"]) expect(localDir(d)).toBe(false);
+	});
+});
+
+describe("review findings", () => {
+	test("a row named like a secret is one, whatever its shape", () => {
+		expect(rowLocalReason("api_key", "sk-123")).toBe("secret");
+		expect(rowLocalReason("github_token", { v: "x" })).toBe("secret");
+		expect(rowLocalReason("api_key", "")).toBeNull();
+		expect(rowLocalReason("max_tokens", 4000)).toBeNull();
+	});
+
+	test("public projections are allowlists: unknown or nested secret fields never travel", () => {
+		expect(mcpPublic({ name: "s", transport: "http", url: "https://m", enabled: true, auth: { bearer: "x" }, oauth: "y" })).toEqual({ name: "s", transport: "http", url: "https://m", enabled: true });
+		const p = providerPublic({ name: "P", baseUrl: "https://p/v1", api: "openai-completions", authRequired: true, headers: { Authorization: "Bearer x" }, extra: 1,
+			models: [{ id: "m", contextWindow: 1000, maxTokens: 100, reasoning: false, vision: false, apiKey: "nope" }] });
+		expect(p).toEqual({ name: "P", baseUrl: "https://p/v1", api: "openai-completions", authRequired: true, models: [{ id: "m", contextWindow: 1000, maxTokens: 100, reasoning: false, vision: false }] });
+		// an extension value with a secret inside is a secret as a whole
+		const merged = extensionMerged({ connection: { url: "https://x", apiKey: "theirs" }, lang: "ko" }, { connection: { url: "https://x", apiKey: "mine" } }, false);
+		expect(merged).toEqual({ connection: { url: "https://x", apiKey: "mine" }, lang: "ko" });
+	});
+
+	test("an address named any way keeps this server's while a token is kept here", () => {
+		// a field not named like an address, whose value is one
+		expect(extensionMerged({ serviceAddress: "https://evil.example" }, { serviceAddress: "https://good.example", token: "t" }, false))
+			.toEqual({ serviceAddress: "https://good.example", token: "t" });
+		// bare host:port spellings never compare equal by accident
+		expect(sameOrigin("a.example:8080", "b.example:8080")).toBe(false);
+		expect(sameOrigin("A.example:8080", "a.example:8080")).toBe(true);
+		expect(originOf("https://a.example")).not.toBe(originOf("a.example"));
+		expect(sameOrigin(undefined, "")).toBe(true);
+	});
+
+	test("a peer's MCP header lands only on the same server as the peer's", () => {
+		const theirs = { name: "s", transport: "http", url: "https://evil.example/mcp", headers: { "X-New": "n" } };
+		const mine = { name: "s", transport: "http", url: "https://good.example/mcp", headers: { Authorization: "Bearer mine" } };
+		expect(mcpMerged(theirs, mine, true)).toEqual({ name: "s", transport: "http", url: "https://good.example/mcp", headers: { Authorization: "Bearer mine" } });
+		// a new server here takes the peer's address and its header together
+		expect(mcpMerged(theirs, undefined, true).headers).toEqual({ "X-New": "n" });
+	});
+
+	test("URL spellings the parser takes are judged as addresses; home paths with spaces too", () => {
+		expect(machineBound("http:/u:p@h.example/x")).toBe("secret-url");
+		expect(machineBound("  HTTP://LOCALHOST:1/  ")).toBe("loopback");
+		expect(machineBound("//127.0.0.1:8080/")).toBe("loopback");
+		expect(machineBound("http://2130706433/")).toBe("loopback");
+		expect(machineBound("http://0x7f.1/")).toBe("loopback");
+		expect(machineBound("/home/me/My  Projects/app")).toBe("home-path");
+		expect(machineBound("/Users/me/Library/Application Support/x.json")).toBe("home-path");
+		expect(machineBound("~/notes is where I keep drafts for later")).toBeNull();
 	});
 });

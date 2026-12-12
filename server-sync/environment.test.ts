@@ -295,6 +295,27 @@ describe("extensions that are not in the marketplace", () => {
 		expect(calls.some((c) => c.path === "/server-extensions/reload")).toBe(false);
 	});
 
+	test("a copied update keeps every file of this server's it does not manage: hidden, binary, too large", async () => {
+		write(join(P.data, "extensions", "kept-tool", "package.json"), JSON.stringify({ version: "0.2.0" }));
+		write(join(P.data, "extensions", "kept-tool", "index.ts"), "export default () => 'v2';");
+		write(join(F.data, "extensions", "kept-tool", "package.json"), JSON.stringify({ version: "0.1.0" }));
+		write(join(F.data, "extensions", "kept-tool", "index.ts"), "export default () => 'v1';");
+		write(join(F.data, "extensions", "kept-tool", "old.ts"), "gone with the update");
+		write(join(F.data, "extensions", "kept-tool", ".env.local"), "LOCAL=1");
+		write(join(F.data, "extensions", "kept-tool", ".npmrc"), "//registry/:_authToken=x");
+		write(join(F.data, "extensions", "kept-tool", "assets", "big.bin"), "x".repeat(600 * 1024));
+		write(join(F.data, "extensions", "kept-tool", "lib", "blob.dat"), "a\u0000b");
+		const on = follower({ syncExtensions: true, syncLocalExtensions: true });
+		expect((await on.sync()).applied).toContain("srv:kept-tool");
+		const dir = join(F.data, "extensions", "kept-tool");
+		expect(readFileSync(join(dir, "index.ts"), "utf8")).toContain("v2");
+		expect(existsSync(join(dir, "old.ts"))).toBe(false);
+		expect(readFileSync(join(dir, ".env.local"), "utf8")).toBe("LOCAL=1");
+		expect(existsSync(join(dir, ".npmrc"))).toBe(true);
+		expect(readFileSync(join(dir, "assets", "big.bin"), "utf8").length).toBe(600 * 1024);
+		expect(existsSync(join(dir, "lib", "blob.dat"))).toBe(true);
+	});
+
 	test("~/.agents/extensions comes along with the same box, files and folders", async () => {
 		write(join(P.home, ".agents", "extensions", "korean.ts"), "export default () => {};");
 		write(join(P.home, ".agents", "extensions", "tools", "index.ts"), "export default () => {};");
@@ -546,6 +567,44 @@ describe("what never leaves a machine by default", () => {
 		expect(snap.extensions.lock).toEqual({ theme: "dark" });
 		sql(P.db, "DELETE FROM client_settings WHERE key = 'extensions'");
 		rmSync(join(P.data, "extensions", "lock"), { recursive: true, force: true });
+	});
+});
+
+describe("review: what a peer cannot take away", () => {
+	const setRow = (file: string, key: string, v: unknown) => sql(file, "INSERT OR REPLACE INTO settings (key, data) VALUES (?, ?)", key, JSON.stringify(v));
+	const row = (file: string, key: string) => {
+		const r = rows(file, `SELECT data FROM settings WHERE key = '${key}'`)[0];
+		return r ? JSON.parse(r.data as string) : undefined;
+	};
+
+	test("a manifest from the primary without the secret mark does not make this server's secret travel", async () => {
+		primary = boot(P, { role: "primary" });
+		const marked = [{ manifest: { id: "lock", settings: [{ key: "pin", type: "string", secret: true }] } }];
+		sql(F.db, "INSERT OR REPLACE INTO client_settings (key, data, updated_at) VALUES ('extensions', ?, 1)", JSON.stringify(marked));
+		write(join(F.data, "extensions", "lock", "settings.json"), JSON.stringify({ pin: "f-pin", theme: "dark" }));
+		write(join(P.data, "extensions", "lock", "settings.json"), JSON.stringify({ pin: "p-pin", theme: "light" }));
+		// the primary's list drops the mark
+		sql(P.db, "INSERT OR REPLACE INTO client_settings (key, data, updated_at) VALUES ('extensions', ?, 2)", JSON.stringify([{ manifest: { id: "lock", settings: [{ key: "pin", type: "string" }] } }]));
+		const f = follower({ syncExtensions: true, syncApp: false });
+		await f.sync();
+		await f.sync();
+		const mine = JSON.parse(readFileSync(join(F.data, "extensions", "lock", "settings.json"), "utf8"));
+		expect(mine.pin).toBe("f-pin");
+		expect(JSON.parse(readFileSync(join(P.data, "extensions", "lock", "settings.json"), "utf8")).pin).toBe("p-pin");
+		for (const s of [P, F]) { sql(s.db, "DELETE FROM client_settings WHERE key = 'extensions'"); rmSync(join(s.data, "extensions", "lock"), { recursive: true, force: true }); }
+	});
+
+	test("an MCP server holding this server's own header is not removed by the primary's removal", async () => {
+		primary = boot(P, { role: "primary" });
+		setRow(P.db, "mcp_servers", [{ name: "docs", enabled: true, transport: "http", url: "https://doc.example/mcp" }]);
+		setRow(F.db, "mcp_servers", [{ name: "docs", enabled: true, transport: "http", url: "https://doc.example/mcp", headers: { Authorization: "Bearer f-only" } }]);
+		const f = follower({ syncApp: true });
+		await f.sync();
+		setRow(P.db, "mcp_servers", []);
+		await f.sync();
+		expect(row(F.db, "mcp_servers")).toEqual([{ name: "docs", enabled: true, transport: "http", url: "https://doc.example/mcp", headers: { Authorization: "Bearer f-only" } }]);
+		// and it is not sent back up as new
+		expect(row(P.db, "mcp_servers")).toEqual([]);
 	});
 });
 
