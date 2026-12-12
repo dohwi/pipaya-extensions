@@ -261,7 +261,7 @@ and what to pull. The app's link (Devices tab → [연결 링크 복사], app 0.
 Above the form, **현재 상태** is drawn by the extension (`pi.ui.setPanel`), not stored in its settings:
 
 - **Primary**: a `기준 서버` badge, this server's address, **연결된 팔로워** (each follower that pulled from it: its
-  name, address and when it last synced, `동기화 멈춤` once it missed three pulls; forgotten after 30 days of silence)
+  name, address and when it last synced, `연락 없음` once it missed three pulls; forgotten after 30 days of silence)
   and where to get a link for a follower. A follower is listed after its first pull with server-sync 0.17.0 or later:
   with each `snapshot` it sends a random id of its own (`extension-data/server-sync/follower-id`), the name it gave the
   primary, its address and its interval — never its token. The primary keeps them in `extension-data/server-sync/followers.json`.
