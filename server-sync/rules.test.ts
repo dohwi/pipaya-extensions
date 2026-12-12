@@ -554,6 +554,9 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 		expect(initial.items.find((i: any) => i.path === "mcp/search").synced).toBe(true);
 		expect(initial.items.find((i: any) => i.path === "skills/browser-bridge").synced).toBe(false);
 		expect(initial.items.find((i: any) => i.path === "providers/ollama").synced).toBe(false);
+		// a program this machine starts and a connection to this machine stay here whatever the files say
+		expect(initial.items.find((i: any) => i.path === "mcp/local-obs")).toMatchObject({ synced: false, source: "builtin" });
+		expect(initial.items.find((i: any) => i.path === "providers/ollama").source).toBe("builtin");
 
 		// 2. test (dry-run without modifying disk)
 		const beforeDisk = readFileSync(join(F.extData, "syncignore"), "utf8");
@@ -585,7 +588,9 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 
 		// 5. remove (deletes exact line while keeping comments and other rules)
 		const removed = await f.runTool({ action: "remove", patterns: ["providers/ollama"] });
-		expect(removed.items.find((i: any) => i.path === "providers/ollama").synced).toBe(true);
+		expect(removed.serverContent).not.toContain("providers/ollama");
+		// localhost: still this machine's own without a rule
+		expect(removed.items.find((i: any) => i.path === "providers/ollama")).toMatchObject({ synced: false, source: "builtin" });
 		expect(removed.serverContent).toContain("# my rules");
 
 		// 6. client scope overrides server rules without touching `syncignore`
@@ -594,7 +599,7 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 		expect(clientAdded.items.find((i: any) => i.path === "skills/browser-bridge").synced).toBe(true);
 		expect(clientAdded.items.find((i: any) => i.path === "skills/browser-bridge").source).toBe("client");
 		expect(clientAdded.items.find((i: any) => i.path === "mcp/search").synced).toBe(false);
-		expect(clientAdded.items.find((i: any) => i.path === "mcp/local-obs").source).toBe("server");
+		expect(clientAdded.items.find((i: any) => i.path === "mcp/local-obs").source).toBe("builtin");
 		// Server `syncignore` was completely untouched!
 		expect(readFileSync(join(F.extData, "syncignore"), "utf8")).toContain("# my rules");
 		expect(readFileSync(join(F.extData, "syncignore"), "utf8")).not.toContain("!skills/browser-bridge");
@@ -608,12 +613,12 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 		// 8. reset server scope restores follower defaults
 		const reset = await f.runTool({ action: "reset" });
 		expect(reset.items.find((i: any) => i.path === "skills/orchestrate").synced).toBe(false);
-		expect(reset.items.find((i: any) => i.path === "mcp/local-obs").synced).toBe(true);
+		expect(reset.items.find((i: any) => i.path === "mcp/local-obs").synced).toBe(false);
 	});
 
 	test("rules/setRules RPC methods and pi.ui client rules editor work without overwriting server syncignore", async () => {
 		const { f } = resetBoth();
-		setRow(F.db, "mcp_servers", [{ name: "local-tool", command: "x" }, { name: "search", url: "http://s" }]);
+		setRow(F.db, "mcp_servers", [{ name: "local-tool", url: "https://tool.example" }, { name: "search", url: "http://s" }]);
 		write(join(F.home, ".agents", "skills", "orchestrate", "SKILL.md"), "# o");
 		// User directly edits server `syncignore` on disk
 		const serverRules = "# server-managed rules\nskills/*\n";

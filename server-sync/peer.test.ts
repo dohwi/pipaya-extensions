@@ -267,8 +267,10 @@ describe("connecting by address alone", () => {
 			writeFileSync(join(root, "extensions", id, "settings.json"), JSON.stringify(value));
 		};
 		write(dir, "quota-monitor", { httpOrigin: "http://primary:1", language: "ko", apiToken: "primary-secret" });
+		write(dir, "no-token", { httpOrigin: "http://primary:1", language: "ko" });
 		write(dir, "server-sync", { remoteToken: "never-sent" });
 		write(followerDir, "quota-monitor", { httpOrigin: "http://mine:1", apiToken: "mine" });
+		write(followerDir, "no-token", { httpOrigin: "http://mine:1" });
 		seed(followerDb, {});
 		const follower = boot(followerDb, followerDir, "follower-admin-token", { role: "follower", remoteUrl: `http://127.0.0.1:${server!.port}`, remoteToken: "t" });
 		process.env.PIPAYA_PORT = String(server!.port);
@@ -280,7 +282,10 @@ describe("connecting by address alone", () => {
 		expect(on.applied).toContain("ext:quota-monitor");
 		expect(on.applied).not.toContain("ext:server-sync");
 		const saved = JSON.parse(readFileSync(join(followerDir, "extensions", "quota-monitor", "settings.json"), "utf8"));
-		expect(saved).toEqual({ httpOrigin: "http://primary:1", language: "ko", apiToken: "mine" });
+		// the token typed here stays, and so does the address it was typed for (never sent to the primary's server)
+		expect(saved).toEqual({ httpOrigin: "http://mine:1", language: "ko", apiToken: "mine" });
+		// without a token of its own, the address comes along
+		expect(JSON.parse(readFileSync(join(followerDir, "extensions", "no-token", "settings.json"), "utf8"))).toEqual({ httpOrigin: "http://primary:1", language: "ko" });
 		// Nothing changed since: no second write.
 		const again = (await follower.methods.get("sync")!()) as { applied: string[] };
 		expect(again.applied).toEqual([]);

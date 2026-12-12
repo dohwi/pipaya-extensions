@@ -12,7 +12,7 @@ import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir, hostname, networkInterfaces } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 
 /** How often a failing pull is retried at most (the base interval is multiplied by 2 per miss, up to this). */
 const MAX_BACKOFF = 8;
@@ -66,6 +66,250 @@ const NEVER_SYNCED = new Set([
 ]);
 /** Whether a settings key may travel at all (before any `syncignore` rule). */
 const syncableKey = (k: string): boolean => KEY.test(k) && !NEVER_SYNCED.has(k);
+/**
+ * Built-in rules that run before this server's `syncignore` (so a `!pattern` there still re-includes): items that point
+ * at this machine. Values bound to this machine (`machineBound`) are kept local in code, item by item.
+ */
+const BUILTIN_RULES = [
+	"# a folder on this machine",
+	"settings/default_workdir",
+].join("\n");
+/** Reserved credentials: this server's own voice-input services, never sent as model API keys. */
+const RESERVED_CREDENTIALS = new Set(["voice_input", "voice_realtime"]);
+/** A field name that holds a secret inside a settings row (exact words, so `maxTokens` or `keepRecentTokens` are not). */
+const SECRET_FIELD = /^((.*[_-])?(api[_-]?key|apikey|token|access[_-]?token|refresh[_-]?token|secret|client[_-]?secret|password|passwd|passphrase|authorization|cookie|private[_-]?key|credentials?)|.*[a-z](ApiKey|Token|Secret|Password|Passphrase|PrivateKey|Credentials?))$/i;
+/** How deep a value is searched; anything deeper counts as holding a secret (fail closed). */
+const MAX_DEPTH = 12;
+/** Whether a value holds anything at all: a non-empty string, a number, or a container with such a value inside. */
+const populated = (v: unknown, depth = 0): boolean => {
+	if (typeof v === "string") return v.trim() !== "";
+	if (typeof v === "number" || typeof v === "boolean") return true;
+	if (!v || typeof v !== "object" || depth > MAX_DEPTH) return !!v;
+	return (Array.isArray(v) ? v : Object.values(v)).some((x) => populated(x, depth + 1));
+};
+/**
+ * A secret field with a value, anywhere in a value: such a row never travels (its secret belongs in `credentials`).
+ * A secret-named container (`credentials: { … }`) counts when anything inside is filled; too deep counts as a secret.
+ */
+function holdsSecret(v: unknown, depth = 0): boolean {
+	if (!v || typeof v !== "object") return false;
+	if (depth > MAX_DEPTH) return true;
+	for (const [k, x] of Array.isArray(v) ? v.map((x, i) => [String(i), x] as const) : Object.entries(v)) {
+		if (!Array.isArray(v) && SECRET_FIELD.test(k) && populated(x)) return true;
+		if (holdsSecret(x, depth + 1)) return true;
+	}
+	return false;
+}
+type LocalReason = "secret" | "secret-url" | "loopback" | "home-path";
+/** Why a settings row stays on this server, or null. `mcp_servers` is judged per server instead (`localMcp`). */
+export function rowLocalReason(key: string, v: unknown): LocalReason | null {
+	if (key === "mcp_servers") return null;
+	// a row named like a secret (`api_key`, `github_token`) is one, whatever shape its value has
+	if (SECRET_FIELD.test(key) && populated(v)) return "secret";
+	if (holdsSecret(v)) return "secret";
+	return machineBound(v);
+}
+
+/** A host that means "this machine": localhost names, 127/8, 0.0.0.0, ::1, ::, and IPv4-mapped loopback (any spelling). */
+function loopbackHost(hostname: string): boolean {
+	const h = hostname.toLowerCase().replace(/\.$/, "").replace(/^\[|\]$/g, "");
+	if (h === "localhost" || h.endsWith(".localhost") || h === "0.0.0.0" || h === "::1" || h === "::" || /^127(?:\.\d{1,3}){3}$/.test(h)) return true;
+	// ::ffff:127.0.0.1 as URL normalizes it (::ffff:7f00:1), and the dotted spelling
+	const mapped = h.match(/^(?:0{0,4}:){0,5}:?ffff:(.+)$/);
+	if (mapped) {
+		const tail = mapped[1]!;
+		if (/^127(?:\.\d{1,3}){3}$/.test(tail)) return true;
+		const hex = tail.match(/^([0-9a-f]{1,4}):[0-9a-f]{1,4}$/);
+		if (hex && (parseInt(hex[1]!, 16) >> 8) === 127) return true;
+	}
+	return false;
+}
+const SECRET_QUERY = /^(access[_-]?token|token|auth|authorization|key|api[_-]?key|apikey|secret|client[_-]?secret|password|passwd|sig|signature|code|session|x-amz-signature|x-amz-credential|x-goog-signature|x-goog-credential)$/i;
+/**
+ * A folder of one person on one machine: `~/`, `/home/<user>`, `/Users/<user>`, `/root`, `C:\Users\<user>`. Only a
+ * value that is a path as a whole (one line, no spaces after the first segment), so prose that starts with one is not.
+ */
+const HOME_PATH = /^(~[\\/]|\/home\/[^/\s]+|\/Users\/[^/\s]+|\/root(?:\/|$)|[A-Za-z]:[\\/]Users[\\/])[^\n]*$/;
+/**
+ * A path, not prose: one line, and either no whitespace after the home part, or every whitespace-separated word after
+ * it still has a path separator or extension somewhere later (`/home/me/My Docs/a.txt`). A sentence ("~/notes is where
+ * I keep drafts") has words with neither after its first space.
+ */
+const pathLike = (s: string): boolean => {
+	if (!HOME_PATH.test(s)) return false;
+	const sp = s.search(/\s/);
+	if (sp < 0) return true;
+	// After a space: a path still (`~/My Documents`, `/home/me/My  Projects/app`) unless it reads as a sentence, which
+	// needs several words and ordinary sentence words. When in doubt, it is a path (it stays here).
+	const after = s.slice(sp);
+	// a separator or file suffix later on: a path with spaces in its folder names
+	if (/[\\/]/.test(after) || /\.[A-Za-z0-9]{1,8}$/.test(s)) return true;
+	const rest = after.trim().split(/\s+/);
+	const sentence = rest.length >= 3 && rest.some((w) => /^(is|are|was|the|a|an|to|for|and|or|of|in|on|where|with|that|this|my|i|we|you)$/i.test(w));
+	return !sentence;
+};
+
+/**
+ * Why a value must stay on this machine, or null: a URL that carries a credential (user:pass@, a token in the query),
+ * a loopback address (it means a different service on every machine), or a path into someone's home folder. Only a
+ * whole string is checked, so prose that mentions an address (a prompt) is not caught.
+ */
+export function machineBound(v: unknown, depth = 0): "secret-url" | "loopback" | "home-path" | null {
+	if (typeof v === "string") {
+		const s = v.trim();
+		// Whatever the URL parser takes as an address is judged as one: `http:/host`, `HTTP:\\host`, `//host` (a
+		// relative-scheme spelling some clients resolve against http) and surrounding whitespace included.
+		if (/^(https?|wss?):/i.test(s) || /^\/\/[^/]/.test(s)) {
+			let u: URL;
+			try { u = new URL(s.startsWith("//") ? `http:${s}` : s); } catch { return /@/.test(s) ? "secret-url" : null; }
+			if (u.username || u.password) return "secret-url";
+			for (const k of u.searchParams.keys()) if (SECRET_QUERY.test(k)) return "secret-url";
+			if (loopbackHost(u.hostname)) return "loopback";
+			return null;
+		}
+		return pathLike(s) ? "home-path" : null;
+	}
+	if (!v || typeof v !== "object") return null;
+	if (depth > MAX_DEPTH) return "secret-url"; // too deep to tell: keep it here
+	// the strongest reason wins: a credential URL may never be re-included, a local address or folder may
+	let found: "loopback" | "home-path" | null = null;
+	for (const x of Array.isArray(v) ? v : Object.values(v)) {
+		const r = machineBound(x, depth + 1);
+		if (r === "secret-url") return r;
+		if (r && !found) found = r;
+	}
+	return found;
+}
+
+/**
+ * The part of a settings row that means the same on every server. Per-project overrides are keyed by this machine's
+ * project folders (`skills.projects`, `project/<role>` switches): they stay here and are merged back on apply
+ * (`withLocalParts`).
+ */
+export function portableRow(key: string, v: unknown): unknown {
+	if (key === "skills") {
+		if (!v || typeof v !== "object" || Array.isArray(v)) return v;
+		const g = (v as Record<string, unknown>).global;
+		return { global: g && typeof g === "object" && !Array.isArray(g) ? g : {} };
+	}
+	if (key === "disabled_subagents") {
+		if (!Array.isArray(v)) return v;
+		return v.filter((x) => typeof x !== "string" || !x.startsWith("project/"));
+	}
+	return v;
+}
+
+/**
+ * A portable value from a peer, with this server's own local parts of the row put back (see `portableRow`).
+ * `incoming` undefined = the peer has no such row. A malformed value never wipes this server's own parts: it gives
+ * `MALFORMED` and the row is left alone.
+ */
+export const MALFORMED = Symbol("malformed");
+export function withLocalParts(key: string, incoming: unknown, current: unknown): unknown {
+	if (key === "skills") {
+		const projects = current && typeof current === "object" && !Array.isArray(current) ? (current as Record<string, unknown>).projects : undefined;
+		const keep = projects && typeof projects === "object" && !Array.isArray(projects) && Object.keys(projects).length ? projects : undefined;
+		if (incoming === undefined) return keep ? { global: {}, projects: keep } : undefined;
+		if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) return MALFORMED;
+		const { projects: _theirs, ...rest } = incoming as Record<string, unknown>;
+		if (rest.global !== undefined && (!rest.global || typeof rest.global !== "object" || Array.isArray(rest.global))) return MALFORMED;
+		return { global: {}, ...rest, projects: keep ?? {} };
+	}
+	if (key === "disabled_subagents") {
+		if (incoming !== undefined && !Array.isArray(incoming)) return MALFORMED;
+		const mine = Array.isArray(current) ? current.filter((x) => typeof x === "string" && x.startsWith("project/")) : [];
+		const theirs = Array.isArray(incoming) ? incoming.filter((x) => typeof x !== "string" || !x.startsWith("project/")) : [];
+		const all = [...theirs, ...mine];
+		return all.length ? all : undefined;
+	}
+	return incoming;
+}
+
+/** An MCP server that belongs to this machine: a program it starts (stdio), or an address on this machine itself. */
+export const localMcp = (e: Record<string, unknown> | undefined): boolean =>
+	!!e && (e.transport === "stdio" || (e.transport === undefined && typeof e.command === "string") || machineBound(e.url) !== null);
+/** The fields of an MCP server that hold secrets (header values, environment values). */
+const MCP_SECRET_FIELDS = ["headers", "env"] as const;
+/** An MCP server without its secrets: what every side compares and what travels without the secret switches. */
+/** The fields of an MCP server that travel (the server's own schema, less `headers` and `env`): anything else stays. */
+const MCP_PUBLIC = new Set(["name", "enabled", "transport", "command", "args", "inheritEnv", "url", "allowTools", "denyTools", "skills", "allowSkills"]);
+export function mcpPublic(e: Record<string, unknown>): Record<string, unknown> {
+	return Object.fromEntries(Object.entries(e).filter(([k]) => MCP_PUBLIC.has(k)));
+}
+/** An MCP server with its header and environment values (strings only), for a peer allowed to have them. */
+export function mcpWithSecrets(e: Record<string, unknown>): Record<string, unknown> {
+	const out = mcpPublic(e);
+	for (const f of MCP_SECRET_FIELDS) {
+		if (!plainObject(e[f])) continue;
+		const vals = Object.fromEntries(Object.entries(e[f] as Record<string, unknown>).filter(([, v]) => typeof v === "string"));
+		if (Object.keys(vals).length) out[f] = vals;
+	}
+	return out;
+}
+/** Whether this server keeps a header or environment value of its own for an MCP server. */
+export const mcpHasSecret = (e: Record<string, unknown> | undefined): boolean =>
+	!!e && MCP_SECRET_FIELDS.some((f) => plainObject(e[f]) && Object.values(e[f] as object).some((x) => typeof x === "string" && x !== ""));
+/**
+ * A peer's MCP server merged with this server's own: everything but the secrets comes from the peer; a header or
+ * environment value this server already has always stays, and one it lacks comes from the peer only when `secrets`.
+ */
+export function mcpMerged(incoming: Record<string, unknown>, current: Record<string, unknown> | undefined, secrets: boolean): Record<string, unknown> {
+	const out: Record<string, unknown> = mcpPublic(incoming);
+	// A header kept here was entered for this server's address: it never goes to another one. The address stays then.
+	const sameServer = sameOrigin(current?.url, incoming.url);
+	if (mcpHasSecret(current) && !sameServer) {
+		out.url = current!.url;
+		if (current!.transport !== undefined) out.transport = current!.transport;
+	}
+	// A peer's header was entered for the peer's address: it lands only where this server's address is the same one
+	// (a new server here takes the peer's address, so it is the same).
+	const takeTheirs = secrets && (!current || sameServer);
+	for (const f of MCP_SECRET_FIELDS) {
+		const mine = current && plainObject(current[f]) ? (current[f] as Record<string, unknown>) : {};
+		const theirs = takeTheirs && plainObject(incoming[f]) ? (incoming[f] as Record<string, unknown>) : {};
+		const merged: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(theirs)) if (typeof v === "string" && v) merged[k] = v;
+		for (const [k, v] of Object.entries(mine)) if (typeof v === "string" && (v || !(k in merged))) merged[k] = v;
+		if (Object.keys(merged).length) out[f] = merged;
+	}
+	return out;
+}
+const plainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+/** The scheme, host and port of an address (bare hosts are compared as written), or null when there is none. */
+export function originOf(v: unknown): string | null {
+	if (typeof v !== "string" || !v.trim()) return null;
+	const s = v.trim();
+	// a URL with a real host: its origin (the parser normalizes case, default ports, IP spellings)
+	try { const u = new URL(s); if (u.host && u.origin !== "null") return u.origin; } catch { /* a bare host */ }
+	// `host`, `host:port`: compared as the host part of an http URL, so `a.example:8080` and `b.example:8080` differ
+	try { const u = new URL(`http://${s}`); if (u.host) return `//${u.host}`; } catch { /* unparseable */ }
+	// anything else is compared as written, marked so it never equals a parsed one
+	return `?${s.toLowerCase()}`;
+}
+/** Whether two addresses name the same server. Two absent addresses do (both the default); an absent and a set one do not. */
+export const sameOrigin = (a: unknown, b: unknown): boolean => originOf(a) === originOf(b);
+/**
+ * Whether two values (strings, or objects holding addresses anywhere inside) point at the same servers: for a string,
+ * the same origin; for an object, the same keys with the same servers at each. Anything else counts as different.
+ */
+export function sameAddresses(a: unknown, b: unknown, depth = 0): boolean {
+	const empty = (v: unknown) => v === undefined || v === null || v === "";
+	if (empty(a) && empty(b)) return true;
+	if (depth > MAX_DEPTH) return false;
+	if (typeof a === "string" || typeof b === "string") return typeof a === "string" && typeof b === "string" && sameOrigin(a, b);
+	if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return a === b;
+	const ka = Object.keys(a as object);
+	const kb = Object.keys(b as object);
+	if (ka.length !== kb.length || ka.some((k) => !(k in (b as object)))) return false;
+	return ka.every((k) => sameAddresses((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], depth + 1));
+}
+
+/** Folders inside a copied folder (a skill, an extension) that are this machine's runtime, never copied or pruned. */
+const LOCAL_DIRS = new Set(["node_modules", "__pycache__", "venv", "tmp", "temp", "cache", "logs", "coverage"]);
+/** Files that are runtime output or private material: logs, temp files, databases, keys, env files, saved tokens. */
+const LOCAL_FILE = /(\.(log|tmp|temp|bak|old|orig|swp|pid|sqlite3?|db|pem|key|p12|pfx|keystore|jks|env)$)|(^(id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|.*credentials?\.(json|ya?ml|txt|toml)|.*secrets?\.(json|ya?ml|txt|toml)|.*tokens?\.(json|txt|ya?ml)|cookies?(\.txt|\.json)?|npm-debug.*|yarn-error.*)$)/i;
+export const localFile = (name: string): boolean => LOCAL_FILE.test(name);
+export const localDir = (name: string): boolean => LOCAL_DIRS.has(name.toLowerCase());
 
 /** The same text in Korean and English: the settings page shows the reader's (`readonly` field, app 0.8.6+). */
 type Text = { ko: string; en: string };
@@ -106,6 +350,8 @@ interface Environment {
 	providers?: Record<string, Record<string, unknown>>;
 	/** Model API keys by provider id (api_key only): only when the follower turned on 비밀값 and the primary allows it. */
 	apiKeys?: Record<string, string>;
+	/** The origin each of those keys is pinned to on the primary (0.21.0+): a key only lands on a connection there. */
+	apiKeyOrigins?: Record<string, string>;
 	/** `~/.agents/extensions`: the owner's own extensions, single files and folders. */
 	agentExtensions?: { files: FileSet; folders: Record<string, FileSet> };
 }
@@ -204,8 +450,9 @@ function presentKeys(db: DatabaseLike): string[] {
  */
 function mirrorKeys(peerKeys: unknown, fallback: readonly string[]): string[] {
 	const raw = Array.isArray(peerKeys) ? peerKeys.filter((k): k is string => typeof k === "string" && KEY.test(k)) : [];
-	const keys = [...new Set(raw)].filter(syncableKey).slice(0, MAX_KEYS);
-	return keys.length ? keys : [...fallback];
+	// an empty list is the primary's answer too (it excludes every row): only a missing or damaged list falls back
+	if (!Array.isArray(peerKeys)) return [...fallback];
+	return [...new Set(raw)].filter(syncableKey).slice(0, MAX_KEYS);
 }
 
 /** The rows we mirror from the settings table: key -> parsed value, only the keys present. */
@@ -256,12 +503,90 @@ function extensionSettingsFiles(): Record<string, Record<string, unknown>> {
 	return out;
 }
 
+/** Settings each extension declares secret, by id; `UNKNOWN_FIELDS` names those whose declarations could not be read. */
+const UNKNOWN_FIELDS = Symbol("unknown");
+type SecretFields = Record<string, ReadonlySet<string>> & { [UNKNOWN_FIELDS]: ReadonlySet<string> };
+/** Whether an extension setting is a secret: by its name, because the manifest marks it `secret`, or a secret inside it. */
+const isSecretField = (k: string, declared?: ReadonlySet<string>, v?: unknown): boolean =>
+	CREDENTIAL_KEY.test(k) || !!declared?.has(k) || (v !== undefined && (holdsSecret(v) || containsCredentialKey(v)));
+/**
+ * Whether an extension setting stays on this server: a secret (unless `withSecrets`), or a value bound to this machine
+ * (a loopback or credential-carrying address, a home folder). A secret-carrying URL never travels.
+ */
+const extensionFieldStays = (k: string, v: unknown, withSecrets: boolean, declared?: ReadonlySet<string>): boolean => {
+	// a machine-bound value stays whatever the switches say, a secret one too
+	if (machineBound(v) !== null) return true;
+	// a value with a secret inside (`connection: { apiKey }`) is a secret as a whole
+	return isSecretField(k, declared, v) && !withSecrets;
+};
+/** Whether any key inside a value looks like a credential (the app's own list, wider than `SECRET_FIELD`). */
+function containsCredentialKey(v: unknown, depth = 0): boolean {
+	if (!v || typeof v !== "object") return false;
+	if (depth > MAX_DEPTH) return true;
+	for (const [k, x] of Array.isArray(v) ? v.map((x, i) => [String(i), x] as const) : Object.entries(v)) {
+		if (!Array.isArray(v) && CREDENTIAL_KEY.test(k) && populated(x)) return true;
+		if (containsCredentialKey(x, depth + 1)) return true;
+	}
+	return false;
+}
+/** A setting whose value names a server: by its name, or because it is a URL or host as a whole. */
+const addressLike = (k: string, v: unknown, depth = 0): boolean => {
+	if (ADDRESS_FIELD.test(k)) return true;
+	if (typeof v === "string") {
+		const s = v.trim();
+		// a URL, a protocol-relative one, or a host with a port; a bare `name.ext` (a file name) is not
+		return /^[a-z][a-z0-9+.-]*:\/\//i.test(s) || /^\/\/[^/]/.test(s) || /^[a-z0-9-]+(\.[a-z0-9-]+)+:\d{1,5}(\/.*)?$/i.test(s)
+			|| /^(\d{1,3}\.){3}\d{1,3}(:\d+)?(\/.*)?$/.test(s)
+			// a host followed by a path (`service.example/api`); a file name alone (`theme.json`) has no path after it
+			|| /^[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}\/\S*$/i.test(s);
+	}
+	if (!v || typeof v !== "object") return false;
+	if (depth > MAX_DEPTH) return true;
+	return (Array.isArray(v) ? v.map((x, i) => [String(i), x] as const) : Object.entries(v)).some(([ik, x]) => addressLike(Array.isArray(v) ? "" : ik, x, depth + 1));
+};
+/** One extension's settings as they travel. */
+const extensionPublic = (value: Record<string, unknown>, withSecrets = false, declared?: ReadonlySet<string>): Record<string, unknown> =>
+	Object.fromEntries(Object.entries(value).filter(([k, v]) => !extensionFieldStays(k, v, withSecrets, declared)));
+const filled = (v: unknown) => v !== "" && v !== null && v !== undefined;
+/** A setting naming where requests go: a token kept here belongs with the address it was entered for. */
+const ADDRESS_FIELD = /(origin|url|endpoint|host|server|base)$/i;
+/**
+ * A peer's extension settings applied over this server's own (`current`). Rules, field by field:
+ * - a secret: this server's own value always stays; one it lacks comes from the peer only with `withSecrets`;
+ * - a machine-bound value (a loopback or credential-carrying address, a home folder), here or as sent: this server's stays;
+ * - an address while this server keeps a token of its own: this server's address (or its absence, which means the
+ *   extension's default) stays unless the peer's points at the same server. The token was entered for that server.
+ * - a secret field: never machine-bound from a peer, whatever the switches say;
+ * - anything else is the peer's: taken, or removed when the peer has none.
+ */
+export function extensionMerged(incoming: Record<string, unknown>, current: Record<string, unknown> | undefined, withSecrets: boolean, declared?: ReadonlySet<string>): Record<string, unknown> {
+	const cur = current ?? {};
+	const out: Record<string, unknown> = {};
+	const secretAt = (k: string, v: unknown) => isSecretField(k, declared, v);
+	const ownToken = Object.entries(cur).some(([k, v]) => secretAt(k, v) && filled(v));
+	for (const k of new Set([...Object.keys(cur), ...Object.keys(incoming)])) {
+		const mine = cur[k];
+		const theirs = incoming[k];
+		const secret = secretAt(k, mine) || secretAt(k, theirs);
+		// Any value that names a server (by its field name, or by being a URL or host) keeps this server's while a token
+		// is kept here and the two differ: the token may be sent to whatever that field names.
+		const keepMine = secret
+			? filled(mine) || !withSecrets || !filled(theirs) || machineBound(theirs) !== null
+			: machineBound(mine) !== null || (k in incoming && machineBound(theirs) !== null)
+				|| (ownToken && (addressLike(k, mine) || addressLike(k, theirs)) && !sameAddresses(mine, theirs));
+		if (keepMine) { if (k in cur) out[k] = mine; }
+		else if (k in incoming) out[k] = theirs;
+	}
+	return out;
+}
+
 /** The extension settings that travel: credentials left out (unless asked for), this extension's own skipped. */
-function shareable(all: Record<string, Record<string, unknown>>, withSecrets = false): Record<string, Record<string, unknown>> {
+function shareable(all: Record<string, Record<string, unknown>>, withSecrets = false, declared?: SecretFields): Record<string, Record<string, unknown>> {
 	const out: Record<string, Record<string, unknown>> = {};
 	for (const [id, value] of Object.entries(all)) {
 		if (id === SELF_ID || !EXTENSION_ID.test(id) || !plain(value)) continue;
-		out[id] = Object.fromEntries(Object.entries(value).filter(([k]) => withSecrets || !CREDENTIAL_KEY.test(k)));
+		if (declared && (declared[UNKNOWN_FIELDS].has("*") || declared[UNKNOWN_FIELDS].has(id))) continue;
+		out[id] = extensionPublic(value, withSecrets, declared?.[id]);
 	}
 	return out;
 }
@@ -279,7 +604,7 @@ function readFiles(dir: string, match: RegExp): FileSet {
 	const out: FileSet = {};
 	if (!existsSync(dir)) return out;
 	for (const e of readdirSync(dir, { withFileTypes: true })) {
-		if (!e.isFile() || !SAFE_NAME.test(e.name) || !match.test(e.name)) continue;
+		if (!e.isFile() || !SAFE_NAME.test(e.name) || !match.test(e.name) || localFile(e.name)) continue;
 		const text = readText(join(dir, e.name));
 		if (text !== null && text.length <= FOLDER_LIMITS.file) out[e.name] = text;
 	}
@@ -300,10 +625,11 @@ function readFolders(root: string, only?: string): Record<string, FileSet> {
 		let bytes = 0;
 		const walk = (dir: string) => {
 			for (const f of readdirSync(dir, { withFileTypes: true })) {
-				if (!SAFE_NAME.test(f.name) || f.name === "node_modules" || count >= FOLDER_LIMITS.files) continue;
+				if (!SAFE_NAME.test(f.name) || count >= FOLDER_LIMITS.files) continue;
 				const path = join(dir, f.name);
-				if (f.isDirectory()) { walk(path); continue; }
-				if (!f.isFile()) continue;
+				// this machine's runtime (dependencies, caches, logs) and private material (keys, env files) never travel
+				if (f.isDirectory()) { if (!localDir(f.name)) walk(path); continue; }
+				if (!f.isFile() || localFile(f.name)) continue;
 				const text = readText(path);
 				if (text === null || text.length > FOLDER_LIMITS.file || text.includes("\u0000") || bytes + text.length > FOLDER_LIMITS.bytes) continue;
 				files[relative(join(root, e.name), path).split(sep).join("/")] = text;
@@ -315,6 +641,16 @@ function readFolders(root: string, only?: string): Record<string, FileSet> {
 		if (Object.keys(files).length) out[e.name] = files;
 	}
 	return out;
+}
+
+/** Whether a folder on the way to `parts` (below `dir`) is a link: a write there would land outside the copied folder. */
+function linkedOnTheWay(dir: string, parts: readonly string[]): boolean {
+	let at = dir;
+	for (const p of parts.slice(0, -1)) {
+		at = join(at, p);
+		try { if (lstatSync(at).isSymbolicLink()) return true; } catch { return false; }
+	}
+	try { return lstatSync(join(at, parts.at(-1)!)).isSymbolicLink(); } catch { return false; }
 }
 
 /** A relative path from a peer, checked part by part: it must stay inside the folder it is written to. */
@@ -344,16 +680,31 @@ function applyFolders(root: string, theirs: Record<string, FileSet>, label: stri
 		let touched = false;
 		for (const [path, text] of Object.entries(files)) {
 			if (!safePath(path) || typeof text !== "string" || text.length > FOLDER_LIMITS.file) continue;
-			if (writeIfChanged(join(dir, ...path.split("/")), text)) touched = true;
+			const parts = path.split("/");
+			if (localFile(parts.at(-1)!) || parts.slice(0, -1).some(localDir) || linkedOnTheWay(dir, parts)) continue;
+			if (writeIfChanged(join(dir, ...parts), text)) touched = true;
 		}
 		const keep = new Set(Object.keys(files).filter(safePath));
+		// Only what a peer could have sent is pruned: never this machine's runtime or private files, a linked folder, a
+		// binary or oversized file (never sent, so its absence there means nothing).
 		const prune = (sub: string) => {
 			if (!existsSync(sub)) return;
 			for (const f of readdirSync(sub, { withFileTypes: true })) {
+				if (!SAFE_NAME.test(f.name)) continue;
 				const path = join(sub, f.name);
-				if (f.isDirectory()) { prune(path); if (!readdirSync(path).length) rmSync(path, { recursive: true, force: true }); continue; }
+				if (f.isDirectory()) {
+					if (localDir(f.name)) continue;
+					prune(path);
+					if (!readdirSync(path).length) rmSync(path, { recursive: true, force: true });
+					continue;
+				}
+				if (!f.isFile() || localFile(f.name)) continue;
 				const rel = relative(dir, path).split(sep).join("/");
-				if (f.isFile() && SAFE_NAME.test(f.name) && !keep.has(rel) && !preserve?.(name, rel)) { rmSync(path, { force: true }); touched = true; }
+				if (keep.has(rel) || preserve?.(name, rel)) continue;
+				const text = readText(path);
+				if (text === null || text.length > FOLDER_LIMITS.file || text.includes("\u0000")) continue;
+				rmSync(path, { force: true });
+				touched = true;
 			}
 		};
 		prune(dir);
@@ -427,7 +778,29 @@ export function decide(p: string, f: string, b: SyncBase | undefined, o: { first
 
 /** The kinds of item that sync both ways, and how each is hashed the same way on both servers. */
 type Kind = "rows" | "mcp" | "ext" | "skill" | "helper" | "agentsMd" | "provider";
-const providerHash = (row: Record<string, unknown> | undefined) => itemHash(row ? Object.fromEntries(Object.entries(publicOf(row)).filter(([k]) => k !== "id")) : undefined);
+/**
+ * Fields of a model connection that are this server's own and never travel: its keys (rows, hints, cool-downs: `keys`
+ * in a PUT replaces or deletes them), its outbound proxy, and what the server reports about them. A save without them
+ * keeps this server's keys and proxy (the route's own rule: left out = keep).
+ */
+/** The fields of a model connection that travel (the server's own `PUT` schema, less `keys` and `proxy`). */
+const PROVIDER_PUBLIC = new Set(["name", "baseUrl", "api", "authRequired", "maxConcurrent", "models"]);
+/** The fields of one model that travel (the server's own schema). */
+const MODEL_PUBLIC = new Set(["id", "name", "contextWindow", "maxTokens", "reasoning", "vision", "imageGeneration", "imageApi", "icon", "disabled", "fromUpstream", "thinkingLevels", "catalogId", "defaultThinkingLevel", "defaultServiceTier", "maxConcurrent", "compaction", "serviceTiers"]);
+/** A model connection as it travels and is saved: only the known public fields, nothing that holds a secret. */
+export const providerPublic = (row: Record<string, unknown>): Record<string, unknown> => {
+	const out: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(row)) {
+		if (!PROVIDER_PUBLIC.has(k)) continue;
+		if (k === "models") {
+			out.models = Array.isArray(v) ? v.map((m) => plain(m) ? Object.fromEntries(Object.entries(m).filter(([mk, mv]) => MODEL_PUBLIC.has(mk) && !holdsSecret({ [mk]: mv }) && machineBound(mv) !== "secret-url")) : m) : v;
+		} else out[k] = v;
+	}
+	return out;
+};
+/** A connection that points at this machine (a loopback address): another machine's same-named one is a different service. */
+export const localProvider = (row: Record<string, unknown> | undefined): boolean => !!row && machineBound(row.baseUrl) !== null;
+const providerHash = (row: Record<string, unknown> | undefined) => itemHash(row ? providerPublic(row) : undefined);
 
 /** Known top-level namespaces in `syncignore` (used only for typo warnings; unknown ones still compile). */
 export const SYNC_NAMESPACES = new Set([
@@ -752,6 +1125,8 @@ export default (pi: any) => {
 	let needsInput: { id: string; title: string; fields: string[] }[] = [];
 	/** Paths the primary uses that this PC does not have (the working directory): kept as this server's own. */
 	let skippedPaths: string[] = [];
+	/** Model connections not moved to the peer's address because this server holds keys for them (shown on the page). */
+	let providerConflicts: string[] = [];
 	/** Rows the primary has that this server's own routes refused (a model it lacks): kept as this server's own for now. */
 	let refusedRows: { key: string; reason: string }[] = [];
 	/** When the pull timer fires next, for the page. */
@@ -1047,17 +1422,52 @@ export default (pi: any) => {
 			log(`init syncignore: ${e instanceof Error ? e.message : String(e)}`);
 		}
 	};
+	const builtinRules = parseSyncRules(BUILTIN_RULES).rules;
 	const activeParsedRules = (overrideText?: string): ParsedSyncRules => {
-		if (overrideText !== undefined) return parseSyncRules(overrideText);
+		if (overrideText !== undefined) {
+			const o = parseSyncRules(overrideText);
+			return { rules: [...builtinRules, ...o.rules].slice(0, MAX_RULES_COUNT), warnings: o.warnings };
+		}
 		const s = parseSyncRules(readServerRulesText());
 		const c = parseSyncRules(readClientRulesText());
 		return {
-			rules: [...s.rules, ...c.rules].slice(0, MAX_RULES_COUNT),
+			rules: [...builtinRules, ...s.rules, ...c.rules].slice(0, MAX_RULES_COUNT),
 			warnings: [...s.warnings, ...c.warnings],
 		};
 	};
 	const activeRules = (): SyncRule[] => activeParsedRules().rules;
 	const isIgnoredPath = (rules: readonly SyncRule[], path: string): boolean => matchSyncPath(rules, path).ignored;
+	/** Whether a `!pattern` names this path last: the owner asked for it to travel even if it looks machine-bound. */
+	const explicitlyIncluded = (rules: readonly SyncRule[], path: string): boolean => {
+		const m = matchSyncPath(rules, path);
+		return !m.ignored && !!m.matchedBy?.negate && !m.matchedBy.matchAll;
+	};
+	/** Why this row stays on this server (its value), or null when it may travel. A secret never travels as a row. */
+	const rowStays = (rules: readonly SyncRule[], key: string, value: unknown): string | null => {
+		if (value === undefined) return null;
+		const why = rowLocalReason(key, value);
+		if (!why) return null;
+		return why !== "secret" && why !== "secret-url" && explicitlyIncluded(rules, `settings/${key}`) ? null : why;
+	};
+	/** An MCP server that stays on this server: a local program or address, unless `!mcp/<name>` asks for it. */
+	const mcpStays = (rules: readonly SyncRule[], name: string, entry: Record<string, unknown> | undefined): boolean =>
+		localMcp(entry) && !(machineBound(entry?.url) !== "secret-url" && explicitlyIncluded(rules, `mcp/${name}`));
+	/**
+	 * This server's rows as they travel: the portable part of each (`portableRow`), without the rows that stay here.
+	 * `mcp_servers` is returned whole: its servers are judged one by one.
+	 */
+	const travelRows = (list: readonly string[], rules: readonly SyncRule[]): { rows: Record<string, unknown>; staying: string[] } => {
+		const raw = withDb((conn) => readSettings(conn, list));
+		const rows: Record<string, unknown> = {};
+		const staying: string[] = [];
+		for (const [k, v] of Object.entries(raw)) {
+			if (k === "mcp_servers") { rows[k] = v; continue; }
+			if (rowStays(rules, k, v)) { staying.push(k); continue; }
+			const p = portableRow(k, v);
+			if (p !== undefined) rows[k] = p;
+		}
+		return { rows, staying };
+	};
 
 	/** Filter a folder map (`skills` or `agent-extensions`) file-by-file against `rules`. */
 	const filterFoldersByRules = (rules: readonly SyncRule[], ns: string, folders: Record<string, FileSet>): Record<string, FileSet> => {
@@ -1188,6 +1598,9 @@ export default (pi: any) => {
 			return { ...answer(res.status, parsed), text };
 		},
 		clientSetting(key: string): unknown {
+			// a server too old for the apps' settings has no such table: nothing there, which is not an error
+			const has = withDb((conn) => !!conn.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'client_settings'").get());
+			if (!has) return null;
 			const r = withDb((conn) => conn.query("SELECT data FROM client_settings WHERE key = ?").get(key) as { data: string } | undefined);
 			try { return r ? JSON.parse(r.data) : null; } catch { return null; }
 		},
@@ -1243,6 +1656,64 @@ export default (pi: any) => {
 		for (const [id, stored] of Object.entries(plain(body?.settings) ? body.settings : {})) if (plain(stored) && plain(stored.value)) out[id] = stored.value;
 		return out;
 	};
+	/**
+	 * Settings each extension declares `secret` (client manifests in the apps' list, server packages' `pipaya.settings`):
+	 * secrets even when their name does not say so (a `pin`, a `passcode`). Read fresh, never cached across syncs.
+	 */
+	const secretFieldsOf = async (): Promise<SecretFields> => {
+		const out: Record<string, Set<string>> = {};
+		const add = (id: unknown, fields: unknown) => {
+			if (typeof id !== "string" || !Array.isArray(fields)) return;
+			for (const f of fields) if (plain(f) && typeof f.key === "string" && (f.secret === true || f.type === "password")) (out[id] ??= new Set()).add(f.key);
+		};
+		// An extension whose declarations could not be read is unknown: none of its settings travel (fail closed).
+		const unknown = new Set<string>();
+		try {
+			const list = await clientSetting("extensions");
+			if (Array.isArray(list)) for (const item of list) if (plain(item) && plain(item.manifest)) add(item.manifest.id, item.manifest.settings);
+		} catch { unknown.add("*"); }
+		try {
+			const root = join(dataDir(), "extensions");
+			if (existsSync(root)) for (const e of readdirSync(root, { withFileTypes: true })) {
+				if (!e.isDirectory() || !EXTENSION_ID.test(e.name)) continue;
+				const pkg = join(root, e.name, "package.json");
+				if (!existsSync(pkg)) continue; // only its settings live here (a client extension): its manifest is in the list
+				try { add(e.name, JSON.parse(readFileSync(pkg, "utf8"))?.pipaya?.settings); } catch { unknown.add(e.name); }
+			}
+		} catch { unknown.add("*"); }
+		// Once a field was seen marked secret on this server, it stays secret here: a peer that sends a manifest without
+		// the mark (a newer version, or a crafted one) cannot make this server's value travel. Kept beside the sync base.
+		const file = join(dirname(peerFile()), "secret-fields.json");
+		let known: Record<string, string[]> = {};
+		if (existsSync(file)) {
+			// a record that cannot be read makes every extension unknown: nothing travels until it is fixed
+			let ok = false;
+			try { const v = JSON.parse(readFileSync(file, "utf8")); if (plain(v)) { known = v as Record<string, string[]>; ok = true; } } catch { /* below */ }
+			// never written over: the marks in it would be lost
+			if (!ok) return Object.assign(out, { [UNKNOWN_FIELDS]: new Set(["*"]) });
+		}
+		let grew = false;
+		for (const [id, keys] of Object.entries(known)) if (Array.isArray(keys)) for (const k of keys) if (typeof k === "string") (out[id] ??= new Set()).add(k);
+		for (const [id, set] of Object.entries(out)) {
+			const before = new Set(Array.isArray(known[id]) ? known[id] : []);
+			if ([...set].some((k) => !before.has(k))) { known[id] = [...set].sort(); grew = true; }
+		}
+		if (grew) {
+			try {
+				mkdirSync(dirname(file), { recursive: true });
+				const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
+				writeFileSync(tmp, JSON.stringify(known), { mode: 0o600 });
+				renameSync(tmp, file);
+			} catch (e) {
+				// not recorded: a later manifest could drop the mark unseen, so nothing of these extensions travels now
+				for (const id of Object.keys(out)) unknown.add(id);
+				log(`could not record secret fields (${e instanceof Error ? e.message : String(e)})`);
+			}
+		}
+		return Object.assign(out, { [UNKNOWN_FIELDS]: unknown });
+	};
+	/** Whether an extension's secret declarations could not be read: its settings then stay on each server. */
+	const undeclared = (declared: SecretFields, id: string) => declared[UNKNOWN_FIELDS].has("*") || declared[UNKNOWN_FIELDS].has(id);
 	/** One row of the apps' settings (`GET /client-settings/:key`), null when there is none. */
 	const clientSetting = async (key: string): Promise<unknown> => {
 		if (!hasApi) return legacy.clientSetting(key);
@@ -1258,8 +1729,10 @@ export default (pi: any) => {
 	const storedProviders = async (): Promise<Record<string, Record<string, unknown>>> => {
 		if (!hasApi) return legacy.providers();
 		const body = await ownRead("/configuration");
+		// an answer without a list is not "no connections": nothing is written on the strength of it
+		if (!plain(body) || !Array.isArray(body.providers)) throw new Error("this server's connection list could not be read");
 		const out: Record<string, Record<string, unknown>> = {};
-		for (const p of Array.isArray(body?.providers) ? body.providers : []) {
+		for (const p of body.providers) {
 			if (!plain(p) || typeof p.id !== "string") continue;
 			const { configured: _c, hasStoredKey: _k, ...rest } = p;
 			const models = Array.isArray(rest.models) ? rest.models.map((m: unknown) => {
@@ -1275,7 +1748,9 @@ export default (pi: any) => {
 	const storedKeys = async (): Promise<Set<string>> => {
 		if (!hasApi) return legacy.storedKeys();
 		const body = await ownRead("/providers");
-		return new Set((Array.isArray(body?.providers) ? body.providers : []).filter((p: any) => plain(p) && typeof p.id === "string" && p.storedCredential).map((p: any) => p.id as string));
+		if (!plain(body) || !Array.isArray(body.providers)) throw new Error("this server's key list could not be read");
+		// an entry that does not say whether it has a key counts as having one: nothing is written or removed over it
+		return new Set(body.providers.filter((p: any) => plain(p) && typeof p.id === "string" && (!("storedCredential" in p) || p.storedCredential)).map((p: any) => p.id as string));
 	};
 
 	/**
@@ -1547,7 +2022,8 @@ export default (pi: any) => {
 	let editingRules = false;
 	let rulesDraft = "";
 	let rulesDraftRevision = 0;
-	type RuleSource = "server" | "client";
+	/** Where a decision comes from: a rules file, or this extension itself (`builtin`: a value bound to this machine). */
+	type RuleSource = "server" | "client" | "builtin";
 	interface DiscoveredSyncItem {
 		path: string;
 		synced: boolean;
@@ -1689,7 +2165,9 @@ export default (pi: any) => {
 			? { ko: "클라이언트 UI", en: "Client UI" }
 			: source === "server"
 				? { ko: "서버 syncignore", en: "Server syncignore" }
-				: null;
+				: source === "builtin"
+					? { ko: "기본 제외", en: "Built-in" }
+					: null;
 
 	const rulesListNodes = (rules: readonly SyncRule[], hidden: boolean): unknown[] => {
 		if (hidden) return [];
@@ -2052,6 +2530,11 @@ export default (pi: any) => {
 		}
 		if (token && skippedPaths.length) children.push({ type: "text", id: "paths", size: "small", tone: "neutral",
 			text: { ko: `기준 서버의 작업 디렉터리(${skippedPaths.join(", ")})가 이 PC에 없어서, 이 서버의 작업 디렉터리를 그대로 씁니다.`, en: `The primary's working directory (${skippedPaths.join(", ")}) does not exist on this PC, so this server keeps its own.` } });
+		if (token && providerConflicts.length) children.push({ type: "text", id: "provider-conflicts", size: "small", tone: "neutral",
+			text: {
+				ko: `기준 서버에서 주소가 바뀐 모델 연결(${providerConflicts.join(", ")})은 이 서버에 키가 있어 그대로 둡니다. 주소를 옮기면 이 서버의 키가 지워지므로, 바꾸려면 이 서버에서 직접 수정하세요.`,
+				en: `Model connections whose address changed on the primary (${providerConflicts.join(", ")}) keep theirs here: this server holds keys for them, and moving the address would delete them. Change them here to move them.`,
+			} });
 		if (token && refusedRows.length) children.push({ type: "text", id: "refused", size: "small", tone: "neutral",
 			text: {
 				ko: `이 서버가 받아들이지 않은 항목이 있어 이 서버 값을 그대로 둡니다: ${refusedRows.map((r) => `${keyLabel(r.key).ko} (${r.reason})`).join(", ")}. 기준 서버의 모델 연결 등을 이 서버에도 맞추면 다음 동기화 때 다시 가져옵니다.`,
@@ -2087,21 +2570,23 @@ export default (pi: any) => {
 		if (isPaused()) throw new Error("sync is paused on the primary");
 		const rules = activeRules();
 		// A follower (0.20.0+) offers the rows it holds: one this server lacks is mirrored too (it goes up), unless excluded here.
-		const list = allowedKeys(withOffered(keys(), plain(params) ? params.offer : undefined), rules);
-		const rawSettings = withDb((conn) => readSettings(conn, list));
+		const wanted = allowedKeys(withOffered(keys(), plain(params) ? params.offer : undefined), rules);
+		// A row that stays here (a secret, this machine's address or folder) is left out of the list too: the follower keeps its own.
+		const { rows: rawSettings, staying } = travelRows(wanted, rules);
+		const list = wanted.filter((k) => !staying.includes(k));
 		let ignoredMcp: string[] | undefined;
 		if ("mcp_servers" in rawSettings) {
+			// MCP header and environment values travel only when both sides turned secrets on (like model API keys).
+			const withMcpSecrets = settings().shareSecrets === true && plain(params) && params.mcpSecrets === true;
 			const allMcp = mcpMap(rawSettings.mcp_servers);
 			const kept: Record<string, Record<string, unknown>> = {};
 			const hidden: string[] = [];
 			for (const [name, entry] of Object.entries(allMcp)) {
-				if (isIgnoredPath(rules, `mcp/${name}`)) hidden.push(name);
-				else kept[name] = entry;
+				if (isIgnoredPath(rules, `mcp/${name}`) || mcpStays(rules, name, entry)) { hidden.push(name); continue; }
+				kept[name] = withMcpSecrets && !isIgnoredPath(rules, `secrets/mcp/${name}`) ? mcpWithSecrets(entry) : mcpPublic(entry);
 			}
-			if (hidden.length) {
-				rawSettings.mcp_servers = mcpArray(rawSettings.mcp_servers, kept);
-				ignoredMcp = hidden;
-			}
+			rawSettings.mcp_servers = mcpArray(rawSettings.mcp_servers, kept);
+			if (hidden.length) ignoredMcp = hidden;
 		}
 		const snap: Snapshot = {
 			keys: list,
@@ -2116,12 +2601,13 @@ export default (pi: any) => {
 		// Secrets of extensions (their own settings file) go only when this server's owner allows it AND the follower asked.
 		if (plain(params) && params.extensions === true) {
 			const withSec = settings().shareSecrets === true && params.secrets === true;
-			const all = shareable(await extensionSettings(), withSec);
+			const declared = await secretFieldsOf();
+			const all = shareable(await extensionSettings(), withSec, declared);
 			const filtered: Record<string, Record<string, unknown>> = {};
 			for (const [id, val] of Object.entries(all)) {
 				if (isIgnoredPath(rules, `extensions/${id}/settings`)) continue;
 				filtered[id] = withSec
-					? Object.fromEntries(Object.entries(val).filter(([k]) => !CREDENTIAL_KEY.test(k) || (!isIgnoredPath(rules, `secrets/extensions/${id}`) && !isIgnoredPath(rules, `secrets/extensions/${id}/${k}`))))
+					? Object.fromEntries(Object.entries(val).filter(([k, x]) => !isSecretField(k, declared[id], x) || (!isIgnoredPath(rules, `secrets/extensions/${id}`) && !isIgnoredPath(rules, `secrets/extensions/${id}/${k}`))))
 					: val;
 			}
 			snap.extensions = filtered;
@@ -2161,8 +2647,9 @@ export default (pi: any) => {
 					const all = await providerRows();
 					env.providers = Object.fromEntries(Object.entries(all).filter(([id]) => !isIgnoredPath(rules, `providers/${id}`)));
 				} else if (part === "apiKeys") {
-					const all = apiKeyRows();
-					env.apiKeys = Object.fromEntries(Object.entries(all).filter(([id]) => !isIgnoredPath(rules, `secrets/providers/${id}`)));
+					const all = await apiKeyRows();
+					env.apiKeys = Object.fromEntries(Object.entries(all.keys).filter(([id]) => !isIgnoredPath(rules, `secrets/providers/${id}`)));
+					env.apiKeyOrigins = Object.fromEntries(Object.entries(all.origins).filter(([id]) => id in env.apiKeys!));
 				} else if (part === "agentExtensions") {
 					const dir = join(home, ".agents", "extensions");
 					const files = Object.fromEntries(Object.entries(readFiles(dir, /\.(ts|js|mjs)$/)).filter(([name]) => !isIgnoredPath(rules, `agent-extensions/${name}`)));
@@ -2221,23 +2708,32 @@ export default (pi: any) => {
 	 * a key leaves the machine. The link is the Tailscale address and a revocable device token, but it is still a key.
 	 * Read from the database on every server: the app has no route that hands a stored key back, by design.
 	 */
-	const apiKeyRows = (): Record<string, string> => {
-		if (settings().shareSecrets !== true) return {};
-		const out: Record<string, string> = {};
+	const apiKeyRows = async (): Promise<{ keys: Record<string, string>; origins: Record<string, string> }> => {
+		const keys: Record<string, string> = {};
+		const origins: Record<string, string> = {};
+		if (settings().shareSecrets !== true) return { keys, origins };
+		const providers = await storedProviders();
 		const rows = withDb((conn) => conn.query("SELECT provider_id, data FROM credentials").all() as { provider_id: string; data: string }[]);
 		for (const r of rows) {
 			try {
 				const v: unknown = JSON.parse(r.data);
-				// the voice-input key is this server's own microphone service: not a model provider, never copied
-				if (plain(v) && v.type === "api_key" && typeof v.key === "string" && v.key && r.provider_id !== "voice_input") out[r.provider_id] = v.key;
+				// the voice-input keys are this server's own microphone services: not model providers, never copied
+				if (!plain(v) || v.type !== "api_key" || typeof v.key !== "string" || !v.key || RESERVED_CREDENTIALS.has(r.provider_id)) continue;
+				// the address the key is for: its pin, else its connection's. A local service's key, or one whose
+				// address is unknown here, stays: it could not be matched to the right service elsewhere.
+				const origin = originOf(typeof v.origin === "string" && v.origin ? v.origin : providers[r.provider_id]?.baseUrl);
+				const builtin = !providers[r.provider_id] && !v.origin;
+				if (!builtin && (!origin || machineBound(typeof v.origin === "string" && v.origin ? v.origin : providers[r.provider_id]?.baseUrl) !== null)) continue;
+				keys[r.provider_id] = v.key;
+				if (origin) origins[r.provider_id] = origin;
 			} catch { /* a damaged row is not ours to fix */ }
 		}
-		return out;
+		return { keys, origins };
 	};
 
 	/** Custom model providers without anything secret (the key is a credential, kept apart). */
 	const providerRows = async (): Promise<Record<string, Record<string, unknown>>> =>
-		Object.fromEntries(Object.entries(await storedProviders()).map(([id, v]) => [id, publicOf(v)]));
+		Object.fromEntries(Object.entries(await storedProviders()).filter(([, v]) => !localProvider(v)).map(([id, v]) => [id, { ...providerPublic(v), id }]));
 
 	pi.registerMethod("status", () => status());
 
@@ -2245,14 +2741,18 @@ export default (pi: any) => {
 	/** This server's items of one two-way kind, by id (filtered by `rules` when provided). */
 	const localItems = async (kind: Kind, list: readonly string[], rules?: readonly SyncRule[], skipMcp?: ReadonlySet<string>): Promise<Record<string, unknown>> => {
 		const home = agentsHome();
-		if (kind === "rows") return withDb((conn) => readSettings(conn, list));
+		// what travels: the portable part of each row, never a row that stays on this server
+		if (kind === "rows") return travelRows(list, rules ?? activeRules()).rows;
 		if (kind === "mcp") {
+			const r = rules ?? activeRules();
 			const all = mcpMap(withDb((conn) => readSettings(conn, ["mcp_servers"])).mcp_servers);
-			if (!rules && !skipMcp) return all;
-			return Object.fromEntries(Object.entries(all).filter(([name]) => (!rules || !isIgnoredPath(rules, `mcp/${name}`)) && !skipMcp?.has(name)));
+			// a local program or address never travels, and its secrets stay here (`mcpMerged` puts them back)
+			return Object.fromEntries(Object.entries(all)
+				.filter(([name, e]) => !isIgnoredPath(r, `mcp/${name}`) && !skipMcp?.has(name) && !mcpStays(r, name, e))
+				.map(([name, e]) => [name, mcpPublic(e)]));
 		}
 		if (kind === "ext") {
-			const all = shareable(await extensionSettings());
+			const all = shareable(await extensionSettings(), false, await secretFieldsOf());
 			return rules ? Object.fromEntries(Object.entries(all).filter(([id]) => !isIgnoredPath(rules, `extensions/${id}/settings`))) : all;
 		}
 		if (kind === "skill") {
@@ -2271,8 +2771,12 @@ export default (pi: any) => {
 		const all = await providerRows();
 		return rules ? Object.fromEntries(Object.entries(all).filter(([id]) => !isIgnoredPath(rules, `providers/${id}`))) : all;
 	};
+	// what both sides compare: never a secret (an MCP header, an extension token), which each side keeps as its own
 	const hashOfItem = (kind: Kind, v: unknown): string =>
-		kind === "ext" ? itemHash(plain(v) ? publicOf(v) : undefined) : kind === "provider" ? providerHash(plain(v) ? v : undefined) : itemHash(v);
+		kind === "ext" ? itemHash(plain(v) ? publicOf(v) : undefined)
+			: kind === "provider" ? providerHash(plain(v) ? v : undefined)
+				: kind === "mcp" ? itemHash(plain(v) ? mcpPublic(v) : v)
+					: itemHash(v);
 	const hashesOf = (kind: Kind, items: Record<string, unknown>): Record<string, string> =>
 		Object.fromEntries(Object.entries(items).map(([id, v]) => [id, hashOfItem(kind, v)]));
 
@@ -2309,12 +2813,27 @@ export default (pi: any) => {
 			const curRows = withDb((conn) => readSettings(conn, touched));
 			const next: Record<string, unknown> = { ...curRows };
 			for (const k of touched) {
+				if (k !== "mcp_servers") {
+					// a row that stays here, or one the follower sends with a secret or a machine-bound value, is not taken
+					if (rowStays(rules, k, curRows[k]) || (k in rows && rowStays(rules, k, rows[k]))) continue;
+					const merged = withLocalParts(k, k in rows ? rows[k] : undefined, curRows[k]);
+					if (merged === MALFORMED) continue;
+					if (merged === undefined) delete next[k];
+					else if (fitsHere(k, merged)) next[k] = merged;
+					continue;
+				}
 				if (k === "mcp_servers") {
 					// Legacy follower pushing whole mcp_servers row: preserve MCP servers ignored on primary.
 					const curMcp = mcpMap(curRows.mcp_servers);
-					const keptIgnored = Object.fromEntries(Object.entries(curMcp).filter(([n]) => isIgnoredPath(rules, `mcp/${n}`)));
+					const incomingMap = k in rows ? mcpMap(rows[k]) : {};
+					// a server that will not be replaced by a valid one from the follower, and holds this server's own header,
+					// stays as it is (a removal by omission, or a replacement that is refused, never loses a secret)
+					const survives = (n: string) => n in incomingMap && !isIgnoredPath(rules, `mcp/${n}`) && !mcpStays(rules, n, incomingMap[n]);
+					const keptIgnored = Object.fromEntries(Object.entries(curMcp).filter(([n, e]) => isIgnoredPath(rules, `mcp/${n}`) || mcpStays(rules, n, e) || (mcpHasSecret(e) && !survives(n))));
 					if (k in rows) {
-						const incoming = Object.fromEntries(Object.entries(mcpMap(rows[k])).filter(([n]) => !isIgnoredPath(rules, `mcp/${n}`)));
+						const incoming = Object.fromEntries(Object.entries(incomingMap)
+							.filter(([n, e]) => !isIgnoredPath(rules, `mcp/${n}`) && !(n in keptIgnored) && !mcpStays(rules, n, e))
+							.map(([n, e]) => [n, mcpMerged(e, curMcp[n], false)]));
 						next[k] = mcpArray(curRows.mcp_servers, { ...keptIgnored, ...incoming });
 					} else if (gone.includes(k)) {
 						if (Object.keys(keptIgnored).length) next[k] = mcpArray(curRows.mcp_servers, keptIgnored);
@@ -2343,13 +2862,17 @@ export default (pi: any) => {
 			for (const [name, val] of Object.entries(upserted)) {
 				const trimmed = name.trim();
 				if (!trimmed || !plain(val) || isIgnoredPath(rules, `mcp/${trimmed}`)) continue;
-				nextMap[trimmed] = { ...val, name: trimmed };
+				// a server that is this machine's own (here or as sent) stays; header and env values never come from a follower
+				if (mcpStays(rules, trimmed, nextMap[trimmed]) || mcpStays(rules, trimmed, val)) continue;
+				nextMap[trimmed] = mcpMerged({ ...val, name: trimmed }, nextMap[trimmed], false);
 				pushedMcpNames.push(trimmed);
 				touchedMcp = true;
 			}
 			for (const name of deleted) {
 				const trimmed = name.trim();
-				if (!trimmed || isIgnoredPath(rules, `mcp/${trimmed}`)) continue;
+				// a server holding a header or env value of this server's own is removed here by hand only: a follower's
+				// removal would lose a secret that never left this machine (and is in no backup)
+				if (!trimmed || isIgnoredPath(rules, `mcp/${trimmed}`) || mcpStays(rules, trimmed, nextMap[trimmed]) || mcpHasSecret(nextMap[trimmed])) continue;
 				delete nextMap[trimmed];
 				pushedMcpNames.push(trimmed);
 				touchedMcp = true;
@@ -2363,14 +2886,15 @@ export default (pi: any) => {
 		}
 		if (plain(params.extensions)) {
 			const all = await extensionSettings();
+			const declared = await secretFieldsOf();
 			// Only for an extension this server has (installed, or with settings already): never a new one from a follower.
 			const installed = new Set((await installedServerExtensions()).map((e) => e.id));
 			for (const [id, value] of Object.entries(params.extensions)) {
 				if (id === SELF_ID || !EXTENSION_ID.test(id) || !plain(value) || !(id in all || installed.has(id))) continue;
-				if (isIgnoredPath(rules, `extensions/${id}/settings`)) continue;
+				if (isIgnoredPath(rules, `extensions/${id}/settings`) || undeclared(declared, id)) continue;
 				const current = all[id] ?? {};
-				// never a secret from the follower, and this server's own secrets stay
-				const next = { ...publicOf(value), ...Object.fromEntries(Object.entries(current).filter(([k]) => CREDENTIAL_KEY.test(k))) };
+				// never a secret from the follower, and this server's own secrets and local values stay
+				const next = extensionMerged(value, current, false, declared[id]);
 				if (sameObject(current, next)) continue;
 				const res = await own("PUT", `/extensions/${id}/settings`, { settings: next });
 				if (!res.ok) throw new Error(`could not save the settings of ${id} (${res.status})`);
@@ -2498,6 +3022,13 @@ export default (pi: any) => {
 		const { url, token } = cfg();
 		if (!url || !token) throw new Error("set the peer server URL and its admin token first");
 		const rules = activeRules();
+		// what this server marks secret now is recorded before anything from the peer can replace the manifests;
+		// if it cannot be read or recorded, nothing of extensions is synced this time
+		if (gone) throw new Error("this server reloaded its extensions; the new instance syncs again now");
+		if (mayIncludeNamespace(rules, "extensions")) {
+			const pre = await secretFieldsOf();
+			if (pre[UNKNOWN_FIELDS].has("*")) throw new Error("this server's extension secret fields could not be read or recorded");
+		}
 		const withExtensions = syncExtensions(rules);
 		const parts: Part[] = [];
 		if (mayIncludeNamespace(rules, "extensions", "install")) parts.push("serverExtensions");
@@ -2513,6 +3044,8 @@ export default (pi: any) => {
 			headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
 			body: JSON.stringify({
 				...(withExtensions ? { extensions: true, ...(wantSecrets() && mayIncludeNamespace(rules, "secrets/extensions") ? { secrets: true } : {}) } : {}),
+				// MCP header/environment values: only with the secrets switch here (and the primary's 비밀값 내보내기)
+				...(wantSecrets() && mayIncludeNamespace(rules, "secrets/mcp") ? { mcpSecrets: true } : {}),
 				...(parts.length ? { parts } : {}),
 				// the rows this server holds, so one the primary lacks is mirrored too (it goes up); key names only
 				offer: allowedKeys(keys(), rules),
@@ -2575,7 +3108,19 @@ export default (pi: any) => {
 		};
 		/** What goes up, gathered over every kind and sent once the pulls are done. */
 		const up: { kind: Kind; ids: string[]; mine: Record<string, unknown> }[] = [];
-		const peerRows = Object.fromEntries(list.filter((k) => k in peer).map((k) => [k, (peer as Record<string, unknown>)[k]]));
+		// A row that stays on this server (its value here, or the one sent, is a secret or bound to a machine) is left out
+		// both ways: this server keeps its own and never sends it.
+		const localNow = withDb((conn) => readSettings(conn, list));
+		for (let i = list.length - 1; i >= 0; i--) {
+			const k = list[i]!;
+			if (rowStays(rules, k, localNow[k]) || (k in peer && rowStays(rules, k, (peer as Record<string, unknown>)[k]))) list.splice(i, 1);
+		}
+		const peerRows: Record<string, unknown> = {};
+		for (const k of list) {
+			if (!(k in peer)) continue;
+			const p = portableRow(k, (peer as Record<string, unknown>)[k]);
+			if (p !== undefined) peerRows[k] = p;
+		}
 		// Excluded items forget their baseline: if re-included later, they start cleanly by pulling.
 		for (const k of Object.keys(base.items.rows ?? {})) if (!list.includes(k)) delete base.items.rows![k];
 		const rows = await plan("rows", peerRows, list);
@@ -2585,12 +3130,19 @@ export default (pi: any) => {
 			for (const k of unfit) (base.items.rows ??= {})[k] = "local";
 			skippedPaths = unfit.map((k) => String(peerRows[k]));
 		} else skippedPaths = [];
+		providerConflicts = [];
 
 		// Individual MCP server sync (per-server merge, baseline, and push).
 		let mcpPlan: { pull: string[]; push: string[]; mine: Record<string, unknown>; p: Record<string, string> } | null = null;
 		let peerMcp: Record<string, Record<string, unknown>> = {};
 		if (syncMcp) {
 			const rawPeerMcp = "mcp_servers" in peer ? mcpMap((peer as Record<string, unknown>).mcp_servers) : {};
+			// this server's own local servers (a program it starts, an address on this machine) are never touched
+			const localMcpNow = mcpMap(withDb((conn) => readSettings(conn, ["mcp_servers"])).mcp_servers);
+			for (const [name, e] of Object.entries(localMcpNow)) if (mcpStays(rules, name, e)) primaryIgnoredMcp.add(name);
+			// a name that is local on the primary's side (an older primary still sends it) is left out on both sides too,
+			// so a portable server of the same name here is never read as deleted there
+			for (const [name, e] of Object.entries(rawPeerMcp)) if (mcpStays(rules, name, e)) primaryIgnoredMcp.add(name);
 			peerMcp = Object.fromEntries(Object.entries(rawPeerMcp).filter(([name]) => !isIgnoredPath(rules, `mcp/${name}`) && !primaryIgnoredMcp.has(name)));
 			for (const name of Object.keys(base.items.mcp ?? {})) {
 				if (isIgnoredPath(rules, `mcp/${name}`) || primaryIgnoredMcp.has(name)) delete base.items.mcp![name];
@@ -2613,18 +3165,35 @@ export default (pi: any) => {
 		});
 		// A value this server's route refuses (a model it does not have) is not taken and not settled: it is tried again
 		// on the next sync, and this server keeps its own until then.
-		const applied = rows.pull.length ? await applyRows(rows.pull, peer as Record<string, unknown>) : { changed: [], refused: [] };
+		// with this server's own per-project parts put back (see `portableRow`), read again now: a project switch flipped
+		// while the primary answered is kept
+		const nowHere = withDb((conn) => readSettings(conn, rows.pull));
+		const pulledRows: Record<string, unknown> = {};
+		const pullable: string[] = [];
+		for (const k of rows.pull) {
+			const v = withLocalParts(k, peerRows[k], nowHere[k]);
+			if (v === MALFORMED) continue;
+			pullable.push(k);
+			if (v !== undefined) pulledRows[k] = v;
+		}
+		rows.pull = pullable;
+		const applied = rows.pull.length ? await applyRows(rows.pull, pulledRows) : { changed: [], refused: [] };
 		changed.push(...applied.changed);
 		refusedRows = applied.refused;
 		await settle("rows", rows.pull.filter((k) => !applied.refused.some((r) => r.key === k)), rows.p);
 		up.push({ kind: "rows", ids: rows.push, mine: rows.mine });
 
 		if (mcpPlan) {
+			const keptMcp: string[] = [];
 			if (mcpPlan.pull.length) {
 				const curRaw = withDb((conn) => readSettings(conn, ["mcp_servers"])).mcp_servers;
 				const nextMap = mcpMap(curRaw);
 				for (const name of mcpPlan.pull) {
-					if (name in peerMcp) nextMap[name] = peerMcp[name]!;
+					// header and environment values: this server's own stay; one it lacks comes only with secrets on both sides
+					if (name in peerMcp) nextMap[name] = mcpMerged(peerMcp[name]!, nextMap[name], wantSecrets() && !isIgnoredPath(rules, `secrets/mcp/${name}`));
+					// removed on the primary, but it holds a header or env value of this server's own: it stays here, as
+					// this server's own from now on (a secret that never left this machine is in no backup)
+					else if (mcpHasSecret(nextMap[name])) { keptMcp.push(name); }
 					else delete nextMap[name];
 				}
 				const hasKept = Object.keys(nextMap).length > 0;
@@ -2632,7 +3201,31 @@ export default (pi: any) => {
 				const mcpApplied = await applyRows(["mcp_servers"], mergedVal);
 				changed.push(...mcpApplied.changed);
 				if (mcpApplied.refused.length) refusedRows = [...refusedRows, ...mcpApplied.refused];
-				else await settle("mcp", mcpPlan.pull, mcpPlan.p);
+				else {
+					await settle("mcp", mcpPlan.pull.filter((n) => !keptMcp.includes(n)), mcpPlan.p);
+					for (const n of keptMcp) (base.items.mcp ??= {})[n] = "local";
+				}
+			}
+			// With secrets on both sides, a header or env value this server lacks fills in even when nothing else differs
+			// (secrets are not part of the comparison). Never for a server this server's rules keep its secrets from.
+			if (wantSecrets()) {
+				const curRaw = withDb((conn) => readSettings(conn, ["mcp_servers"])).mcp_servers;
+				const cur = mcpMap(curRaw);
+				let filledAny = false;
+				for (const [name, theirs] of Object.entries(peerMcp)) {
+					if (!(name in cur) || mcpPlan.pull.includes(name) || isIgnoredPath(rules, `secrets/mcp/${name}`)) continue;
+					// only for the same server as the primary's (compared before any merge), and only the secret fields
+					if (!sameOrigin(theirs.url, cur[name]!.url)) continue;
+					const next = mcpMerged(theirs, cur[name], true);
+					const secretsOf = (e: Record<string, unknown> | undefined) => itemHash(Object.fromEntries(MCP_SECRET_FIELDS.map((f) => [f, e?.[f] ?? null])));
+					if (secretsOf(next) === secretsOf(cur[name])) continue;
+					cur[name] = { ...cur[name], ...Object.fromEntries(MCP_SECRET_FIELDS.filter((f) => f in next).map((f) => [f, next[f]])) };
+					filledAny = true;
+				}
+				if (filledAny) {
+					const res = await applyRows(["mcp_servers"], { mcp_servers: mcpArray(curRaw, cur) });
+					changed.push(...res.changed);
+				}
 			}
 			up.push({ kind: "mcp", ids: mcpPlan.push, mine: mcpPlan.mine });
 		}
@@ -2655,12 +3248,14 @@ export default (pi: any) => {
 		// A primary older than 0.8.0 sends no extensions: nothing to do, not an error.
 		if (withExtensions && plain(body.result?.extensions)) {
 			const rawTheirs = body.result.extensions as Record<string, Record<string, unknown>>;
+			const declared = await secretFieldsOf();
 			const theirs: Record<string, Record<string, unknown>> = {};
 			for (const [id, v] of Object.entries(rawTheirs)) {
-				if (!plain(v) || isIgnoredPath(rules, `extensions/${id}/settings`)) continue;
-				theirs[id] = wantSecrets()
-					? Object.fromEntries(Object.entries(v).filter(([k]) => !CREDENTIAL_KEY.test(k) || (!isIgnoredPath(rules, `secrets/extensions/${id}`) && !isIgnoredPath(rules, `secrets/extensions/${id}/${k}`))))
-					: v;
+				if (!plain(v) || isIgnoredPath(rules, `extensions/${id}/settings`) || undeclared(declared, id)) continue;
+				// an older primary may send machine-bound values: they never land here (`extensionMerged` keeps this server's)
+				theirs[id] = Object.fromEntries(Object.entries(v).filter(([k, x]) => isSecretField(k, declared[id], x)
+					? wantSecrets() && !isIgnoredPath(rules, `secrets/extensions/${id}`) && !isIgnoredPath(rules, `secrets/extensions/${id}/${k}`)
+					: machineBound(x) === null));
 			}
 			for (const id of Object.keys(base.items.ext ?? {})) if (isIgnoredPath(rules, `extensions/${id}/settings`)) delete base.items.ext![id];
 			const ext = await plan("ext", theirs);
@@ -2672,7 +3267,7 @@ export default (pi: any) => {
 				for (const [id, v] of Object.entries(theirs)) {
 					if (ext.pull.includes(id) || !plain(v)) continue;
 					const cur = all[id] ?? {};
-					const lacking = Object.entries(v).filter(([k, x]) => CREDENTIAL_KEY.test(k) && x !== "" && x !== null && x !== undefined && (cur[k] === undefined || cur[k] === null || cur[k] === ""));
+					const lacking = Object.entries(v).filter(([k, x]) => isSecretField(k, declared[id], x) && filled(x) && !filled(cur[k]));
 					if (lacking.length) fill[id] = { ...cur, ...Object.fromEntries(lacking) };
 				}
 				changed.push(...(await applyExtensions(fill)));
@@ -2739,7 +3334,6 @@ export default (pi: any) => {
 		};
 		const batches: Record<string, unknown>[] = [];
 		const main: Record<string, unknown> = {};
-		let legacyMcpFallback = false;
 		for (const { kind, ids, mine } of up) {
 			if (!ids.length) continue;
 			if (kind === "rows") {
@@ -2751,17 +3345,9 @@ export default (pi: any) => {
 						upserted: pick(mine, ids),
 						deleted: ids.filter((id) => !(id in mine)),
 					};
-				} else {
-					// Pre-0.19 primary only accepts whole `mcp_servers` row: only push if no local MCP servers are hidden.
-					const fullLocal = mcpMap(withDb((conn) => readSettings(conn, ["mcp_servers"])).mcp_servers);
-					const hasHiddenLocal = Object.keys(fullLocal).some((n) => isIgnoredPath(rules, `mcp/${n}`) || primaryIgnoredMcp.has(n));
-					if (!hasHiddenLocal) {
-						const arr = mcpArray(withDb((conn) => readSettings(conn, ["mcp_servers"])).mcp_servers, mine as Record<string, Record<string, unknown>>);
-						if (arr.length) main.settings = { ...(plain(main.settings) ? main.settings : {}), mcp_servers: arr };
-						else main.deleted = [...(Array.isArray(main.deleted) ? main.deleted : []), "mcp_servers"];
-						legacyMcpFallback = true;
-					}
 				}
+				// A pre-0.19 primary only takes the whole `mcp_servers` row, which would replace its own local servers and
+				// header values with this server's public copy: nothing goes up to it (its changes still come down).
 			} else if (kind === "ext") main.extensions = Object.fromEntries(ids.filter((id) => id in mine).map((id) => [id, publicOf(mine[id] as Record<string, unknown>)]));
 			else if (kind === "helper") main.subagents = pick(mine, ids);
 			else if (kind === "agentsMd") { if (typeof mine["AGENTS.md"] === "string") main.agentsMd = mine["AGENTS.md"]; }
@@ -2775,17 +3361,7 @@ export default (pi: any) => {
 			changed.push(...res.applied.map((k) => `up:${k}`));
 			for (const { kind, ids, mine } of up) {
 				const got = res.hashes[kind];
-				if (!got) {
-					if (kind === "mcp" && legacyMcpFallback && res.hashes.rows && "mcp_servers" in res.hashes.rows && res.hashes.rows.mcp_servers !== "refused") {
-						const items = (base.items.mcp ??= {});
-						const f = hashesOf("mcp", mine);
-						for (const id of ids) {
-							if (!f[id]) delete items[id];
-							else items[id] = { p: f[id]!, f: f[id]! };
-						}
-					}
-					continue;
-				}
+				if (!got) continue;
 				const items = (base.items[kind] ??= {});
 				const f = hashesOf(kind, mine);
 				for (const id of ids) {
@@ -2799,7 +3375,7 @@ export default (pi: any) => {
 		}
 		if (parts.includes("apiKeys") && plain(env.apiKeys)) {
 			const allowedKeysMap = Object.fromEntries(Object.entries(env.apiKeys as Record<string, string>).filter(([id]) => !isIgnoredPath(rules, `secrets/providers/${id}`)));
-			changed.push(...(await applyApiKeys(allowedKeysMap)));
+			changed.push(...(await applyApiKeys(allowedKeysMap, plain(env.apiKeyOrigins) ? (env.apiKeyOrigins as Record<string, string>) : undefined)));
 		}
 		if (parts.includes("agentExtensions") && plain(env.agentExtensions)) {
 			const dir = join(home, ".agents", "extensions");
@@ -2873,14 +3449,72 @@ export default (pi: any) => {
 		const root = join(dataDir(), "extensions");
 		const to = join(root, id);
 		const current = existsSync(to) ? extensionFiles(id) : {};
-		const incoming = Object.fromEntries(Object.entries(files).filter(([path, text]) => safePath(path) && !EXTENSION_RUNTIME.has(path) && typeof text === "string" && text.length <= FOLDER_LIMITS.file));
+		const incoming = Object.fromEntries(Object.entries(files).filter(([path, text]) => {
+			if (!safePath(path) || EXTENSION_RUNTIME.has(path) || typeof text !== "string" || text.length > FOLDER_LIMITS.file) return false;
+			const parts = path.split("/");
+			return !localFile(parts.at(-1)!) && !parts.slice(0, -1).some(localDir);
+		}));
 		if (!Object.keys(incoming).some((p) => p === "package.json")) return false;
 		if (JSON.stringify(Object.keys(current).sort().map((k) => [k, current[k]])) === JSON.stringify(Object.keys(incoming).sort().map((k) => [k, incoming[k]]))) return false;
 		try { if (lstatSync(to).isSymbolicLink()) return false; } catch { /* not there yet */ }
 		const staging = `${to}.syncing`;
 		rmSync(staging, { recursive: true, force: true });
 		for (const [path, text] of Object.entries(incoming)) writeIfChanged(join(staging, ...path.split("/")), text);
-		for (const keep of EXTENSION_RUNTIME) if (existsSync(join(to, keep))) writeFileSync(join(staging, keep), readFileSync(join(to, keep)));
+		// An incoming file where this server has one the sync does not manage (a binary, one too large, a link): the copy
+		// is abandoned rather than replace it.
+		for (const path of Object.keys(incoming)) {
+			if (path in current) continue;
+			try {
+				const st = lstatSync(join(to, ...path.split("/")));
+				if (st.isSymbolicLink() || st.isFile() || st.isDirectory()) {
+					rmSync(staging, { recursive: true, force: true });
+					log(`kept ${id} as it is: ${path} there is this server's own`);
+					return false;
+				}
+			} catch { /* not there: fine */ }
+		}
+		// this server's own settings move over as they are (a link stays a link); one that cannot abandons the copy
+		for (const keep of EXTENSION_RUNTIME) {
+			const src = join(to, keep);
+			try {
+				const st = lstatSync(src);
+				if (st.isSymbolicLink()) symlinkSync(readlinkSync(src), join(staging, keep));
+				else writeFileSync(join(staging, keep), readFileSync(src), { mode: st.mode & 0o777 });
+			} catch (e) {
+				if ((e as { code?: string })?.code === "ENOENT") { try { lstatSync(src); } catch { continue; } }
+				rmSync(staging, { recursive: true, force: true });
+				log(`kept ${id} as it is: could not carry ${keep} over (${e instanceof Error ? e.message : String(e)})`);
+				return false;
+			}
+		}
+		// Everything in the folder that the sync does not manage moves along: installed dependencies, caches, logs, env
+		// files, hidden files, binaries, files too large to copy, at any depth. Only a file the sync would have sent
+		// (`extensionFiles`, the managed set) is replaced or removed. If one cannot be moved, the copy is abandoned.
+		const carry: string[] = [];
+		const find = (dir: string, rel: string) => {
+			for (const e of readdirSync(dir, { withFileTypes: true })) {
+				const r = rel ? `${rel}/${e.name}` : e.name;
+				if (EXTENSION_RUNTIME.has(r)) continue; // copied above
+				if (e.isDirectory() && !e.isSymbolicLink() && SAFE_NAME.test(e.name) && !localDir(e.name)) { find(join(dir, e.name), r); continue; }
+				if (r in current || r in incoming) continue; // managed: the incoming copy (or its absence) wins
+				carry.push(r);
+			}
+		};
+		if (existsSync(to)) find(to, "");
+		const moved: string[] = [];
+		try {
+			for (const r of carry) {
+				const target = join(staging, ...r.split("/"));
+				mkdirSync(dirname(target), { recursive: true });
+				renameSync(join(to, ...r.split("/")), target);
+				moved.push(r);
+			}
+		} catch (e) {
+			for (const r of moved) { try { renameSync(join(staging, ...r.split("/")), join(to, ...r.split("/"))); } catch { /* best effort */ } }
+			rmSync(staging, { recursive: true, force: true });
+			log(`kept ${id} as it is: could not carry its local files over (${e instanceof Error ? e.message : String(e)})`);
+			return false;
+		}
 		rmSync(to, { recursive: true, force: true });
 		renameSync(staging, to);
 		return true;
@@ -2962,11 +3596,20 @@ export default (pi: any) => {
 	 * server's own: set it once in Settings → Models on each server. A provider only here stays.
 	 */
 	/** A key is set only where this server has none: a key typed here is never replaced by the primary's. */
-	const applyApiKeys = async (theirs: Record<string, string>): Promise<string[]> => {
+	const applyApiKeys = async (theirs: Record<string, string>, origins?: Record<string, string>): Promise<string[]> => {
 		const have = await storedKeys();
+		const providers = await storedProviders();
 		const changed: string[] = [];
 		for (const [id, key] of Object.entries(theirs)) {
-			if (!/^[a-z][a-z0-9_-]{0,63}$/.test(id) || typeof key !== "string" || !key || have.has(id) || id === "voice_input") continue;
+			if (!/^[a-z][a-z0-9_-]{0,63}$/.test(id) || typeof key !== "string" || !key || have.has(id) || RESERVED_CREDENTIALS.has(id)) continue;
+			// a connection here that points at this machine is another service than the primary's: its key is not for it
+			if (localProvider(providers[id])) continue;
+			// a key goes only to a connection at the same address as on the primary (a same-named one elsewhere is
+			// another service); a primary too old to say where its key is for gives custom connections nothing
+			if (providers[id]) {
+				const theirOrigin = origins?.[id];
+				if (!theirOrigin || theirOrigin !== originOf(providers[id]!.baseUrl)) continue;
+			}
 			const res = await own("PUT", `/providers/${id}/credential`, { key });
 			// 404: the provider is not on this server (its connection was not pulled): nothing to attach the key to
 			if (res.status === 404) continue;
@@ -2976,14 +3619,27 @@ export default (pi: any) => {
 		return changed;
 	};
 
+	/** Whether this server holds keys for a connection (its saved key, or key rows listed by `GET /configuration`). */
+	const hasProviderKeys = async (id: string, row: Record<string, unknown>): Promise<boolean> =>
+		(Array.isArray(row.keys) && row.keys.length > 0) || (await storedKeys()).has(id);
 	const applyProviders = async (theirs: Record<string, Record<string, unknown>>): Promise<string[]> => {
 		const mine = await providerRows();
 		const changed: string[] = [];
+		const all = await storedProviders();
 		for (const [id, value] of Object.entries(theirs)) {
 			if (!/^[a-z][a-z0-9_-]{0,63}$/.test(id) || !plain(value)) continue;
-			const { id: _, ...body } = value;
-			const { id: __, ...current } = mine[id] ?? {};
-			if (mine[id] && JSON.stringify(Object.keys(current).sort().map((k) => [k, current[k]])) === JSON.stringify(Object.keys(body).sort().map((k) => [k, body[k]]))) continue;
+			// a connection to this machine (here or as sent) stays this server's own
+			if (localProvider(all[id]) || localProvider(value)) continue;
+			// never `keys` or `proxy`: left out, the route keeps this server's own
+			const body = providerPublic(value);
+			const current = mine[id] ? providerPublic(mine[id]!) : undefined;
+			if (current && itemHash(current) === itemHash(body)) continue;
+			// Moving a connection to another address makes the server drop its keys (they must never reach the new
+			// host). A connection here that holds keys keeps its address: listed on the page, never changed silently.
+			if (all[id] && originOf(all[id]!.baseUrl) !== originOf(body.baseUrl) && (await hasProviderKeys(id, all[id]!))) {
+				providerConflicts = [...new Set([...providerConflicts, id])];
+				continue;
+			}
 			const res = await own("PUT", `/configuration/providers/${id}`, body);
 			if (!res.ok) throw new Error(`pulled from the primary, but could not save the provider ${id} on this server (${res.status}: ${reason(res)})`);
 			changed.push(`provider:${id}`);
@@ -3000,13 +3656,12 @@ export default (pi: any) => {
 		const entries = Object.entries(peer).filter(([id, value]) => id !== SELF_ID && EXTENSION_ID.test(id) && plain(value));
 		if (!entries.length) return changed;
 		const all = await extensionSettings();
+		const declared = await secretFieldsOf();
 		for (const [id, value] of entries as [string, Record<string, unknown>][]) {
 			const current = all[id];
-			// This server's own secrets win: a value typed here is never replaced. A key it lacks comes from the primary
-			// only when 비밀값 is on (the primary then sent them).
-			const mine = Object.fromEntries(Object.entries(current ?? {}).filter(([k, v]) => CREDENTIAL_KEY.test(k) && v !== "" && v !== null && v !== undefined));
-			const theirs = Object.fromEntries(Object.entries(value).filter(([k]) => wantSecrets() || !CREDENTIAL_KEY.test(k)));
-			const next = { ...theirs, ...mine };
+			// This server's own secrets and machine-bound values win; a key it lacks comes from the primary only when
+			// 비밀값 is on (the primary then sent them). See `extensionMerged`.
+			const next = extensionMerged(value as Record<string, unknown>, current, wantSecrets(), declared[id]);
 			if (sameObject(current, next)) continue;
 			let res: Answer;
 			try {
@@ -3040,6 +3695,7 @@ export default (pi: any) => {
 		providers?: boolean;
 	}): Promise<BackupSnapshot> => {
 		const home = agentsHome();
+		if (opts.extensions) backupDeclared = await secretFieldsOf();
 		return {
 			rows: opts.rowKeys?.length ? withDb((conn) => readSettings(conn, opts.rowKeys!)) : {},
 			extensions: opts.extensions ? await extensionSettings() : {},
@@ -3050,13 +3706,29 @@ export default (pi: any) => {
 			providers: opts.providers ? await providerRows() : {},
 		};
 	};
+	/**
+	 * A settings row as a backup keeps it: only what sync may change (its portable part, MCP servers without header or
+	 * environment values and without this machine's own servers). Restoring merges it back like a pull does.
+	 */
+	const backupRow = (key: string, v: unknown): unknown => {
+		if (v === undefined || v === null) return null;
+		if (key === "mcp_servers") {
+			const kept = Object.fromEntries(Object.entries(mcpMap(v)).filter(([, e]) => !localMcp(e)).map(([n, e]) => [n, mcpPublic(e)]));
+			return mcpArray(v, kept);
+		}
+		if (rowLocalReason(key, v)) return null;
+		return portableRow(key, v) ?? null;
+	};
+	let backupDeclared: SecretFields | undefined;
 	const commitBackup = (reasonKind: BackupReason, changed: readonly string[], before: BackupSnapshot): BackupSummary | null => {
 		const rec: Omit<BackupRecord, "id" | "at"> = { reason: reasonKind, summary: [] };
 		for (const k of changed) {
 			if (k.startsWith("up:") || k.startsWith("srv:") || k.startsWith("key:") || k.startsWith("agent-ext:")) continue;
 			if (k.startsWith("ext:")) {
 				const id = k.slice(4);
-				(rec.extensions ??= {})[id] = publicOf(before.extensions[id]);
+				// an extension whose secret fields are unknown is left out of the backup entirely
+				if (!backupDeclared || undeclared(backupDeclared, id)) continue;
+				(rec.extensions ??= {})[id] = extensionPublic(before.extensions[id] ?? {}, false, backupDeclared[id]);
 				rec.summary.push(k);
 			} else if (k === "client:extensions") {
 				(rec.clientExtensions ??= {}).list = before.clientExtensions?.list ?? null;
@@ -3078,10 +3750,12 @@ export default (pi: any) => {
 				rec.summary.push(k);
 			} else if (k.startsWith("provider:")) {
 				const id = k.slice(9);
-				(rec.providers ??= {})[id] = id in before.providers ? publicOf(before.providers[id]) : null;
+				(rec.providers ??= {})[id] = id in before.providers ? providerPublic(before.providers[id]!) : null;
 				rec.summary.push(k);
 			} else if (!k.includes(":")) {
-				(rec.rows ??= {})[k] = k in before.rows ? before.rows[k] : null;
+				// a row that holds a secret or this machine's own value is never written to a backup
+				if (k in before.rows && k !== "mcp_servers" && rowLocalReason(k, before.rows[k])) continue;
+				(rec.rows ??= {})[k] = k in before.rows ? backupRow(k, before.rows[k]) : null;
 				rec.summary.push(k);
 			}
 		}
@@ -3101,18 +3775,41 @@ export default (pi: any) => {
 		});
 		const restored: string[] = [];
 		if (target.rows && Object.keys(target.rows).length) {
-			const rowKeys = Object.keys(target.rows);
-			const vals = Object.fromEntries(Object.entries(target.rows).filter(([, v]) => v !== null));
+			// Merged into what is here now, like a pull: this server's secrets, local MCP servers and per-project
+			// parts stay (a backup from before 0.21 may still hold them whole: they are projected first).
+			const rules = activeRules();
+			const now = withDb((conn) => readSettings(conn, Object.keys(target.rows!)));
+			const rowKeys: string[] = [];
+			const vals: Record<string, unknown> = {};
+			for (const [k, raw] of Object.entries(target.rows)) {
+				if (!syncableKey(k) || rowStays(rules, k, now[k])) continue;
+				if (k === "mcp_servers") {
+					const curMap = mcpMap(now[k]);
+					// this machine's own servers, and any server holding this server's own header, stay through a restore
+					const accepted = Object.fromEntries(Object.entries(mcpMap(raw)).filter(([, e]) => !localMcp(e)));
+					const kept = Object.fromEntries(Object.entries(curMap).filter(([n, e]) => localMcp(e) || (mcpHasSecret(e) && !(n in accepted))));
+					const fromBackup = Object.fromEntries(Object.entries(accepted).map(([n, e]) => [n, mcpMerged(e, curMap[n], false)]));
+					rowKeys.push(k);
+					vals[k] = mcpArray(now[k], { ...fromBackup, ...kept });
+					continue;
+				}
+				const v = raw === null ? undefined : backupRow(k, raw) ?? undefined;
+				const merged = withLocalParts(k, v, now[k]);
+				if (merged === MALFORMED) continue;
+				rowKeys.push(k);
+				if (merged !== undefined) vals[k] = merged;
+			}
 			const res = await applyRows(rowKeys, vals);
 			restored.push(...res.changed);
 		}
 		if (target.extensions) {
 			const all = await extensionSettings();
+			const declared = await secretFieldsOf();
 			for (const [extId, pub] of Object.entries(target.extensions)) {
-				if (extId === SELF_ID || !EXTENSION_ID.test(extId) || !plain(pub)) continue;
+				if (extId === SELF_ID || !EXTENSION_ID.test(extId) || !plain(pub) || undeclared(declared, extId)) continue;
 				const current = all[extId];
-				const secrets = Object.fromEntries(Object.entries(current ?? {}).filter(([k]) => CREDENTIAL_KEY.test(k)));
-				const next = { ...publicOf(pub), ...secrets };
+				// this server's secrets, machine-bound values and token-bound address stay (as in a pull)
+				const next = extensionMerged(extensionPublic(pub, false, declared[extId]), current, false, declared[extId]);
 				if (sameObject(current, next)) continue;
 				const res = await own("PUT", `/extensions/${extId}/settings`, { settings: next });
 				if (!res.ok) throw new Error(`could not restore the settings of ${extId} (${res.status})`);
@@ -3126,11 +3823,12 @@ export default (pi: any) => {
 			for (const [name, files] of Object.entries(target.skills)) {
 				if (!SAFE_NAME.test(name)) continue;
 				if (files === null) {
+					// the skill came with that sync: its synced files go, the folder only if nothing of this machine is left
 					const dir = join(home, ".agents", "skills", name);
 					try {
 						if (existsSync(dir) && !lstatSync(dir).isSymbolicLink()) {
-							rmSync(dir, { recursive: true, force: true });
-							restored.push(`skill:${name}`);
+							if (applyFolders(join(home, ".agents", "skills"), { [name]: {} }, "skill").length) restored.push(`skill:${name}`);
+							if (!readdirSync(dir).length) rmSync(dir, { recursive: true, force: true });
 						}
 					} catch { /* ignore */ }
 				} else if (plain(files)) toApply[name] = files;
@@ -3159,6 +3857,8 @@ export default (pi: any) => {
 			for (const [pid, val] of Object.entries(target.providers)) {
 				if (!/^[a-z][a-z0-9_-]{0,63}$/.test(pid)) continue;
 				if (val === null) {
+					// a connection that has keys now is not removed by a restore: deleting it would delete them
+					if (pid in current && (await hasProviderKeys(pid, (await storedProviders())[pid] ?? {}))) { log(`restore kept ${pid}: it holds keys`); continue; }
 					if (pid in current) {
 						if (hasApi) {
 							const res = await own("DELETE", `/configuration/providers/${pid}`);
@@ -3247,8 +3947,13 @@ export default (pi: any) => {
 				cells: [keyLabel(key), shortVal(before, key), shortVal(after, key)],
 			});
 		};
-		for (const [k, v] of Object.entries(target.rows ?? {})) add(k, k in cur.rows ? cur.rows[k] : null, v);
-		for (const [extId, v] of Object.entries(target.extensions ?? {})) add(`ext:${extId}`, publicOf(cur.extensions[extId]), publicOf(v));
+		// shown as a backup keeps them: never a secret or this machine's own value (older backups are projected too)
+		for (const [k, v] of Object.entries(target.rows ?? {})) add(k, k in cur.rows ? backupRow(k, cur.rows[k]) : null, v === null ? null : backupRow(k, v));
+		const declared = await secretFieldsOf();
+		for (const [extId, v] of Object.entries(target.extensions ?? {})) {
+			if (undeclared(declared, extId)) continue;
+			add(`ext:${extId}`, extensionPublic(cur.extensions[extId] ?? {}, false, declared[extId]), extensionPublic(v ?? {}, false, declared[extId]));
+		}
 		if (target.clientExtensions) {
 			if ("list" in target.clientExtensions) add("client:extensions", cur.clientExtensions?.list ?? null, target.clientExtensions.list ?? null);
 			if ("states" in target.clientExtensions) add("client:extensionStates", cur.clientExtensions?.states ?? null, target.clientExtensions.states ?? null);
@@ -3260,7 +3965,7 @@ export default (pi: any) => {
 		}
 		for (const [file, text] of Object.entries(target.subagents ?? {})) add(`helper:${file.replace(/\.md$/, "")}`, cur.subagents[file] ?? null, text);
 		if ("agentsMd" in target) add("agents-md", cur.agentsMd, target.agentsMd ?? null);
-		for (const [pid, val] of Object.entries(target.providers ?? {})) add(`provider:${pid}`, pid in cur.providers ? publicOf(cur.providers[pid]) : null, val ? publicOf(val) : null);
+		for (const [pid, val] of Object.entries(target.providers ?? {})) add(`provider:${pid}`, pid in cur.providers ? providerPublic(cur.providers[pid]!) : null, val ? providerPublic(val) : null);
 		return { id: target.id, rows };
 	};
 
@@ -3280,14 +3985,27 @@ export default (pi: any) => {
 		const cParsed = parseSyncRules(clientContent);
 		const serverRules = sParsed.rules;
 		const clientRules = cParsed.rules;
-		const rules = [...serverRules, ...clientRules].slice(0, MAX_RULES_COUNT);
+		const rules = [...builtinRules, ...serverRules, ...clientRules].slice(0, MAX_RULES_COUNT);
 		const warnings = [...sParsed.warnings, ...cParsed.warnings];
 		const content = combineRulesText(serverContent, clientContent);
+		/** Why each item stays on this machine whatever the files say (a secret, a local address or folder), by path. */
+		const local = new Map<string, string>();
+		const LOCAL_TEXT: Record<string, string> = {
+			secret: "built-in: holds a secret", "secret-url": "built-in: address with a credential", loopback: "built-in: address on this machine",
+			"home-path": "built-in: folder on this machine", stdio: "built-in: program started on this machine", never: "built-in: this server's own state",
+		};
 		const evalPath = (path: string): { ignored: boolean; matchedBy: string | null; source: RuleSource | null } => {
 			const cMatch = clientRules.length ? matchSyncPath(clientRules, path) : { ignored: false, matchedBy: null };
-			if (cMatch.matchedBy) return { ignored: cMatch.ignored, matchedBy: cMatch.matchedBy.raw, source: "client" };
 			const sMatch = matchSyncPath(serverRules, path);
-			if (sMatch.matchedBy) return { ignored: sMatch.ignored, matchedBy: sMatch.matchedBy.raw, source: "server" };
+			const bMatch = matchSyncPath(builtinRules, path);
+			const why = local.get(path);
+			const byFile = cMatch.matchedBy ? { ...cMatch, src: "client" as const } : sMatch.matchedBy ? { ...sMatch, src: "server" as const } : null;
+			// a secret or this server's own state stays whatever a file says; a local address or folder unless `!path` names it
+			if (why && (why === "secret" || why === "secret-url" || why === "never" || !byFile || byFile.ignored || !byFile.matchedBy!.negate || byFile.matchedBy!.matchAll)) {
+				return { ignored: true, matchedBy: LOCAL_TEXT[why] ?? `built-in: ${why}`, source: "builtin" };
+			}
+			if (byFile) return { ignored: byFile.ignored, matchedBy: byFile.matchedBy!.raw, source: byFile.src };
+			if (bMatch.matchedBy) return { ignored: bMatch.ignored, matchedBy: `built-in: ${bMatch.matchedBy.raw}`, source: "builtin" };
 			return { ignored: false, matchedBy: null, source: null };
 		};
 		const items: DiscoveredSyncItem[] = [];
@@ -3304,10 +4022,17 @@ export default (pi: any) => {
 		try { settingsRows = withDb((conn) => readSettings(conn, allKeys)); } catch { /* db may not exist yet */ }
 		for (const k of allKeys) {
 			if (k === "mcp_servers") continue;
+			const why = k in settingsRows ? rowLocalReason(k, settingsRows[k]) : null;
+			if (why) local.set(`settings/${k}`, why);
 			pushItem(`settings/${k}`);
 		}
+		// this server's own state is listed too, so nobody wonders where it went
+		let present: string[] = [];
+		try { present = withDb((conn) => (conn.query("SELECT key FROM settings ORDER BY key").all() as { key: string }[]).map((r) => r.key)); } catch { /* none */ }
+		for (const k of present) if (KEY.test(k) && NEVER_SYNCED.has(k)) { local.set(`settings/${k}`, "never"); pushItem(`settings/${k}`); }
 		// 2. Individual MCP servers.
-		for (const name of Object.keys(mcpMap(settingsRows.mcp_servers)).sort()) {
+		for (const [name, e] of Object.entries(mcpMap(settingsRows.mcp_servers)).sort(([a], [b]) => a.localeCompare(b))) {
+			if (localMcp(e)) local.set(`mcp/${name}`, e.transport === "stdio" ? "stdio" : machineBound(e.url) ?? "loopback");
 			pushItem(`mcp/${name}`);
 		}
 		// 3. Installed server extensions, extension settings, and client extensions.
@@ -3373,7 +4098,10 @@ export default (pi: any) => {
 		if (readText(join(home, ".agents", "AGENTS.md")) !== null) pushItem("agents-md");
 		// 7. Custom providers.
 		try {
-			for (const id of Object.keys(await providerRows()).sort()) pushItem(`providers/${id}`);
+			for (const [id, v] of Object.entries(await storedProviders()).sort(([a], [b]) => a.localeCompare(b))) {
+				if (localProvider(v)) local.set(`providers/${id}`, machineBound(v.baseUrl) ?? "loopback");
+				pushItem(`providers/${id}`);
+			}
 		} catch { /* ignore */ }
 		// 8. ~/.agents/extensions (local agent extensions).
 		const agentExtDir = join(home, ".agents", "extensions");

@@ -24,6 +24,24 @@ Voice input keys stay in each server's `credentials`, pinned to the address they
 
 Extra keys can still be added in the settings form (`keys`, comma separated) to mirror a row neither side holds yet.
 
+## What stays on one machine (0.21.0+)
+
+Nothing bound to one machine is sent, overwritten, or deleted by default. "Bound" means: a secret, a loopback address
+(any spelling: `localhost.`, `[::ffff:127.0.0.1]`, `[::]`, …), an address with a user or password in it, a home-folder
+path, a program this machine starts, or a runtime file.
+
+| Item | Stays on each server |
+|---|---|
+| Settings rows | a row named like a secret (`api_key`, `github_token`), a row holding a secret (by field name, a filled secret container, or too deep to tell) or a machine-bound value; `default_workdir` (built-in rule `settings/default_workdir`, re-include with `!settings/default_workdir`); the per-project parts of `skills` and `disabled_subagents`. A malformed row from a peer is skipped, never applied. |
+| MCP servers | `stdio` servers, a `command` without transport, a machine-bound URL; header and env values (sent only with both secret switches on and `mcpSecrets: true` on the follower; this server's own always stay). Only the schema's public fields travel. While this server keeps a header for a server, that server's address stays too, and a peer's header lands only on the same address as the peer's. A server holding this server's own header is never removed by a peer (it stays as this server's own). A name local on either side is left alone on both. A primary older than 0.19 gets no MCP push (its whole-row format would replace local servers). |
+| Extension settings | fields the manifest marks `secret`/`password` or named like one, and any value with such a field inside; machine-bound values; any address-like value (by field name, a URL, a `host:port`, or such a value nested in an object) while this server keeps a token and the peer's names another server (or none). A field once marked secret here stays secret (`secret-fields.json`), even if a peer's manifest drops the mark; if that record cannot be read or written, extensions are not synced. An extension whose declarations cannot be read sends and takes nothing, and is left out of backups. |
+| Extension folders | every file the sync does not manage (dependencies, caches, hidden files, binaries, files too large to copy) carries over when an extension is replaced; if one cannot, the folder stays as it was. |
+| Model connections | everything outside the server's own `PUT` schema (allowlist: `name`, `baseUrl`, `api`, `authRequired`, `maxConcurrent`, `models` with their schema fields), so keys, proxy, status and unknown fields stay; a connection to this machine. A connection that has keys is never removed by a restore. A connection that moved on the primary keeps its address here while this server holds its key (moving it would erase the key): the page lists it. |
+| API keys | the voice keys (`voice_input`, `voice_realtime`); a key pinned to a local address; a key goes only to a connection at the same address as on the primary (`apiKeyOrigins`), so a same-named connection elsewhere gets none. |
+| Backups | hold only what sync may change; restore merges back like a pull. |
+
+The inspect view lists built-in rules with `source: "builtin"` and gives each local item its reason.
+
 **The primary decides the list.** The follower offers the keys it holds (names only); the primary answers with the
 keys both sides mirror — its own rows plus the follower's, minus what its `syncignore` excludes. A row then missing on
 one side means "deleted there" or "made here first": the two-way rules below decide which.
@@ -51,7 +69,7 @@ other; when both changed the same item, the primary's value wins. The follower k
   role is primary. The primary keeps its own secrets when it takes extension settings.
 - A primary older than 0.14.0 has no `push`: the follower then only pulls, as before.
 - Excluding an item forgets its history; re-included later, it starts by pulling.
-- **Per-PC values.** The working directory is taken only when that folder exists on the receiving PC (both ways); otherwise each server keeps its own, and the follower's page says so. Individual MCP servers (`mcp/<name>`) can be included or excluded per server without affecting the rest.
+- **Per-PC values.** The working directory stays on each server (built-in rule `settings/default_workdir`); re-included with `!settings/default_workdir`, it is taken only when that folder exists on the receiving PC (both ways), otherwise each server keeps its own and the follower's page says so. Individual MCP servers (`mcp/<name>`) can be included or excluded per server without affecting the rest.
 
 ## File-based sync rules (`syncignore` + `syncignore.ui`)
 
@@ -264,7 +282,9 @@ of the items that actually changed is saved to `extension-data/server-sync/backu
 
 - No-op polls create no backup.
 - At most 20 backups are kept per server (older ones are rotated out).
-- Credentials (API keys, tokens, secrets) are never written into backup files and stay intact on restore.
+- Credentials (API keys, tokens, secrets), MCP header/env values, this machine's own MCP servers and other
+  machine-bound values are never written into backup files and stay intact on restore. Restore merges into the current
+  state like a pull (older backups are projected the same way first); a skill added by a sync loses only its synced files.
 - Both pages show a **백업 복원 (N)** button in the action bar once backups exist. Opening it shows a dated backup
   selector, a live before/after diff table, and an option to pause sync (`paused: true`) upon approval so restored
   settings are not overwritten on the next sync.
