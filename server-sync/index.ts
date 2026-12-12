@@ -2364,7 +2364,10 @@ export default (pi: any) => {
 			};
 			return {
 				type: "stack", id: "status", gap: "small", children: [
-					{ type: "list", id: "followers", items: [self, ...flist.map((f, i) => {
+					// This machine stands in its own box above the followers: same row shape, read apart at a glance.
+					{ type: "list", id: "this-device", items: [self] },
+					{ type: "text", id: "followers-label", size: "small", tone: "neutral", text: { ko: `팔로워 ${flist.length}대`, en: `Followers ${flist.length}` } },
+					{ type: "list", id: "followers", items: flist.map((f, i) => {
 						const when = ago(f.lastAt);
 						const where = f.url ? `${hostOf(f.url)} · ` : "";
 						return {
@@ -2372,8 +2375,8 @@ export default (pi: any) => {
 							description: { ko: `${where}마지막 동기화 ${when.ko}`, en: `${where}last synced ${when.en}` },
 							...(followerSilent(f) ? { badge: { ko: "연락 없음", en: "Not checking in" } } : {}),
 						};
-					})] },
-					...(flist.length ? [] : [{ type: "text", id: "no-followers", size: "small", tone: "neutral", text: { ko: "연결된 팔로워가 없습니다. 기기 탭 → [연결 링크 복사]로 연결하세요.", en: "No followers yet. Connect via Devices → [Copy connection link]." } }]),
+					}),
+					emptyText: { ko: "연결된 팔로워가 없습니다. 기기 탭 → [연결 링크 복사]로 연결하세요.", en: "No followers yet. Connect via Devices → [Copy connection link]." } },
 					...(secretsOn ? [{ type: "alert", id: "secrets-on", tone: "warning", text: { ko: "비밀값 내보내기가 켜져 있습니다. 팔로워가 요청하면 모델 API 키와 확장 토큰을 건네줍니다.", en: "Sharing secrets is on. Followers that ask receive model API keys and extension tokens." } }] : []),
 					...(primaryActions.length ? [{ type: "stack", id: "actions", direction: "horizontal", gap: "small", children: primaryActions }] : []),
 					...rulesListNodes(rules, editingRules || confirming, ruleActions),
@@ -2415,7 +2418,10 @@ export default (pi: any) => {
 			description: { ko: [hostOf(url), ...facts.ko].join(" · "), en: [hostOf(url), ...facts.en].join(" · ") },
 			badge: stateLabel,
 		});
-		const children: unknown[] = [{ type: "list", id: "machines", items: machines }];
+		const children: unknown[] = [
+			{ type: "list", id: "this-device", items: machines.slice(0, 1) },
+			...(machines.length > 1 ? [{ type: "list", id: "machines", items: machines.slice(1) }] : []),
+		];
 		if (!token) {
 			children.push({ type: "text", id: "how", size: "small", tone: "neutral", text: { ko: "기준 서버의 기기 탭 → [연결 링크 복사]로 받은 링크를 아래 ‘연결 링크’에 붙여넣고 저장하세요.", en: "Paste the link from the primary's Devices tab → [Copy connection link] into ‘Connection link’ below, then save." } });
 		} else {
