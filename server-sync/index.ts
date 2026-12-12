@@ -2087,27 +2087,9 @@ export default (pi: any) => {
 			: head;
 	};
 
-	const categoryBreakdown = (items: readonly DiscoveredSyncItem[], synced: boolean): Text => {
-		const counts = new Map<string, number>();
-		for (const item of items) {
-			if (item.synced !== synced) continue;
-			const ns = item.path.includes("/") ? item.path.slice(0, item.path.indexOf("/")) : item.path;
-			counts.set(ns, (counts.get(ns) ?? 0) + 1);
-		}
-		const ko: string[] = [];
-		const en: string[] = [];
-		for (const meta of CATEGORY_META) {
-			const n = counts.get(meta.ns) ?? 0;
-			if (!n) continue;
-			if (meta.ns === "agents-md") { ko.push("AGENTS.md"); en.push("AGENTS.md"); }
-			else { ko.push(`${meta.label.ko} ${n}`); en.push(`${meta.label.en} ${n}`); }
-		}
-		return ko.length
-			? { ko: ko.join(" · "), en: en.join(" · ") }
-			: synced
-				? { ko: "동기화할 항목 없음", en: "No items to sync" }
-				: { ko: "제외된 항목 없음", en: "Nothing excluded" };
-	};
+	/** At most `limit` rows, then one row saying how many more there are (a list must not drop items silently). */
+	const capRows = <T>(rows: T[], limit: number, more: (n: number) => T): T[] =>
+		rows.length > limit ? [...rows.slice(0, limit), more(rows.length - limit)] : rows;
 
 	/** Build compact, human-readable per-category summary rows for a RulesInspection. */
 	const categoryListItems = (items: readonly DiscoveredSyncItem[], prefix: string): unknown[] => {
@@ -2124,37 +2106,16 @@ export default (pi: any) => {
 			if (!list?.length) continue;
 			const synced = list.filter((i) => i.synced);
 			const excluded = list.filter((i) => !i.synced);
-			let badge: Text;
-			let description: Text;
-			if (meta.ns === "agents-md") {
-				const on = synced.length > 0;
-				badge = on ? { ko: "동기화", en: "Synced" } : { ko: "제외", en: "Excluded" };
-				description = on
+			// One shape for every row: the badge counts what syncs, the text names what does not (or, when nothing is
+			// left out, what syncs), so the eye reads the same column the same way down the list.
+			const badge = `${synced.length} / ${list.length}`;
+			const description: Text = excluded.length
+				? { ko: `제외: ${summarizeNames(excluded, "ko", 3)}`, en: `Excluded: ${summarizeNames(excluded, "en", 3)}` }
+				: meta.ns === "agents-md"
 					? { ko: "~/.agents/AGENTS.md", en: "~/.agents/AGENTS.md" }
-					: { ko: `규칙: ${excluded[0]?.matchedBy ?? "agents-md"}`, en: `Rule: ${excluded[0]?.matchedBy ?? "agents-md"}` };
-			} else if (excluded.length === 0) {
-				badge = { ko: `전체 동기화 (${synced.length})`, en: `All synced (${synced.length})` };
-				description = meta.ns === "settings"
-					? { ko: "기본 모델·작업 디렉터리·도구·대화 보관 등 전체", en: "Models, workdir, tools, compaction, retention" }
-					: { ko: summarizeNames(synced, "ko", 5), en: summarizeNames(synced, "en", 5) };
-			} else if (synced.length === 0) {
-				badge = { ko: `전체 제외 (${excluded.length})`, en: `All excluded (${excluded.length})` };
-				description = {
-					ko: `제외: ${summarizeNames(excluded, "ko", 4)}`,
-					en: `Excluded: ${summarizeNames(excluded, "en", 4)}`,
-				};
-			} else {
-				badge = { ko: `${synced.length} / ${list.length} 동기화`, en: `${synced.length} / ${list.length} synced` };
-				description = meta.ns === "settings"
-					? {
-						ko: `제외: ${summarizeNames(excluded, "ko", 3)} (나머지 ${synced.length}개 동기화)`,
-						en: `Excluded: ${summarizeNames(excluded, "en", 3)} (${synced.length} others synced)`,
-					}
-					: {
-						ko: `동기화: ${summarizeNames(synced, "ko", 3)} · 제외: ${summarizeNames(excluded, "ko", 3)}`,
-						en: `Sync: ${summarizeNames(synced, "en", 3)} · Excluded: ${summarizeNames(excluded, "en", 3)}`,
-					};
-			}
+					: meta.ns === "settings"
+						? { ko: "기본 모델·작업 디렉터리·도구·대화 보관 등", en: "Models, workdir, tools, compaction, retention" }
+						: { ko: summarizeNames(synced, "ko", 4), en: summarizeNames(synced, "en", 4) };
 			out.push({ id: `${prefix}-${meta.ns}`, title: meta.label, description, badge });
 		}
 		return out;
@@ -2169,8 +2130,10 @@ export default (pi: any) => {
 					? { ko: "기본 제외", en: "Built-in" }
 					: null;
 
-	const rulesListNodes = (rules: readonly SyncRule[], hidden: boolean): unknown[] => {
-		if (hidden) return [];
+	/** The rules section: what syncs, what is left out and the rules behind it, with its own buttons at the foot. */
+	const rulesListNodes = (rules: readonly SyncRule[], hidden: boolean, actions: readonly unknown[]): unknown[] => {
+		const foot = actions.length ? [{ type: "stack", id: "rules-actions-bar", direction: "horizontal", gap: "small", children: actions }] : [];
+		if (hidden) return foot;
 		const serverParsed = parseSyncRules(readServerRulesText());
 		const clientParsed = parseSyncRules(readClientRulesText());
 		const formatRuleBlock = (list: readonly SyncRule[], empty: Text, id: string) => {
@@ -2206,43 +2169,28 @@ export default (pi: any) => {
 				{ type: "text", id: "rules-list-title", size: "small", tone: "neutral", text: title },
 				serverRawNode,
 				...(clientParsed.rules.length ? [clientRawNode] : []),
+				...foot,
 			];
 		}
-		const total = live.items.length;
 		const excluded = live.items.filter((i) => !i.synced);
 		const synced = live.items.filter((i) => i.synced);
 		const catItems = categoryListItems(live.items, "cat");
-		const excludedHint: Text = excluded.length
-			? categoryBreakdown(live.items, false)
-			: {
-				ko: `서버 ${serverParsed.rules.length}개 · 클라이언트 ${clientParsed.rules.length}개 규칙`,
-				en: `Server ${serverParsed.rules.length} · Client ${clientParsed.rules.length} rules`,
-			};
+		const moreRow = (prefix: string) => (n: number) => ({ id: `${prefix}-more`, title: { ko: `외 ${n}개`, en: `+${n} more` } });
 		return [
 			{ type: "divider", id: "rules-sep" },
 			{
-				type: "grid", id: "sync-stats", columns: 2,
-				children: [
-					{
-						type: "stat", id: "stat-synced",
-						label: { ko: "현재 서버 동기화 대상", en: "Synced on this server" },
-						value: `${live.syncedCount} / ${total}`,
-						hint: categoryBreakdown(live.items, true),
-					},
-					{
-						type: "stat", id: "stat-excluded",
-						label: { ko: "규칙으로 제외됨", en: "Excluded by rules" },
-						value: { ko: `${live.ignoredCount}개`, en: String(live.ignoredCount) },
-						hint: excludedHint,
-					},
-				],
+				type: "text", id: "rules-title", size: "body",
+				text: {
+					ko: `동기화 항목 ${live.syncedCount} / ${live.items.length}`,
+					en: `Synced items ${live.syncedCount} / ${live.items.length}`,
+				},
 			},
 			{
 				type: "tabs", id: "rules-tabs",
 				items: [
 					{
 						id: "tab-summary",
-						label: { ko: "항목 요약", en: "Summary" },
+						label: { ko: "요약", en: "Summary" },
 						children: [{
 							type: "list", id: "rules-cat-list",
 							items: catItems,
@@ -2251,57 +2199,43 @@ export default (pi: any) => {
 					},
 					{
 						id: "tab-excluded",
-						label: { ko: `제외됨 (${excluded.length})`, en: `Excluded (${excluded.length})` },
+						label: { ko: `제외 ${excluded.length}`, en: `Excluded ${excluded.length}` },
 						children: [{
 							type: "list", id: "rules-excluded-list",
-							items: excluded.slice(0, 30).map((item, idx) => {
-								const src = ruleSourceLabel(item.source);
-								return {
-									id: `ex${idx}`,
-									title: item.path,
-									description: item.matchedBy
-										? {
-											ko: `${src ? `[${src.ko}] ` : ""}${item.matchedBy}`,
-											en: `${src ? `[${src.en}] ` : ""}${item.matchedBy}`,
-										}
-										: { ko: "기본 규칙으로 제외", en: "Excluded by default" },
-									badge: src ?? { ko: "제외", en: "Excluded" },
-								};
-							}),
+							// The badge names where the decision comes from; the text is the rule itself, once.
+							items: capRows(excluded.map((item, idx) => ({
+								id: `ex${idx}`,
+								title: item.path,
+								...(item.matchedBy ? { description: item.matchedBy } : {}),
+								badge: ruleSourceLabel(item.source) ?? { ko: "기본 제외", en: "Built-in" },
+							})), 50, moreRow("ex")),
 							emptyText: { ko: "제외된 항목이 없습니다. 모든 발견 항목이 동기화됩니다.", en: "No excluded items. All discovered items sync." },
 						}],
 					},
 					{
 						id: "tab-synced",
-						label: { ko: `동기화 (${synced.length})`, en: `Synced (${synced.length})` },
+						label: { ko: `동기화 ${synced.length}`, en: `Synced ${synced.length}` },
 						children: [{
 							type: "list", id: "rules-synced-list",
-							items: synced.slice(0, 30).map((item, idx) => {
-								const koName = itemShortName(item.path, "ko");
-								const enName = itemShortName(item.path, "en");
+							// The tab already says these sync: a row is badged only when a `!rule` brought it back.
+							items: capRows(synced.map((item, idx) => {
 								const src = ruleSourceLabel(item.source);
 								return {
 									id: `sy${idx}`,
 									title: item.path,
 									...(item.matchedBy
-										? {
-											description: {
-												ko: `${src ? `[${src.ko}] ` : ""}재포함: ${item.matchedBy}`,
-												en: `${src ? `[${src.en}] ` : ""}Included by: ${item.matchedBy}`,
-											},
-										}
+										? { description: item.matchedBy, badge: src ?? { ko: "재포함", en: "Re-included" } }
 										: item.path.startsWith("settings/")
-											? { description: { ko: koName, en: enName } }
+											? { description: { ko: itemShortName(item.path, "ko"), en: itemShortName(item.path, "en") } }
 											: {}),
-									badge: { ko: "동기화", en: "Synced" },
 								};
-							}),
+							}), 50, moreRow("sy")),
 							emptyText: { ko: "동기화되는 항목이 없습니다.", en: "No items are synced." },
 						}],
 					},
 					{
 						id: "tab-raw",
-						label: { ko: `규칙 파일 (${rules.length})`, en: `Rules (${rules.length})` },
+						label: { ko: `규칙 ${rules.length}`, en: `Rules ${rules.length}` },
 						children: [
 							{
 								type: "text", id: "rules-layer-note", size: "small", tone: "neutral",
@@ -2324,6 +2258,7 @@ export default (pi: any) => {
 					},
 				],
 			},
+			...foot,
 		];
 	};
 
@@ -2406,43 +2341,52 @@ export default (pi: any) => {
 		const restoreCard = restoreCardNodes(backups);
 		const rulesCard = rulesCardNodes();
 		const confirming = restoreCard.length > 0;
+		// Rules and backups act on what the section below shows: their buttons sit at its foot, not with the connection's.
+		const ruleActions = [...rulesButton(editingRules), ...backupButton(backups, confirming)];
 		const rules = activeRules();
 		const extEnabled = mayIncludeNamespace(rules, "extensions");
 		if (role() === "primary") {
 			const url = publicUrl();
 			const flist = followerList();
 			const secretsOn = settings().shareSecrets === true;
-			const primaryActions: unknown[] = [
-				...(isPaused() ? [{ type: "button", id: "resume-sync", variant: "primary", disabled: pulling || busy, label: { ko: "동기화 다시 시작", en: "Resume sync" } }] : []),
-				...rulesButton(editingRules),
-				...backupButton(backups, confirming),
-			];
-			const addrKo = url ? hostOf(url) : "로컬 전용";
-			const addrEn = url ? hostOf(url) : "loopback only";
-			const secKo = secretsOn ? "비밀값 허용됨" : "비밀값 꺼짐";
-			const secEn = secretsOn ? "secrets allowed" : "secrets off";
+			const primaryActions: unknown[] = isPaused()
+				? [{ type: "button", id: "resume-sync", variant: "primary", disabled: pulling || busy, label: { ko: "동기화 다시 시작", en: "Resume sync" } }]
+				: [];
+			// One list of machines: this one first, then each follower, every row the same shape (name, address and
+			// facts, a badge only for what needs a look). No summary badge or run-on status line above it.
+			// An app that draws a toned row (`list.tone`) shades a silent follower's row; an older one would refuse the
+			// whole page over the unknown field, so it only gets the badge and the words.
+			const rowTone = Array.isArray(pi.ui?.features) && pi.ui.features.includes("list.tone");
+			const self = {
+				id: "self", title: { ko: "이 기기", en: "This device" },
+				description: {
+					ko: [url ? hostOf(url) : "이 기기에서만 접속", secretsOn ? "API 키 공유 켜짐" : "API 키 공유 안 함"].join(" · "),
+					en: [url ? hostOf(url) : "this machine only", secretsOn ? "sharing API keys" : "API keys not shared"].join(" · "),
+				},
+				badge: isPaused() ? { ko: "일시 중지", en: "Paused" } : { ko: "기준 서버", en: "Primary" },
+			};
 			return {
 				type: "stack", id: "status", gap: "small", children: [
-					{
-						type: "text", id: isPaused() ? "paused-badge" : secretsOn ? "state" : "secrets-off", size: "small",
-						tone: isPaused() ? "warning" : "neutral",
-						text: isPaused()
-							? { ko: `● 기준 서버 · 일시 중지됨 · ${addrKo} · ${secKo}`, en: `● Primary · paused · ${addrEn} · ${secEn}` }
-							: { ko: `● 기준 서버 · ${addrKo} · 팔로워 ${flist.length}대 · ${secKo}`, en: `● Primary · ${addrEn} · ${flist.length} follower${flist.length === 1 ? "" : "s"} · ${secEn}` },
-					},
-					...(secretsOn ? [{ type: "alert", id: "secrets-on", tone: "warning", text: { ko: "비밀값 내보내기가 켜져 있습니다. 팔로워가 요청하면 모델 API 키와 확장 토큰을 건네줍니다.", en: "Sharing secrets is on. Followers that ask receive model API keys and extension tokens." } }] : []),
+					// This machine stands in its own box above the followers: same row shape, read apart at a glance.
+					{ type: "list", id: "this-device", items: [self] },
+					{ type: "text", id: "followers-label", size: "small", tone: "neutral", text: { ko: `팔로워 ${flist.length}대`, en: `Followers ${flist.length}` } },
 					{ type: "list", id: "followers", items: flist.map((f, i) => {
 						const when = ago(f.lastAt);
 						const where = f.url ? `${hostOf(f.url)} · ` : "";
+						const silent = followerSilent(f);
+						// A silent follower says so in its own row: the badge, and the line says what is likely wrong.
 						return {
 							id: `f${i}`, title: f.name,
-							description: { ko: `${where}마지막 동기화 ${when.ko}`, en: `${where}last synced ${when.en}` },
-							...(followerSilent(f) ? { badge: { ko: "동기화 멈춤", en: "Not syncing" } } : {}),
+							description: silent
+								? { ko: `${where}마지막 동기화 ${when.ko} · pipaya가 꺼졌거나 이 서버에 닿지 않음`, en: `${where}last synced ${when.en} · pipaya off or cannot reach this server` }
+								: { ko: `${where}마지막 동기화 ${when.ko}`, en: `${where}last synced ${when.en}` },
+							...(silent ? { badge: { ko: "연락 없음", en: "Not checking in" }, ...(rowTone ? { tone: "warning" } : {}) } : {}),
 						};
 					}),
 					emptyText: { ko: "연결된 팔로워가 없습니다. 기기 탭 → [연결 링크 복사]로 연결하세요.", en: "No followers yet. Connect via Devices → [Copy connection link]." } },
+					...(secretsOn ? [{ type: "alert", id: "secrets-on", tone: "warning", text: { ko: "비밀값 내보내기가 켜져 있습니다. 팔로워가 요청하면 모델 API 키와 확장 토큰을 건네줍니다.", en: "Sharing secrets is on. Followers that ask receive model API keys and extension tokens." } }] : []),
 					...(primaryActions.length ? [{ type: "stack", id: "actions", direction: "horizontal", gap: "small", children: primaryActions }] : []),
-					...rulesListNodes(rules, editingRules || confirming),
+					...rulesListNodes(rules, editingRules || confirming, ruleActions),
 					...rulesCard,
 					...restoreCard,
 				],
@@ -2451,12 +2395,6 @@ export default (pi: any) => {
 		const { url, token } = cfg();
 		const pasted = String(settings().shareCode ?? "").trim();
 		const waiting = !token && !!pasted && !lastError;
-		const stateTone = !url && !pairingLink(pasted) && !token ? "neutral"
-			: lastError ? "danger"
-			: isPaused() ? "warning"
-			: waiting || (token && lastSyncAt === null) ? "neutral"
-			: token ? "success" : "neutral";
-		const stateDot = stateTone === "danger" ? "✕" : stateTone === "neutral" ? "○" : "●";
 		const stateLabel: Text = !url && !pairingLink(pasted) && !token
 			? { ko: "연결 안 됨", en: "Not connected" }
 			: lastError ? { ko: "연결 실패", en: "Failed" }
@@ -2465,30 +2403,34 @@ export default (pi: any) => {
 			: token ? { ko: "연결됨", en: "Connected" }
 			: { ko: "연결 안 됨", en: "Not connected" };
 		const next = timer && nextPullAt > Date.now() ? until(nextPullAt) : null;
-		const headPartsKo = [`${stateDot} ${stateLabel.ko}`];
-		const headPartsEn = [`${stateDot} ${stateLabel.en}`];
-		if (token && url) {
-			headPartsKo.push(hostOf(url));
-			headPartsEn.push(hostOf(url));
-		}
+		// The same list as the primary's page: this machine, then the server it follows with the connection's state.
+		const facts = { ko: [] as string[], en: [] as string[] };
 		if (token && !isPaused() && !lastError) {
-			if (pulling || busy) { headPartsKo.push("동기화 중…"); headPartsEn.push("syncing…"); }
-			else if (next) { headPartsKo.push(`다음 ${next.ko}`); headPartsEn.push(`next ${next.en}`); }
+			if (pulling || busy) { facts.ko.push("동기화 중…"); facts.en.push("syncing…"); }
+			else if (next) { facts.ko.push(`다음 ${next.ko}`); facts.en.push(`next ${next.en}`); }
 		}
 		if (lastSyncAt !== null) {
-			if (lastError) { headPartsKo.push(`마지막 성공 ${ago(lastSyncAt).ko}`); headPartsEn.push(`last ok ${ago(lastSyncAt).en}`); }
-			else { headPartsKo.push(`${ago(lastSyncAt).ko} 확인`); headPartsEn.push(`checked ${ago(lastSyncAt).en}`); }
+			if (lastError) { facts.ko.push(`마지막 성공 ${ago(lastSyncAt).ko}`); facts.en.push(`last ok ${ago(lastSyncAt).en}`); }
+			else { facts.ko.push(`${ago(lastSyncAt).ko} 확인`); facts.en.push(`checked ${ago(lastSyncAt).en}`); }
 		}
+		const pullsSecrets = settings().syncSecrets === true;
+		const linked = !!url && (!!token || !!pairingLink(pasted));
+		const machines: unknown[] = [{
+			id: "self", title: { ko: "이 기기", en: "This device" },
+			description: pullsSecrets ? { ko: "API 키도 가져옴", en: "Pulls API keys too" } : { ko: "API 키는 가져오지 않음", en: "API keys not pulled" },
+			badge: linked ? { ko: "팔로워", en: "Follower" } : stateLabel,
+		}];
+		if (linked) machines.push({
+			id: "primary", title: { ko: "기준 서버", en: "Primary" },
+			description: { ko: [hostOf(url), ...facts.ko].join(" · "), en: [hostOf(url), ...facts.en].join(" · ") },
+			badge: stateLabel,
+		});
 		const children: unknown[] = [
-			{
-				type: "text", id: isPaused() ? "paused-badge" : "state", size: "small", tone: stateTone,
-				text: { ko: headPartsKo.join(" · "), en: headPartsEn.join(" · ") },
-			},
+			{ type: "list", id: "this-device", items: machines.slice(0, 1) },
+			...(machines.length > 1 ? [{ type: "list", id: "machines", items: machines.slice(1) }] : []),
 		];
 		if (!token) {
 			children.push({ type: "text", id: "how", size: "small", tone: "neutral", text: { ko: "기준 서버의 기기 탭 → [연결 링크 복사]로 받은 링크를 아래 ‘연결 링크’에 붙여넣고 저장하세요.", en: "Paste the link from the primary's Devices tab → [Copy connection link] into ‘Connection link’ below, then save." } });
-			const offActions = [...rulesButton(editingRules), ...backupButton(backups, confirming)];
-			if (offActions.length) children.push({ type: "stack", id: "actions", direction: "horizontal", gap: "small", children: offActions });
 		} else {
 			if (lastApplied.length) {
 				children.push({
@@ -2503,12 +2445,10 @@ export default (pi: any) => {
 				isPaused()
 					? { type: "button", id: "resume-sync", variant: "primary", disabled: pulling || busy, label: { ko: "동기화 다시 시작", en: "Resume sync" } }
 					: { type: "button", id: "sync", variant: "primary", disabled: pulling || busy, label: pulling ? { ko: "동기화 중…", en: "Syncing…" } : { ko: "지금 동기화", en: "Sync now" } },
-				...rulesButton(editingRules),
-				...backupButton(backups, confirming),
 				{ type: "button", id: "disconnect", variant: "secondary", disabled: pulling, label: { ko: "연결 해제", en: "Disconnect" } },
 			] });
 		}
-		children.push(...rulesListNodes(rules, editingRules || confirming));
+		children.push(...rulesListNodes(rules, editingRules || confirming, ruleActions));
 		children.push(...rulesCard);
 		children.push(...restoreCard);
 		if (lastError) children.push({ type: "alert", id: "error", tone: "danger", title: errorTitle(lastError), text: lastError });

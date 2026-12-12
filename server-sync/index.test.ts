@@ -353,7 +353,7 @@ describe("the primary's page says whether secrets can leave", () => {
 			});
 			return panels.at(-1)!;
 		};
-		expect(page({})).toContain("secrets-off");
+		expect(page({})).toContain("API 키 공유 안 함");
 		expect(page({})).not.toContain("secrets-on");
 		expect(page({ shareSecrets: true })).toContain("secrets-on");
 		expect(page({ shareSecrets: true })).toContain("모델 API 키");
@@ -361,19 +361,23 @@ describe("the primary's page says whether secrets can leave", () => {
 });
 
 describe("the primary's page lists its followers", () => {
-	const primaryPage = (dataDir: string) => {
+	const primaryPage = (dataDir: string, features?: string[]) => {
 		const panels: string[] = [];
 		const methods = new Map<string, (p?: unknown) => unknown>();
 		const hooks: (() => void)[] = [];
 		factory({
 			dataDir,
 			settings: { get: () => ({ role: "primary" }), set: () => ({}), onChange: () => () => {} },
-			ui: { setPanel: (n: unknown) => void panels.push(JSON.stringify(n)), onEvent: () => {} },
+			ui: { setPanel: (n: unknown) => void panels.push(JSON.stringify(n)), onEvent: () => {}, ...(features ? { features } : {}) },
 			log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => void methods.set(n, f), emit: () => {},
 			on: (ev: string, fn: () => void) => { if (ev === "extension_unload") hooks.push(fn); },
 		});
-		const list = () => (JSON.parse(panels.at(-1)!).children as any[]).find((c) => c.id === "followers");
-		return { methods, list, unload: () => hooks.forEach((f) => f()) };
+		// This machine ("이 기기") has its own box above the followers' list.
+		const list = () => {
+			const kids = JSON.parse(panels.at(-1)!).children as any[];
+			return { ...kids.find((c) => c.id === "followers"), self: kids.find((c) => c.id === "this-device").items[0] };
+		};
+		return { methods, list, panels: () => JSON.parse(panels.at(-1)!).children as any[], unload: () => hooks.forEach((f) => f()) };
 	};
 	const id = (n: number) => String(n).repeat(32);
 
@@ -382,6 +386,7 @@ describe("the primary's page lists its followers", () => {
 		const data = mkdtempSync(join(dir, "followers-"));
 		const p = primaryPage(data);
 		expect(p.list().items).toEqual([]);
+		expect(p.list().self).toMatchObject({ id: "self", title: { ko: "이 기기" }, badge: { ko: "기준 서버" } });
 		expect(p.list().emptyText.ko).toContain("연결된 팔로워가 없습니다");
 		await p.methods.get("snapshot")!({ from: { id: id(1), name: "노트북", url: "http://100.64.0.9:8787", interval: 60 } });
 		await Bun.sleep(5);
@@ -392,6 +397,23 @@ describe("the primary's page lists its followers", () => {
 		expect(items[0].description.en).toBe("100.64.0.8:8787 · last synced just now");
 		expect(items[0].badge).toBeUndefined();
 		p.unload();
+		// a follower silent for over three intervals gets a badge and a warning box naming it
+		const file = join(data, "followers.json");
+		const stored = JSON.parse(require("node:fs").readFileSync(file, "utf8"));
+		const rows = Array.isArray(stored) ? stored : stored.followers;
+		for (const f of rows) if (f.name === "노트북") f.lastAt = Date.now() - 3_600_000;
+		writeFileSync(file, JSON.stringify(stored));
+		// the row itself says it: badge and words; tinted only on an app that draws a toned row
+		const quiet = primaryPage(data);
+		const row = quiet.list().items.find((i: any) => i.title === "노트북");
+		expect(row.badge.ko).toBe("연락 없음");
+		expect(row.description.ko).toContain("닿지 않음");
+		expect(row.tone).toBeUndefined();
+		quiet.unload();
+		const toned = primaryPage(data, ["list.tone"]);
+		expect(toned.list().items.find((i: any) => i.title === "노트북").tone).toBe("warning");
+		expect(toned.list().items.find((i: any) => i.title === "집 데스크톱").tone).toBeUndefined();
+		toned.unload();
 		// a restart keeps the list
 		const again = primaryPage(data);
 		expect(again.list().items.length).toBe(2);
