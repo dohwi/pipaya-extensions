@@ -353,7 +353,7 @@ describe("the primary's page says whether secrets can leave", () => {
 			});
 			return panels.at(-1)!;
 		};
-		expect(page({})).toContain("secrets-off");
+		expect(page({})).toContain("API 키 공유 안 함");
 		expect(page({})).not.toContain("secrets-on");
 		expect(page({ shareSecrets: true })).toContain("secrets-on");
 		expect(page({ shareSecrets: true })).toContain("모델 API 키");
@@ -372,8 +372,12 @@ describe("the primary's page lists its followers", () => {
 			log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => void methods.set(n, f), emit: () => {},
 			on: (ev: string, fn: () => void) => { if (ev === "extension_unload") hooks.push(fn); },
 		});
-		const list = () => (JSON.parse(panels.at(-1)!).children as any[]).find((c) => c.id === "followers");
-		return { methods, list, unload: () => hooks.forEach((f) => f()) };
+		// The list starts with this machine ("이 기기"); the followers follow it.
+		const list = () => {
+			const node = (JSON.parse(panels.at(-1)!).children as any[]).find((c) => c.id === "followers");
+			return { ...node, self: node.items[0], items: node.items.slice(1) };
+		};
+		return { methods, list, panels: () => JSON.parse(panels.at(-1)!).children as any[], unload: () => hooks.forEach((f) => f()) };
 	};
 	const id = (n: number) => String(n).repeat(32);
 
@@ -382,7 +386,8 @@ describe("the primary's page lists its followers", () => {
 		const data = mkdtempSync(join(dir, "followers-"));
 		const p = primaryPage(data);
 		expect(p.list().items).toEqual([]);
-		expect(p.list().emptyText.ko).toContain("연결된 팔로워가 없습니다");
+		expect(p.list().self).toMatchObject({ id: "self", title: { ko: "이 기기" }, badge: { ko: "기준 서버" } });
+		expect(p.panels().find((c: any) => c.id === "no-followers").text.ko).toContain("연결된 팔로워가 없습니다");
 		await p.methods.get("snapshot")!({ from: { id: id(1), name: "노트북", url: "http://100.64.0.9:8787", interval: 60 } });
 		await Bun.sleep(5);
 		await p.methods.get("snapshot")!({ from: { id: id(2), name: "집 데스크톱", url: "http://100.64.0.8:8787", interval: 60 } });

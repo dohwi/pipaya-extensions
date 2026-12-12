@@ -976,6 +976,6 @@ describe("automatic pre-change backups and restore", () => {
 		await as(F, () => onEvent({ type: "action", id: "restore-approve" }));
 		expect(row(F.db, "default_model")).toEqual({ provider: "openai", model: "gpt-4o" });
 		expect(settings.paused).toBe(true);
-		expect(JSON.stringify(panels.at(-1))).toContain("paused-badge");
+		expect(JSON.stringify(panels.at(-1))).toContain("일시 중지됨");
 	});
 });

@@ -2352,26 +2352,19 @@ export default (pi: any) => {
 			const primaryActions: unknown[] = isPaused()
 				? [{ type: "button", id: "resume-sync", variant: "primary", disabled: pulling || busy, label: { ko: "동기화 다시 시작", en: "Resume sync" } }]
 				: [];
-			// The app lifts a first `badge` onto the "현재 상태" heading (an older app shows it as the first line): the badge
-			// carries the state, one muted line under it the facts. No dot glyphs, no run-on sentence.
-			const silent = flist.filter((f) => followerSilent(f)).length;
-			const state: { tone: string; text: Text } = isPaused()
-				? { tone: "warning", text: { ko: "일시 중지", en: "Paused" } }
-				: !flist.length
-					? { tone: "neutral", text: { ko: "팔로워 없음", en: "No followers" } }
-					: silent
-						? { tone: "warning", text: { ko: `${silent}대 연락 없음`, en: `${silent} not checking in` } }
-						: { tone: "success", text: { ko: "정상", en: "Healthy" } };
-			const facts: Text = {
-				ko: ["기준 서버", url ? hostOf(url) : "이 기기에서만 접속", secretsOn ? "API 키 공유 켜짐" : "API 키 공유 안 함"].join(" · "),
-				en: ["Primary", url ? hostOf(url) : "this machine only", secretsOn ? "sharing API keys" : "API keys not shared"].join(" · "),
+			// One list of machines: this one first, then each follower, every row the same shape (name, address and
+			// facts, a badge only for what needs a look). No summary badge or run-on status line above it.
+			const self = {
+				id: "self", title: { ko: "이 기기", en: "This device" },
+				description: {
+					ko: [url ? hostOf(url) : "이 기기에서만 접속", secretsOn ? "API 키 공유 켜짐" : "API 키 공유 안 함"].join(" · "),
+					en: [url ? hostOf(url) : "this machine only", secretsOn ? "sharing API keys" : "API keys not shared"].join(" · "),
+				},
+				badge: isPaused() ? { ko: "일시 중지", en: "Paused" } : { ko: "기준 서버", en: "Primary" },
 			};
 			return {
 				type: "stack", id: "status", gap: "small", children: [
-					{ type: "badge", id: isPaused() ? "paused-badge" : "state", tone: state.tone, text: state.text },
-					{ type: "text", id: secretsOn ? "facts" : "secrets-off", size: "small", tone: "neutral", text: facts },
-					...(secretsOn ? [{ type: "alert", id: "secrets-on", tone: "warning", text: { ko: "비밀값 내보내기가 켜져 있습니다. 팔로워가 요청하면 모델 API 키와 확장 토큰을 건네줍니다.", en: "Sharing secrets is on. Followers that ask receive model API keys and extension tokens." } }] : []),
-					{ type: "list", id: "followers", items: flist.map((f, i) => {
+					{ type: "list", id: "followers", items: [self, ...flist.map((f, i) => {
 						const when = ago(f.lastAt);
 						const where = f.url ? `${hostOf(f.url)} · ` : "";
 						return {
@@ -2379,8 +2372,9 @@ export default (pi: any) => {
 							description: { ko: `${where}마지막 동기화 ${when.ko}`, en: `${where}last synced ${when.en}` },
 							...(followerSilent(f) ? { badge: { ko: "연락 없음", en: "Not checking in" } } : {}),
 						};
-					}),
-					emptyText: { ko: "연결된 팔로워가 없습니다. 기기 탭 → [연결 링크 복사]로 연결하세요.", en: "No followers yet. Connect via Devices → [Copy connection link]." } },
+					})] },
+					...(flist.length ? [] : [{ type: "text", id: "no-followers", size: "small", tone: "neutral", text: { ko: "연결된 팔로워가 없습니다. 기기 탭 → [연결 링크 복사]로 연결하세요.", en: "No followers yet. Connect via Devices → [Copy connection link]." } }]),
+					...(secretsOn ? [{ type: "alert", id: "secrets-on", tone: "warning", text: { ko: "비밀값 내보내기가 켜져 있습니다. 팔로워가 요청하면 모델 API 키와 확장 토큰을 건네줍니다.", en: "Sharing secrets is on. Followers that ask receive model API keys and extension tokens." } }] : []),
 					...(primaryActions.length ? [{ type: "stack", id: "actions", direction: "horizontal", gap: "small", children: primaryActions }] : []),
 					...rulesListNodes(rules, editingRules || confirming, ruleActions),
 					...rulesCard,
@@ -2391,11 +2385,6 @@ export default (pi: any) => {
 		const { url, token } = cfg();
 		const pasted = String(settings().shareCode ?? "").trim();
 		const waiting = !token && !!pasted && !lastError;
-		const stateTone = !url && !pairingLink(pasted) && !token ? "neutral"
-			: lastError ? "danger"
-			: isPaused() ? "warning"
-			: waiting || (token && lastSyncAt === null) ? "neutral"
-			: token ? "success" : "neutral";
 		const stateLabel: Text = !url && !pairingLink(pasted) && !token
 			? { ko: "연결 안 됨", en: "Not connected" }
 			: lastError ? { ko: "연결 실패", en: "Failed" }
@@ -2404,25 +2393,29 @@ export default (pi: any) => {
 			: token ? { ko: "연결됨", en: "Connected" }
 			: { ko: "연결 안 됨", en: "Not connected" };
 		const next = timer && nextPullAt > Date.now() ? until(nextPullAt) : null;
-		const headPartsKo = ["팔로워"];
-		const headPartsEn = ["Follower"];
-		if (token && url) {
-			headPartsKo.push(`기준 서버 ${hostOf(url)}`);
-			headPartsEn.push(`primary ${hostOf(url)}`);
-		}
+		// The same list as the primary's page: this machine, then the server it follows with the connection's state.
+		const facts = { ko: [] as string[], en: [] as string[] };
 		if (token && !isPaused() && !lastError) {
-			if (pulling || busy) { headPartsKo.push("동기화 중…"); headPartsEn.push("syncing…"); }
-			else if (next) { headPartsKo.push(`다음 ${next.ko}`); headPartsEn.push(`next ${next.en}`); }
+			if (pulling || busy) { facts.ko.push("동기화 중…"); facts.en.push("syncing…"); }
+			else if (next) { facts.ko.push(`다음 ${next.ko}`); facts.en.push(`next ${next.en}`); }
 		}
 		if (lastSyncAt !== null) {
-			if (lastError) { headPartsKo.push(`마지막 성공 ${ago(lastSyncAt).ko}`); headPartsEn.push(`last ok ${ago(lastSyncAt).en}`); }
-			else { headPartsKo.push(`${ago(lastSyncAt).ko} 확인`); headPartsEn.push(`checked ${ago(lastSyncAt).en}`); }
+			if (lastError) { facts.ko.push(`마지막 성공 ${ago(lastSyncAt).ko}`); facts.en.push(`last ok ${ago(lastSyncAt).en}`); }
+			else { facts.ko.push(`${ago(lastSyncAt).ko} 확인`); facts.en.push(`checked ${ago(lastSyncAt).en}`); }
 		}
-		// Like the primary's: the state badge first (the app puts it on the heading), then one muted line of facts.
-		const children: unknown[] = [
-			{ type: "badge", id: isPaused() ? "paused-badge" : "state", tone: stateTone, text: stateLabel },
-			{ type: "text", id: "facts", size: "small", tone: "neutral", text: { ko: headPartsKo.join(" · "), en: headPartsEn.join(" · ") } },
-		];
+		const pullsSecrets = settings().syncSecrets === true;
+		const linked = !!url && (!!token || !!pairingLink(pasted));
+		const machines: unknown[] = [{
+			id: "self", title: { ko: "이 기기", en: "This device" },
+			description: pullsSecrets ? { ko: "API 키도 가져옴", en: "Pulls API keys too" } : { ko: "API 키는 가져오지 않음", en: "API keys not pulled" },
+			badge: linked ? { ko: "팔로워", en: "Follower" } : stateLabel,
+		}];
+		if (linked) machines.push({
+			id: "primary", title: { ko: "기준 서버", en: "Primary" },
+			description: { ko: [hostOf(url), ...facts.ko].join(" · "), en: [hostOf(url), ...facts.en].join(" · ") },
+			badge: stateLabel,
+		});
+		const children: unknown[] = [{ type: "list", id: "machines", items: machines }];
 		if (!token) {
 			children.push({ type: "text", id: "how", size: "small", tone: "neutral", text: { ko: "기준 서버의 기기 탭 → [연결 링크 복사]로 받은 링크를 아래 ‘연결 링크’에 붙여넣고 저장하세요.", en: "Paste the link from the primary's Devices tab → [Copy connection link] into ‘Connection link’ below, then save." } });
 		} else {
