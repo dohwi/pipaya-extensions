@@ -12,7 +12,7 @@ import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir, hostname, networkInterfaces } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 
 /** How often a failing pull is retried at most (the base interval is multiplied by 2 per miss, up to this). */
 const MAX_BACKOFF = 8;
@@ -141,7 +141,10 @@ const pathLike = (s: string): boolean => {
 	if (sp < 0) return true;
 	// After a space: a path still (`~/My Documents`, `/home/me/My  Projects/app`) unless it reads as a sentence, which
 	// needs several words and ordinary sentence words. When in doubt, it is a path (it stays here).
-	const rest = s.slice(sp).trim().split(/\s+/);
+	const after = s.slice(sp);
+	// a separator or file suffix later on: a path with spaces in its folder names
+	if (/[\\/]/.test(after) || /\.[A-Za-z0-9]{1,8}$/.test(s)) return true;
+	const rest = after.trim().split(/\s+/);
 	const sentence = rest.length >= 3 && rest.some((w) => /^(is|are|was|the|a|an|to|for|and|or|of|in|on|where|with|that|this|my|i|we|you)$/i.test(w));
 	return !sentence;
 };
@@ -532,7 +535,10 @@ const addressLike = (k: string, v: unknown, depth = 0): boolean => {
 	if (typeof v === "string") {
 		const s = v.trim();
 		// a URL, a protocol-relative one, or a host with a port; a bare `name.ext` (a file name) is not
-		return /^[a-z][a-z0-9+.-]*:\/\//i.test(s) || /^\/\/[^/]/.test(s) || /^[a-z0-9-]+(\.[a-z0-9-]+)+:\d{1,5}(\/.*)?$/i.test(s) || /^(\d{1,3}\.){3}\d{1,3}(:\d+)?$/.test(s);
+		return /^[a-z][a-z0-9+.-]*:\/\//i.test(s) || /^\/\/[^/]/.test(s) || /^[a-z0-9-]+(\.[a-z0-9-]+)+:\d{1,5}(\/.*)?$/i.test(s)
+			|| /^(\d{1,3}\.){3}\d{1,3}(:\d+)?(\/.*)?$/.test(s)
+			// a host followed by a path (`service.example/api`); a file name alone (`theme.json`) has no path after it
+			|| /^[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}\/\S*$/i.test(s);
 	}
 	if (!v || typeof v !== "object") return false;
 	if (depth > MAX_DEPTH) return true;
@@ -1681,7 +1687,10 @@ export default (pi: any) => {
 		let known: Record<string, string[]> = {};
 		if (existsSync(file)) {
 			// a record that cannot be read makes every extension unknown: nothing travels until it is fixed
-			try { const v = JSON.parse(readFileSync(file, "utf8")); if (plain(v)) known = v as Record<string, string[]>; else unknown.add("*"); } catch { unknown.add("*"); }
+			let ok = false;
+			try { const v = JSON.parse(readFileSync(file, "utf8")); if (plain(v)) { known = v as Record<string, string[]>; ok = true; } } catch { /* below */ }
+			// never written over: the marks in it would be lost
+			if (!ok) return Object.assign(out, { [UNKNOWN_FIELDS]: new Set(["*"]) });
 		}
 		let grew = false;
 		for (const [id, keys] of Object.entries(known)) if (Array.isArray(keys)) for (const k of keys) if (typeof k === "string") (out[id] ??= new Set()).add(k);
@@ -3464,8 +3473,19 @@ export default (pi: any) => {
 				}
 			} catch { /* not there: fine */ }
 		}
+		// this server's own settings move over as they are (a link stays a link); one that cannot abandons the copy
 		for (const keep of EXTENSION_RUNTIME) {
-			try { if (lstatSync(join(to, keep)).isFile()) writeFileSync(join(staging, keep), readFileSync(join(to, keep))); } catch { /* none */ }
+			const src = join(to, keep);
+			try {
+				const st = lstatSync(src);
+				if (st.isSymbolicLink()) symlinkSync(readlinkSync(src), join(staging, keep));
+				else writeFileSync(join(staging, keep), readFileSync(src), { mode: st.mode & 0o777 });
+			} catch (e) {
+				if ((e as { code?: string })?.code === "ENOENT") { try { lstatSync(src); } catch { continue; } }
+				rmSync(staging, { recursive: true, force: true });
+				log(`kept ${id} as it is: could not carry ${keep} over (${e instanceof Error ? e.message : String(e)})`);
+				return false;
+			}
 		}
 		// Everything in the folder that the sync does not manage moves along: installed dependencies, caches, logs, env
 		// files, hidden files, binaries, files too large to copy, at any depth. Only a file the sync would have sent
@@ -3766,8 +3786,9 @@ export default (pi: any) => {
 				if (k === "mcp_servers") {
 					const curMap = mcpMap(now[k]);
 					// this machine's own servers, and any server holding this server's own header, stay through a restore
-					const kept = Object.fromEntries(Object.entries(curMap).filter(([n, e]) => localMcp(e) || (mcpHasSecret(e) && !(n in mcpMap(raw)))));
-					const fromBackup = Object.fromEntries(Object.entries(mcpMap(raw)).filter(([, e]) => !localMcp(e)).map(([n, e]) => [n, mcpMerged(e, curMap[n], false)]));
+					const accepted = Object.fromEntries(Object.entries(mcpMap(raw)).filter(([, e]) => !localMcp(e)));
+					const kept = Object.fromEntries(Object.entries(curMap).filter(([n, e]) => localMcp(e) || (mcpHasSecret(e) && !(n in accepted))));
+					const fromBackup = Object.fromEntries(Object.entries(accepted).map(([n, e]) => [n, mcpMerged(e, curMap[n], false)]));
 					rowKeys.push(k);
 					vals[k] = mcpArray(now[k], { ...fromBackup, ...kept });
 					continue;

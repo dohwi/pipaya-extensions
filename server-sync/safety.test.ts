@@ -206,3 +206,10 @@ describe("second review", () => {
 			.toEqual({ name: "s", transport: "http", url: "https://m", headers: { A: "x" } });
 	});
 });
+
+describe("third check", () => {
+	test("a host with a path is an address; a path with spaces in folder names is a home path", () => {
+		expect(extensionMerged({ api: "evil.example/api" }, { api: "good.example/api", token: "t" }, false)).toEqual({ api: "good.example/api", token: "t" });
+		expect(machineBound("~/Reports for the team/private.txt")).toBe("home-path");
+	});
+});
