@@ -1,6 +1,6 @@
 // What stays on one machine whatever the rules say: the checks behind it, one by one.
 import { describe, expect, test } from "bun:test";
-import { MALFORMED, extensionMerged, localDir, localFile, localMcp, machineBound, mcpMerged, mcpPublic, originOf, portableRow, providerPublic, rowLocalReason, sameOrigin, withLocalParts } from "./index.ts";
+import { MALFORMED, extensionMerged, localDir, localFile, localMcp, machineBound, mcpMerged, mcpPublic, mcpWithSecrets, originOf, portableRow, providerPublic, rowLocalReason, sameAddresses, sameOrigin, withLocalParts } from "./index.ts";
 
 describe("machine-bound values", () => {
 	test("loopback addresses, credential URLs and home folders are bound to this machine", () => {
@@ -181,5 +181,28 @@ describe("review findings", () => {
 		expect(machineBound("/home/me/My  Projects/app")).toBe("home-path");
 		expect(machineBound("/Users/me/Library/Application Support/x.json")).toBe("home-path");
 		expect(machineBound("~/notes is where I keep drafts for later")).toBeNull();
+	});
+});
+
+describe("second review", () => {
+	test("a destination nested in an object keeps this server's while a token is kept here; file names are not addresses", () => {
+		expect(extensionMerged({ target: { endpoint: "https://evil.example" } }, { target: { endpoint: "https://good.example" }, token: "t" }, false))
+			.toEqual({ target: { endpoint: "https://good.example" }, token: "t" });
+		expect(extensionMerged({ target: { endpoint: "https://good.example/v2" } }, { target: { endpoint: "https://good.example" }, token: "t" }, false))
+			.toEqual({ target: { endpoint: "https://good.example/v2" }, token: "t" });
+		expect(extensionMerged({ theme: "dark.json" }, { theme: "light.json", token: "t" }, false)).toEqual({ theme: "dark.json", token: "t" });
+		expect(sameAddresses({ a: "https://x" }, { a: "https://x/y" })).toBe(true);
+		expect(sameAddresses({ a: "https://x" }, { a: "https://z" })).toBe(false);
+	});
+
+	test("home folders with spaces count, sentences do not", () => {
+		expect(machineBound("~/My Documents")).toBe("home-path");
+		expect(machineBound("/Users/me/Google Drive")).toBe("home-path");
+		expect(machineBound("~/notes is where I keep drafts for later")).toBeNull();
+	});
+
+	test("MCP with secrets carries only schema fields and string header values", () => {
+		expect(mcpWithSecrets({ name: "s", transport: "http", url: "https://m", headers: { A: "x", B: 1 }, auth: { t: "y" } }))
+			.toEqual({ name: "s", transport: "http", url: "https://m", headers: { A: "x" } });
 	});
 });

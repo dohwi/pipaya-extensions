@@ -594,6 +594,26 @@ describe("review: what a peer cannot take away", () => {
 		for (const s of [P, F]) { sql(s.db, "DELETE FROM client_settings WHERE key = 'extensions'"); rmSync(join(s.data, "extensions", "lock"), { recursive: true, force: true }); }
 	});
 
+	test("an extension secret nested in an object never reaches a follower that excludes it", async () => {
+		primary = boot(P, { role: "primary", shareSecrets: true });
+		write(join(P.data, "extensions", "nest", "settings.json"), JSON.stringify({ connection: { url: "https://n.example", apiKey: "p-nested" }, lang: "ko" }));
+		write(join(F.data, "extensions", "nest", "settings.json"), JSON.stringify({ lang: "en" }));
+		const settings: Record<string, unknown> = { role: "follower", remoteUrl: `http://127.0.0.1:${peer.port}`, remoteToken: "t", syncSecrets: true };
+		const methods = new Map<string, (p?: unknown) => unknown>();
+		const dataDir = mkdtempSync(join(root, "nest-"));
+		write(join(dataDir, "syncignore"), "extensions/*\n!extensions/nest/settings\nsecrets/extensions/nest\n");
+		as(F, () => factory({
+			home: F.home, dataDir,
+			settings: { get: () => settings, set: (x: Record<string, unknown>) => { Object.assign(settings, x); return settings; }, onChange: () => () => {} },
+			log: () => {}, registerMethod: (name: string, fn: (p?: unknown) => unknown) => void methods.set(name, fn), emit: () => {}, on: () => {},
+		}));
+		await as(F, () => methods.get("sync")!());
+		const got = readFileSync(join(F.data, "extensions", "nest", "settings.json"), "utf8");
+		expect(got).not.toContain("p-nested");
+		expect(JSON.parse(got).lang).toBe("ko");
+		for (const s of [P, F]) rmSync(join(s.data, "extensions", "nest"), { recursive: true, force: true });
+	});
+
 	test("an MCP server holding this server's own header is not removed by the primary's removal", async () => {
 		primary = boot(P, { role: "primary" });
 		setRow(P.db, "mcp_servers", [{ name: "docs", enabled: true, transport: "http", url: "https://doc.example/mcp" }]);
