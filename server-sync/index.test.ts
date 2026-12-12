@@ -396,7 +396,19 @@ describe("the primary's page lists its followers", () => {
 		expect(items[0].description.ko).toBe("100.64.0.8:8787 · 마지막 동기화 방금");
 		expect(items[0].description.en).toBe("100.64.0.8:8787 · last synced just now");
 		expect(items[0].badge).toBeUndefined();
+		expect(p.panels().some((c) => c.id === "followers-silent")).toBe(false);
 		p.unload();
+		// a follower silent for over three intervals gets a badge and a warning box naming it
+		const file = join(data, "followers.json");
+		const stored = JSON.parse(require("node:fs").readFileSync(file, "utf8"));
+		const rows = Array.isArray(stored) ? stored : stored.followers;
+		for (const f of rows) if (f.name === "노트북") f.lastAt = Date.now() - 3_600_000;
+		writeFileSync(file, JSON.stringify(stored));
+		const quiet = primaryPage(data);
+		expect(quiet.list().items.find((i: any) => i.title === "노트북").badge.ko).toBe("연락 없음");
+		const box = quiet.panels().find((c) => c.id === "followers-silent");
+		expect(box).toMatchObject({ type: "alert", tone: "warning", title: { ko: "노트북 연락 없음" } });
+		quiet.unload();
 		// a restart keeps the list
 		const again = primaryPage(data);
 		expect(again.list().items.length).toBe(2);

@@ -2377,6 +2377,20 @@ export default (pi: any) => {
 						};
 					}),
 					emptyText: { ko: "연결된 팔로워가 없습니다. 기기 탭 → [연결 링크 복사]로 연결하세요.", en: "No followers yet. Connect via Devices → [Copy connection link]." } },
+					// A silent follower needs a look: a toned box names it under the list (a list row cannot take a colour).
+					...(() => {
+						const quiet = flist.filter((f) => followerSilent(f));
+						if (!quiet.length) return [];
+						const names = quiet.map((f) => f.name).join(", ");
+						return [{
+							type: "alert", id: "followers-silent", tone: "warning",
+							title: { ko: `${names} 연락 없음`, en: `${names} not checking in` },
+							text: {
+								ko: "동기화 주기가 세 번 넘게 지나도록 요청이 없습니다. 그 기기의 pipaya가 켜져 있고 이 서버 주소에 닿는지 확인하세요.",
+								en: "No pull for over three sync intervals. Check that pipaya runs on that machine and can reach this server.",
+							},
+						}];
+					})(),
 					...(secretsOn ? [{ type: "alert", id: "secrets-on", tone: "warning", text: { ko: "비밀값 내보내기가 켜져 있습니다. 팔로워가 요청하면 모델 API 키와 확장 토큰을 건네줍니다.", en: "Sharing secrets is on. Followers that ask receive model API keys and extension tokens." } }] : []),
 					...(primaryActions.length ? [{ type: "stack", id: "actions", direction: "horizontal", gap: "small", children: primaryActions }] : []),
 					...rulesListNodes(rules, editingRules || confirming, ruleActions),
