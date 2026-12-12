@@ -2352,19 +2352,28 @@ export default (pi: any) => {
 			const primaryActions: unknown[] = isPaused()
 				? [{ type: "button", id: "resume-sync", variant: "primary", disabled: pulling || busy, label: { ko: "동기화 다시 시작", en: "Resume sync" } }]
 				: [];
-			const addrKo = url ? hostOf(url) : "로컬 전용";
-			const addrEn = url ? hostOf(url) : "loopback only";
-			const secKo = secretsOn ? "비밀값 허용됨" : "비밀값 꺼짐";
-			const secEn = secretsOn ? "secrets allowed" : "secrets off";
+			// Line 1 answers "is it working?" (dot + tone + a sentence about the followers); line 2 holds the two settings a
+			// follower depends on, each with its name, so neither reads as a bare state word (`비밀값 꺼짐` did).
+			const silent = flist.filter((f) => followerSilent(f)).length;
+			const headTone = isPaused() || silent ? "warning" : flist.length ? "success" : "neutral";
+			const headText: Text = isPaused()
+				? { ko: "● 기준 서버 · 일시 중지됨 — 팔로워가 가져갈 수 없습니다", en: "● Primary · paused — followers cannot pull" }
+				: !flist.length
+					? { ko: "○ 기준 서버 · 팔로워 연결 대기 중", en: "○ Primary · waiting for followers" }
+					: silent
+						? { ko: `● 기준 서버 · 팔로워 ${flist.length}대 중 ${silent}대 연락 없음`, en: `● Primary · ${silent} of ${flist.length} follower${flist.length === 1 ? "" : "s"} not checking in` }
+						: { ko: `● 기준 서버 · 팔로워 ${flist.length}대 모두 동기화 중`, en: `● Primary · ${flist.length === 1 ? "1 follower" : `all ${flist.length} followers`} syncing` };
+			const addr: Text = url
+				? { ko: `연결 주소 ${hostOf(url)}`, en: `Address ${hostOf(url)}` }
+				: { ko: "연결 주소 없음(이 기기 안에서만 접속)", en: "No address (reachable from this machine only)" };
+			// With sharing on, the warning alert below says it in full; the line only names the off state.
+			const facts: Text = secretsOn
+				? addr
+				: { ko: `${addr.ko} · API 키·토큰은 팔로워에 보내지 않음`, en: `${addr.en} · API keys and tokens stay here` };
 			return {
 				type: "stack", id: "status", gap: "small", children: [
-					{
-						type: "text", id: isPaused() ? "paused-badge" : secretsOn ? "state" : "secrets-off", size: "small",
-						tone: isPaused() ? "warning" : "neutral",
-						text: isPaused()
-							? { ko: `● 기준 서버 · 일시 중지됨 · ${addrKo} · ${secKo}`, en: `● Primary · paused · ${addrEn} · ${secEn}` }
-							: { ko: `● 기준 서버 · ${addrKo} · 팔로워 ${flist.length}대 · ${secKo}`, en: `● Primary · ${addrEn} · ${flist.length} follower${flist.length === 1 ? "" : "s"} · ${secEn}` },
-					},
+					{ type: "text", id: isPaused() ? "paused-badge" : "state", size: "small", tone: headTone, text: headText },
+					{ type: "text", id: secretsOn ? "facts" : "secrets-off", size: "small", tone: "neutral", text: facts },
 					...(secretsOn ? [{ type: "alert", id: "secrets-on", tone: "warning", text: { ko: "비밀값 내보내기가 켜져 있습니다. 팔로워가 요청하면 모델 API 키와 확장 토큰을 건네줍니다.", en: "Sharing secrets is on. Followers that ask receive model API keys and extension tokens." } }] : []),
 					{ type: "list", id: "followers", items: flist.map((f, i) => {
 						const when = ago(f.lastAt);
@@ -2372,7 +2381,7 @@ export default (pi: any) => {
 						return {
 							id: `f${i}`, title: f.name,
 							description: { ko: `${where}마지막 동기화 ${when.ko}`, en: `${where}last synced ${when.en}` },
-							...(followerSilent(f) ? { badge: { ko: "동기화 멈춤", en: "Not syncing" } } : {}),
+							...(followerSilent(f) ? { badge: { ko: "연락 없음", en: "Not checking in" } } : {}),
 						};
 					}),
 					emptyText: { ko: "연결된 팔로워가 없습니다. 기기 탭 → [연결 링크 복사]로 연결하세요.", en: "No followers yet. Connect via Devices → [Copy connection link]." } },
