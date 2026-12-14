@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import factory, { defaultRulesText, matchSyncPath, mayIncludeNamespace, parseSyncRules } from "./index.ts";
@@ -103,12 +103,18 @@ describe("gitignore-style sync rules engine", () => {
 		const defFollower = parseSyncRules(defaultRulesText("follower")).rules;
 		expect(mayIncludeNamespace(defFollower, "settings")).toBe(true);
 		expect(mayIncludeNamespace(defFollower, "mcp")).toBe(true);
-		expect(mayIncludeNamespace(defFollower, "extensions", "settings")).toBe(false);
+		expect(mayIncludeNamespace(defFollower, "extensions", "settings")).toBe(true);
 		expect(mayIncludeNamespace(defFollower, "extensions", "install")).toBe(false);
-		expect(mayIncludeNamespace(defFollower, "skills")).toBe(false);
-		expect(mayIncludeNamespace(defFollower, "agents-md")).toBe(false);
-		expect(mayIncludeNamespace(defFollower, "providers")).toBe(false);
+		expect(mayIncludeNamespace(defFollower, "skills")).toBe(true);
+		expect(mayIncludeNamespace(defFollower, "agents-md")).toBe(true);
+		expect(mayIncludeNamespace(defFollower, "providers")).toBe(true);
 
+		for (const id of ["settings/guard", "settings/default_workdir", "secrets/mcp/docs", "agent-extensions/custom.ts", "extensions/demo/code", "extensions/demo/client"]) {
+			expect(matchSyncPath(defFollower, id).ignored).toBe(true);
+		}
+		for (const id of ["icons/mcp/docs.png", "subagents/demo/icon.png", "templates/review.md", "client/favModels"]) {
+			expect(matchSyncPath(defFollower, id).ignored).toBe(false);
+		}
 		const partialExt = parseSyncRules("*\n!extensions/quota-monitor/settings\n!secrets/providers/cliproxy").rules;
 		expect(mayIncludeNamespace(partialExt, "extensions", "settings")).toBe(true);
 		expect(mayIncludeNamespace(partialExt, "extensions", "install")).toBe(false);
@@ -552,7 +558,7 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 		expect(initial.file).toBe(join(F.extData, "syncignore"));
 		expect(initial.clientFile).toBe(join(F.extData, "syncignore.ui"));
 		expect(initial.items.find((i: any) => i.path === "mcp/search").synced).toBe(true);
-		expect(initial.items.find((i: any) => i.path === "skills/browser-bridge").synced).toBe(false);
+		expect(initial.items.find((i: any) => i.path === "skills/browser-bridge").synced).toBe(true);
 		expect(initial.items.find((i: any) => i.path === "providers/ollama").synced).toBe(false);
 		// a program this machine starts and a connection to this machine stay here whatever the files say
 		expect(initial.items.find((i: any) => i.path === "mcp/local-obs")).toMatchObject({ synced: false, source: "builtin" });
@@ -612,7 +618,7 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 
 		// 8. reset server scope restores follower defaults
 		const reset = await f.runTool({ action: "reset" });
-		expect(reset.items.find((i: any) => i.path === "skills/orchestrate").synced).toBe(false);
+		expect(reset.items.find((i: any) => i.path === "skills/orchestrate").synced).toBe(true);
 		expect(reset.items.find((i: any) => i.path === "mcp/local-obs").synced).toBe(false);
 	});
 
@@ -673,5 +679,53 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 		const afterClientClear = await f.call("rules");
 		expect(afterClientClear.items.find((i: any) => i.path === "mcp/local-tool").synced).toBe(true);
 		expect(afterClientClear.items.find((i: any) => i.path === "mcp/search").synced).toBe(false);
+	});
+	test("a primary excluding client packages never clears follower packages", async () => {
+		const { f } = resetBoth();
+		writeFileSync(join(P.extData, "syncignore"), "extensions/*/client");
+		writeFileSync(join(F.extData, "syncignore"), "");
+		for (const side of [F, P]) sql(side.db, "INSERT OR REPLACE INTO client_settings (key, data, updated_at) VALUES ('extensions', ?, 1)", JSON.stringify([{ manifest: { id: side === P ? "remote" : "mine" } }]));
+		await f.sync();
+		expect(JSON.parse(queryAll(F.db, "SELECT data FROM client_settings WHERE key = 'extensions'")[0]!.data as string)).toEqual([{ manifest: { id: "mine" } }]);
+	});
+	test("a file excluded on either side survives skill updates in both directions", async () => {
+		const { f } = resetBoth();
+		const path = (side: typeof P, rel: string) => join(side.home, ".agents/skills/demo", rel);
+		for (const side of [P, F]) {
+			write(path(side, "SKILL.md"), side === P ? "primary" : "old");
+			write(path(side, "a.md"), side === P ? "a" : "local a");
+			write(path(side, "b.md"), side === P ? "b" : "local b");
+		}
+		writeFileSync(join(P.extData, "syncignore"), "skills/demo/a.md");
+		writeFileSync(join(F.extData, "syncignore"), "skills/demo/b.md");
+		await f.sync();
+		expect(readFileSync(path(F, "a.md"), "utf8")).toBe("local a");
+		write(path(F, "SKILL.md"), "edited");
+		await f.sync();
+		expect(readFileSync(path(P, "SKILL.md"), "utf8")).toBe("edited");
+		expect(readFileSync(path(P, "b.md"), "utf8")).toBe("b");
+	});
+	test("assets reject stale writes, symlinks, invalid images and unknown targets", async () => {
+		const { p } = resetBoth();
+		const role = join(P.home, ".agents/subagents/check/SUBAGENT.md");
+		write(role, "newer");
+		const outside = join(P.home, "outside");
+		mkdirSync(outside);
+		symlinkSync(outside, join(P.home, ".agents/subagents/link"));
+		const assets = {
+			"subagents/check/SUBAGENT.md": "stale",
+			"subagents/link/SUBAGENT.md": "linked",
+			"subagents/check/../secret.md": "escape",
+			"subagents/check/start.ts": "no",
+			"icons/tools/bash.png": "not an image",
+			"templates/a.md": "safe",
+			"client/sidebar": ["private"],
+		};
+		const expectedAssets = Object.fromEntries(Object.keys(assets).map(id => [id, ""]));
+		const result = await p.call("push", { assets, expectedAssets });
+		expect(result.applied).toEqual(["asset:templates/a.md"]);
+		expect(readFileSync(role, "utf8")).toBe("newer");
+		expect(existsSync(join(outside, "SUBAGENT.md"))).toBe(false);
+		expect(existsSync(join(P.data, "icons/tools/bash.png"))).toBe(false);
 	});
 });

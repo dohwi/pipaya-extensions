@@ -33,6 +33,7 @@ const boot = (settings: Record<string, unknown>): Harness => {
 	const events: { type: string; data: unknown }[] = [];
 	const hooks = new Map<string, (() => void)[]>();
 	const pi = {
+		home: dir,
 		settings: {
 			get: () => settings,
 			set: (next: Record<string, unknown>) => { for (const k of Object.keys(settings)) delete settings[k]; Object.assign(settings, next); return settings; },

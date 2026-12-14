@@ -342,6 +342,9 @@ interface InstalledExtension { id: string; version: string; /** The code itself,
 type FileSet = Record<string, string>;
 /** What a primary sends besides settings rows. Never a secret: see each reader. */
 interface Environment {
+	assets?: Record<string, unknown>;
+	ignoredSkillFiles?: string[];
+	missingAssets?: string[];
 	serverExtensions?: InstalledExtension[];
 	clientExtensions?: { list: unknown; states: unknown };
 	skills?: Record<string, FileSet>;
@@ -360,6 +363,7 @@ interface Environment {
  * box for the person; what runs inside the server and what runs in the apps are two reads here, never two boxes.
  */
 const PARTS = {
+	assets: "syncApp",
 	serverExtensions: "syncExtensions",
 	clientExtensions: "syncExtensions",
 	skills: "syncAgent",
@@ -629,7 +633,7 @@ function readFolders(root: string, only?: string): Record<string, FileSet> {
 				const path = join(dir, f.name);
 				// this machine's runtime (dependencies, caches, logs) and private material (keys, env files) never travel
 				if (f.isDirectory()) { if (!localDir(f.name)) walk(path); continue; }
-				if (!f.isFile() || localFile(f.name)) continue;
+				if (!f.isFile() || localFile(f.name) || raster.test(f.name)) continue;
 				const text = readText(path);
 				if (text === null || text.length > FOLDER_LIMITS.file || text.includes("\u0000") || bytes + text.length > FOLDER_LIMITS.bytes) continue;
 				files[relative(join(root, e.name), path).split(sep).join("/")] = text;
@@ -656,6 +660,94 @@ function linkedOnTheWay(dir: string, parts: readonly string[]): boolean {
 /** A relative path from a peer, checked part by part: it must stay inside the folder it is written to. */
 const safePath = (path: string) => typeof path === "string" && path.length <= 300 && path.split("/").every((p) => SAFE_NAME.test(p));
 
+// Asset ids are logical syncignore paths, never absolute paths supplied by a peer.
+const raster = /\.(png|webp|jpe?g|gif)$/i;
+const favorite = (id: string) => id === "client/favModels" || id === "client/favSkills";
+const validFavorites = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 2000 && v.every(x => typeof x === "string" && x.length <= 512 && !machineBound(x)) && JSON.stringify(v).length <= 100000;
+const imageOK = (b: Buffer, path: string, icon: boolean): boolean => {
+	if (b.length > (icon ? 65536 : FOLDER_LIMITS.file) || b.length < 12) return false;
+	if (/\.png$/i.test(path)) {
+		if (b.length < 45 || b.toString("hex", 0, 8) !== "89504e470d0a1a0a" || b.toString("ascii", 12, 16) !== "IHDR") return false;
+		const limit = icon ? 512 : 8192;
+		return [b.readUInt32BE(16), b.readUInt32BE(20)].every(n => n > 0 && n <= limit);
+	}
+	if (icon) return false;
+	if (/\.webp$/i.test(path)) return b.toString("ascii", 0, 4) === "RIFF" && b.toString("ascii", 8, 12) === "WEBP";
+	if (/\.gif$/i.test(path)) return /^GIF8[79]a/.test(b.toString("ascii", 0, 6));
+	return /\.jpe?g$/i.test(path) && b.toString("hex", 0, 3) === "ffd8ff";
+};
+const safeAssetName = (s: string) => SAFE_NAME.test(s) && !/[. ]$/.test(s) && !/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(s) && !localDir(s) && !localFile(s);
+function assetFile(home: string, id: string) {
+	const parts = id.split("/");
+	if (id.length > 300 || parts.length > 10 || !parts.every(safeAssetName)) return;
+	const [ns, name, ...tail] = parts;
+	if (!name) return;
+	let root = home, rel = [".agents", ...parts], icon = false;
+	if (ns === "icons") {
+		if (tail.length !== 1 || !/^[\w-]+\.png$/.test(tail[0]!)) return;
+		root = dataDir(); icon = true;
+		if (name === "server") {
+			const ext = tail[0]!.slice(0, -4);
+			if (!EXTENSION_ID.test(ext)) return;
+			rel = ["extensions", ext, "icon.png"];
+		} else if (["mcp", "tools", "client"].includes(name)) rel = parts;
+		else return;
+	} else if (ns === "templates") {
+		if (tail.length || name.length > 67 || !/^[a-z0-9]+(-[a-z0-9]+)*\.md$/.test(name)) return;
+	} else if (ns === "skills" || ns === "subagents") {
+		if (!tail.length) {
+			if (ns !== "subagents" || !name.endsWith(".png")) return;
+			icon = true;
+		} else {
+			if (!raster.test(id) && !(ns === "subagents" && /\.(md|txt)$/i.test(id))) return;
+			icon = tail.length === 1 && tail[0] === "icon.png";
+		}
+	} else return;
+	if (linkedOnTheWay(root, rel)) return;
+	const path = join(root, ...rel);
+	if (ns === "icons" && name === "server" && !existsSync(dirname(path))) return;
+	return { path, icon, binary: raster.test(id) };
+}
+function assetBytes(file: NonNullable<ReturnType<typeof assetFile>>, value: unknown) {
+	if (typeof value !== "string" || value.length > FOLDER_LIMITS.file * 1.4) return;
+	if (!file.binary) return !value.includes("\0") && Buffer.byteLength(value) <= FOLDER_LIMITS.file ? Buffer.from(value) : undefined;
+	const b = Buffer.from(value, "base64");
+	return b.toString("base64") === value && imageOK(b, file.path, file.icon) ? b : undefined;
+}
+function assetOwner(id: string): string | undefined {
+	const [ns, group, file] = id.split("/");
+	if (ns === "icons" && file) {
+		const name = file.slice(0, -4);
+		if (group === "mcp") return `mcp/${name}`;
+		if (group === "server" || group === "client") return `extensions/${name}/icon`;
+	}
+	if (ns === "subagents" && !file && group?.endsWith(".png")) return `subagents/${group.slice(0, -4)}`;
+	if (ns === "templates" && group?.endsWith(".md")) return `templates/${group.slice(0, -3)}`;
+}
+function assetIds(home: string): string[] {
+	const out: string[] = [];
+	const walk = (root: string, parts: string[], prefix: string, depth: number) => {
+		if (linkedOnTheWay(root, parts)) return;
+		const dir = join(root, ...parts);
+		if (!existsSync(dir) || !lstatSync(dir).isDirectory()) return;
+		for (const e of readdirSync(dir, { withFileTypes: true })) {
+			if (!safeAssetName(e.name)) continue;
+			const id = `${prefix}/${e.name}`;
+			if (e.isDirectory() && depth) walk(root, [...parts, e.name], id, depth - 1);
+			else if (e.isFile() && assetFile(home, id)) out.push(id);
+		}
+	};
+	for (const ns of ["skills", "subagents", "templates"]) walk(home, [".agents", ns], ns, ns === "templates" ? 0 : 8);
+	for (const group of ["mcp", "tools", "client"]) walk(dataDir(), ["icons", group], `icons/${group}`, 0);
+	const dir = join(dataDir(), "extensions");
+	if (existsSync(dir) && !linkedOnTheWay(dataDir(), ["extensions"])) for (const e of readdirSync(dir, { withFileTypes: true })) {
+		const id = `icons/server/${e.name}.png`;
+		const f = e.isDirectory() && assetFile(home, id);
+		if (f && existsSync(f.path)) out.push(id);
+	}
+	return out;
+}
+
 /** Write a file only when its text differs. Returns whether it did. */
 function writeIfChanged(file: string, text: string): boolean {
 	if (readText(file) === text) return false;
@@ -679,7 +771,7 @@ function applyFolders(root: string, theirs: Record<string, FileSet>, label: stri
 		try { if (lstatSync(dir).isSymbolicLink()) continue; } catch { /* not there yet */ }
 		let touched = false;
 		for (const [path, text] of Object.entries(files)) {
-			if (!safePath(path) || typeof text !== "string" || text.length > FOLDER_LIMITS.file) continue;
+			if (!safePath(path) || raster.test(path) || typeof text !== "string" || text.length > FOLDER_LIMITS.file) continue;
 			const parts = path.split("/");
 			if (localFile(parts.at(-1)!) || parts.slice(0, -1).some(localDir) || linkedOnTheWay(dir, parts)) continue;
 			if (writeIfChanged(join(dir, ...parts), text)) touched = true;
@@ -698,7 +790,7 @@ function applyFolders(root: string, theirs: Record<string, FileSet>, label: stri
 					if (!readdirSync(path).length) rmSync(path, { recursive: true, force: true });
 					continue;
 				}
-				if (!f.isFile() || localFile(f.name)) continue;
+				if (!f.isFile() || localFile(f.name) || raster.test(f.name)) continue;
 				const rel = relative(dir, path).split(sep).join("/");
 				if (keep.has(rel) || preserve?.(name, rel)) continue;
 				const text = readText(path);
@@ -717,7 +809,7 @@ function applyFolders(root: string, theirs: Record<string, FileSet>, label: stri
 function applyFiles(dir: string, theirs: FileSet, match: RegExp, label: string): string[] {
 	const changed: string[] = [];
 	for (const [name, text] of Object.entries(theirs)) {
-		if (!SAFE_NAME.test(name) || !match.test(name) || typeof text !== "string" || text.length > FOLDER_LIMITS.file) continue;
+		if (!SAFE_NAME.test(name) || localFile(name) || linkedOnTheWay(dirname(dir), [dir.split(sep).at(-1)!, name]) || !match.test(name) || typeof text !== "string" || text.length > FOLDER_LIMITS.file) continue;
 		if (writeIfChanged(join(dir, name), text)) changed.push(`${label}:${name.replace(match, "")}`);
 	}
 	return changed;
@@ -777,21 +869,21 @@ export function decide(p: string, f: string, b: SyncBase | undefined, o: { first
 }
 
 /** The kinds of item that sync both ways, and how each is hashed the same way on both servers. */
-type Kind = "rows" | "mcp" | "ext" | "skill" | "helper" | "agentsMd" | "provider";
+type Kind = "asset" | "rows" | "mcp" | "ext" | "skill" | "helper" | "agentsMd" | "provider";
 /**
  * Fields of a model connection that are this server's own and never travel: its keys (rows, hints, cool-downs: `keys`
  * in a PUT replaces or deletes them), its outbound proxy, and what the server reports about them. A save without them
  * keeps this server's keys and proxy (the route's own rule: left out = keep).
  */
 /** The fields of a model connection that travel (the server's own `PUT` schema, less `keys` and `proxy`). */
-const PROVIDER_PUBLIC = new Set(["name", "baseUrl", "api", "authRequired", "maxConcurrent", "models"]);
+const PROVIDER_PUBLIC = new Set(["name", "icon", "baseUrl", "api", "authRequired", "maxConcurrent", "models"]);
 /** The fields of one model that travel (the server's own schema). */
 const MODEL_PUBLIC = new Set(["id", "name", "contextWindow", "maxTokens", "reasoning", "vision", "imageGeneration", "imageApi", "icon", "disabled", "fromUpstream", "thinkingLevels", "catalogId", "defaultThinkingLevel", "defaultServiceTier", "maxConcurrent", "compaction", "serviceTiers"]);
 /** A model connection as it travels and is saved: only the known public fields, nothing that holds a secret. */
 export const providerPublic = (row: Record<string, unknown>): Record<string, unknown> => {
 	const out: Record<string, unknown> = {};
 	for (const [k, v] of Object.entries(row)) {
-		if (!PROVIDER_PUBLIC.has(k)) continue;
+		if (!PROVIDER_PUBLIC.has(k) || (k === "icon" && (typeof v !== "string" || !/^[a-z0-9_:-]{1,40}$/i.test(v)))) continue;
 		if (k === "models") {
 			out.models = Array.isArray(v) ? v.map((m) => plain(m) ? Object.fromEntries(Object.entries(m).filter(([mk, mv]) => MODEL_PUBLIC.has(mk) && !holdsSecret({ [mk]: mv }) && machineBound(mv) !== "secret-url")) : m) : v;
 		} else out[k] = v;
@@ -804,7 +896,7 @@ const providerHash = (row: Record<string, unknown> | undefined) => itemHash(row 
 
 /** Known top-level namespaces in `syncignore` (used only for typo warnings; unknown ones still compile). */
 export const SYNC_NAMESPACES = new Set([
-	"settings", "mcp", "extensions", "skills", "subagents", "agents-md", "providers", "agent-extensions", "secrets",
+	"icons", "templates", "client", "settings", "mcp", "extensions", "skills", "subagents", "agents-md", "providers", "agent-extensions", "secrets",
 ]);
 const MAX_RULES_BYTES = 64 * 1024;
 const MAX_RULES_COUNT = 500;
@@ -890,7 +982,7 @@ function globMatch(pat: string, str: string): boolean {
 
 const normalizeSyncPathAlias = (pat: string): string => {
 	if (/^agents\.md$/i.test(pat)) return "agents-md";
-	if (/^subagents\/.+\.md$/i.test(pat)) return pat.replace(/\.md$/i, "");
+	if (/^(subagents|templates)\/[^/]+\.md$/i.test(pat)) return pat.replace(/\.md$/i, "");
 	if (pat === "settings/mcp_servers") return "mcp/*";
 	return pat;
 };
@@ -1036,9 +1128,12 @@ const RULES_HEADER = [
 	"#   extensions/<id>            extension install, settings, client state, code",
 	"#                              (or extensions/<id>/{install,settings,client,code})",
 	"#   skills/<name>[/<file>]     ~/.agents/skills/<name>",
-	"#   subagents/<name>           ~/.agents/subagents/<name>.md",
+	"#   subagents/<name>[/<file>]  SUBAGENT.md, icon.png, references or legacy <name>.md",
+	"#   templates/<name>           global prompt template",
+	"#   icons/{mcp,tools,client,server}/<name>.png",
+	"#   client/{favModels,favSkills}",
 	"#   agents-md                  ~/.agents/AGENTS.md",
-	"#   providers/<id>             custom model providers",
+	"#   providers/<id>[/icons]     custom model providers and their logos",
 	"#   agent-extensions/<name>    ~/.agents/extensions (requires local extensions switch)",
 	"#   secrets/providers/<id>     model API keys (requires secrets switch on both sides)",
 	"#   secrets/extensions/<id>    extension tokens (requires secrets switch on both sides)",
@@ -1048,25 +1143,19 @@ const LEGACY_SCOPE_KEYS = ["syncApp", "syncMcpServers", "syncExtensions", "syncA
 
 /** Default `syncignore` text for a server role, or derived from pre-0.19 legacy box settings when no file exists yet. */
 export function defaultRulesText(role: "primary" | "follower", legacySettings?: Record<string, unknown>): string {
-	if (role === "primary") {
-		return `${RULES_HEADER}\n#\n# Primary serves everything by default. Add patterns below to hide items from followers:\n`;
-	}
+	const defaults = [
+		"# Device-specific or sensitive. Security switches still apply after re-inclusion.",
+		"settings/default_workdir", "settings/guard", "secrets/**", "agent-extensions/**", "extensions/*/code",
+	];
+	if (role === "primary") return [RULES_HEADER, ...defaults, ""].join("\n");
 	const s = legacySettings ?? {};
 	const hasLegacy = LEGACY_SCOPE_KEYS.some((k) => k in s);
 	const lines: string[] = [];
 	if (!hasLegacy) {
-		lines.push(
-			"# By default, app settings and MCP servers sync.",
-			"# Remove a line (or add !pattern below it) to include more items:",
-			"extensions/*",
-			"skills/*",
-			"subagents/*",
-			"agents-md",
-			"providers/*",
-			"agent-extensions/*",
-		);
+		lines.push(...defaults, "# No automatic installation of executable packages.", "extensions/*/install", "extensions/*/client");
 	} else {
 		if (s.syncApp === false) {
+			lines.push("client/*", "icons/tools/*");
 			for (const k of GROUPS[0].keys) lines.push(`settings/${k}`);
 			lines.push("mcp/*");
 		} else if (s.syncMcpServers === false) {
@@ -1076,7 +1165,7 @@ export function defaultRulesText(role: "primary" | "follower", legacySettings?: 
 			lines.push("extensions/*", "agent-extensions/*");
 		}
 		if (s.syncAgent !== true) {
-			lines.push("skills/*", "subagents/*", "agents-md");
+			lines.push("skills/*", "subagents/*", "agents-md", "templates/*");
 		}
 		if (s.syncProviders !== true) {
 			lines.push("providers/*");
@@ -1193,6 +1282,7 @@ export default (pi: any) => {
 		extensions?: Record<string, Record<string, unknown>>;
 		clientExtensions?: { list?: unknown; states?: unknown };
 		skills?: Record<string, FileSet | null>;
+		assets?: Record<string, unknown>;
 		subagents?: Record<string, string | null>;
 		agentsMd?: string | null;
 		providers?: Record<string, Record<string, unknown> | null>;
@@ -1368,12 +1458,9 @@ export default (pi: any) => {
 		if (existsSync(file)) {
 			try {
 				const text = readFileSync(file, "utf8");
-				// If `syncignore` is still our untouched auto-generated default template and pre-0.19 legacy box
-				// settings are present (e.g. a server upgraded or toggled legacy flags), honor the legacy boxes
-				// until the user edits `syncignore` or `syncignore.ui`.
-				if (LEGACY_SCOPE_KEYS.some((k) => k in s) && (text === defaultRulesText("primary") || text === defaultRulesText("follower"))) {
-					return defaultRulesText(role(), s);
-				}
+				// A fresh installation starts as primary before pairing. Never carry the primary's
+				// install policy into a new follower; leave edited server/UI files alone.
+				if (text === defaultRulesText("primary") || text === defaultRulesText("follower")) return defaultRulesText(role(), s);
 				return text;
 			} catch { /* unreadable: fall back to defaults */ }
 		}
@@ -1413,8 +1500,15 @@ export default (pi: any) => {
 	 * When pre-0.19 legacy box settings exist, keep them untouched until the user explicitly saves a rules file.
 	 */
 	const ensureRulesFile = () => {
-		if (hasRulesFile()) return;
 		const s = settings();
+		if (hasRulesFile()) {
+			// Only upgrade byte-identical generated 0.21 templates. Preserve every custom rule,
+			// including old defaults with UI overrides or explicitly enabled security switches.
+			if (hasClientRulesFile() || s.syncSecrets || s.shareSecrets || s.syncLocalExtensions || LEGACY_SCOPE_KEYS.some(k => k in s)) return;
+			const digest = createHash("sha256").update(readText(rulesFile()) ?? "").digest("hex");
+			if (digest !== "e0580b6f2c89adb83319e07b7bfc1fe0f3cca9ff3b7e9c084890ea280a90456c" &&
+				digest !== "de941cda294a9bfb87ca1dd8847a2839ec6d9990fe50e58675519624b63bb3c1") return;
+		}
 		if (LEGACY_SCOPE_KEYS.some((k) => k in s)) return;
 		try {
 			writeTextFile(rulesFile(), defaultRulesText(role(), s));
@@ -1580,7 +1674,7 @@ export default (pi: any) => {
 			const host = firstAddress();
 			return host ? `http://${host}:${process.env.PIPAYA_PORT ?? "8787"}` : "";
 		},
-		async request(method: string, path: string, body?: unknown, base = legacy.url(), timeoutMs = 60_000): Promise<Answer> {
+		async request(method: string, path: string, body?: unknown, base: string = legacy.url(), timeoutMs = 60_000): Promise<Answer> {
 			let res: Response;
 			try {
 				res = await fetch(`${base}${path}`, {
@@ -1921,6 +2015,7 @@ export default (pi: any) => {
 		if (kind === "srv") return { ko: `확장 설치: ${rest}`, en: `Extension installed: ${rest}` };
 		if (kind === "client") return { ko: "앱 확장 목록·켜기 상태", en: "App extension list and on/off" };
 		if (kind === "skill") return { ko: `스킬 파일: ${rest}`, en: `Skill files: ${rest}` };
+		if (kind === "asset") return { ko: rest, en: rest };
 		if (kind === "helper") return { ko: `도우미 역할: ${rest}`, en: `Helper role: ${rest}` };
 
 		if (kind === "key") return { ko: `모델 API 키: ${rest}`, en: `Model API key: ${rest}` };
@@ -2062,6 +2157,9 @@ export default (pi: any) => {
 	const CATEGORY_META: readonly { ns: string; label: Text }[] = [
 		{ ns: "settings", label: { ko: "앱 설정", en: "App settings" } },
 		{ ns: "mcp", label: { ko: "MCP 서버", en: "MCP servers" } },
+		{ ns: "icons", label: { ko: "아이콘", en: "Icons" } },
+		{ ns: "templates", label: { ko: "프롬프트 템플릿", en: "Prompt templates" } },
+		{ ns: "client", label: { ko: "즐겨찾기", en: "Favorites" } },
 		{ ns: "skills", label: { ko: "스킬", en: "Skills" } },
 		{ ns: "subagents", label: { ko: "도우미 역할", en: "Helper roles" } },
 		{ ns: "agents-md", label: { ko: "전역 AGENTS.md", en: "Global AGENTS.md" } },
@@ -2088,7 +2186,7 @@ export default (pi: any) => {
 	};
 
 	/** At most `limit` rows, then one row saying how many more there are (a list must not drop items silently). */
-	const capRows = <T>(rows: T[], limit: number, more: (n: number) => T): T[] =>
+	const capRows = <T, U>(rows: T[], limit: number, more: (n: number) => U): (T | U)[] =>
 		rows.length > limit ? [...rows.slice(0, limit), more(rows.length - limit)] : rows;
 
 	/** Build compact, human-readable per-category summary rows for a RulesInspection. */
@@ -2558,6 +2656,22 @@ export default (pi: any) => {
 			? params.codeOf.filter((x): x is string => typeof x === "string" && EXTENSION_ID.test(x) && x !== SELF_ID && !isIgnoredPath(rules, `extensions/${x}/code`) && !isIgnoredPath(rules, `extensions/${x}/install`)).slice(0, 50)
 			: [];
 		if (asked.length) snap.environment = await readEnvironment(asked, rules);
+		if (snap.environment?.skills && plain(params) && Array.isArray(params.offerSkillFiles)) {
+			// Only exchange names already known to the other side. An ignored file is not a deletion.
+			snap.environment.ignoredSkillFiles = params.offerSkillFiles.filter((id): id is string =>
+				typeof id === "string" && id.length <= 401 && isIgnoredPath(rules, `skills/${id}`));
+		}
+		// Explicit absence only for paths offered by the follower. Ignored, unreadable, oversized
+		// and malformed files are not tombstones, and never authorize a push either.
+		if (snap.environment?.assets && plain(params) && Array.isArray(params.offerAssets)) {
+			const allowed = assetPolicy(rules);
+			snap.environment.missingAssets = params.offerAssets.slice(0, 2000).filter((id): id is string => {
+				if (typeof id !== "string" || id.length > 300 || !allowed(id) || Object.hasOwn(snap.environment!.assets!, id)) return false;
+				if (favorite(id)) return true;
+				const file = assetFile(agentsHome(), id);
+				return !!file && !existsSync(file.path);
+			});
+		}
 		if (codeOf.length) {
 			const env = (snap.environment ??= {});
 			const srvList = env.serverExtensions ?? (await installedServerExtensions()).filter((e) => !isIgnoredPath(rules, `extensions/${e.id}/install`));
@@ -2572,10 +2686,12 @@ export default (pi: any) => {
 		const home = typeof pi.home === "string" && pi.home ? pi.home : homedir();
 		for (const part of parts) {
 			try {
-				if (part === "serverExtensions") {
+				if (part === "assets") {
+					env.assets = await readAssets(rules);
+				} else if (part === "serverExtensions") {
 					env.serverExtensions = (await installedServerExtensions()).filter((e) => !isIgnoredPath(rules, `extensions/${e.id}/install`));
 				} else if (part === "clientExtensions") {
-					env.clientExtensions = filterClientExtensionsByRules(rules, await clientExtensionRows());
+					if (mayIncludeNamespace(rules, "extensions", "client")) env.clientExtensions = filterClientExtensionsByRules(rules, await clientExtensionRows());
 				} else if (part === "skills") {
 					env.skills = filterFoldersByRules(rules, "skills", readFolders(join(home, ".agents", "skills")));
 				} else if (part === "subagents") {
@@ -2584,8 +2700,7 @@ export default (pi: any) => {
 				} else if (part === "agentsMd") {
 					if (!isIgnoredPath(rules, "agents-md")) env.agentsMd = readText(join(home, ".agents", "AGENTS.md"));
 				} else if (part === "providers") {
-					const all = await providerRows();
-					env.providers = Object.fromEntries(Object.entries(all).filter(([id]) => !isIgnoredPath(rules, `providers/${id}`)));
+					env.providers = await providerRows(rules);
 				} else if (part === "apiKeys") {
 					const all = await apiKeyRows();
 					env.apiKeys = Object.fromEntries(Object.entries(all.keys).filter(([id]) => !isIgnoredPath(rules, `secrets/providers/${id}`)));
@@ -2671,17 +2786,145 @@ export default (pi: any) => {
 		return { keys, origins };
 	};
 
+	// Uploaded logos are content-addressed. Only blobs referenced by an allowed provider travel.
+	const imageRefs = (row: Record<string, unknown>) => new Set([row, ...(Array.isArray(row.models) ? row.models.filter(plain) : [])]
+		.map(m => m.icon).filter((x): x is string => typeof x === "string" && /^img:[a-f0-9]{16}$/.test(x)));
+	const logo = (ref: string) => withDb(db => {
+		if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_icons'").get()) return;
+		const row = db.query("SELECT data FROM model_icons WHERE id=? AND length(data)<=262144").get(ref.slice(4)) as { data: Uint8Array } | null;
+		return row && Buffer.from(row.data).toString("base64");
+	});
+	const providerTransfer = (id: string, value: Record<string, unknown>, rules: readonly SyncRule[]) => {
+		const row: Record<string, unknown> = { ...providerPublic(value), id };
+		if (isIgnoredPath(rules, `providers/${id}/icons`)) {
+			delete row.icon;
+			if (Array.isArray(row.models)) for (const m of row.models) if (plain(m)) delete m.icon;
+			row.keepIcons = true;
+		} else {
+			const images: FileSet = {};
+			for (const ref of imageRefs(row)) {
+				const bytes = logo(ref);
+				if (bytes) images[ref] = bytes;
+			}
+			if (Object.keys(images).length) row.images = images;
+		}
+		return row;
+	};
+	const ensureImages = async (body: Record<string, unknown>, images: unknown) => {
+		for (const ref of imageRefs(body)) {
+			if (logo(ref)) continue;
+			const data = plain(images) && images[ref];
+			if (typeof data !== "string" || data.length > 349528) return false;
+			const b = Buffer.from(data, "base64");
+			if (b.length > 262144 || b.toString("base64") !== data || "img:" + createHash("sha256").update(b).digest("hex").slice(0, 16) !== ref) return false;
+			const res = await own("POST", "/configuration/icons", { data });
+			if (!res.ok || res.body?.icon !== ref) return false;
+		}
+		return true;
+	};
+
 	/** Custom model providers without anything secret (the key is a credential, kept apart). */
-	const providerRows = async (): Promise<Record<string, Record<string, unknown>>> =>
-		Object.fromEntries(Object.entries(await storedProviders()).filter(([, v]) => !localProvider(v)).map(([id, v]) => [id, { ...providerPublic(v), id }]));
+	const providerRows = async (rules: readonly SyncRule[] = []): Promise<Record<string, Record<string, unknown>>> =>
+		Object.fromEntries(Object.entries(await storedProviders()).filter(([id, v]) => !localProvider(v) && !isIgnoredPath(rules, `providers/${id}`)).map(([id, v]) => [id, providerTransfer(id, v, rules)]));
 
 	pi.registerMethod("status", () => status());
 
 	const agentsHome = () => (typeof pi.home === "string" && pi.home ? pi.home : homedir());
+	// Recheck paths on both sides, including the owning server/extension and machine-local MCPs.
+	const assetPolicy = (rules: readonly SyncRule[]) => {
+		const servers = mcpMap(withDb(conn => readSettings(conn, ["mcp_servers"])).mcp_servers);
+		return (id: string) => {
+			if (isIgnoredPath(rules, id)) return false;
+			if (favorite(id)) return true;
+			const owner = assetOwner(id);
+			if (owner && isIgnoredPath(rules, owner)) return false;
+			if (owner?.startsWith("mcp/")) {
+				const name = owner.slice(4);
+				if (!Object.hasOwn(servers, name) || mcpStays(rules, name, servers[name])) return false;
+			}
+			return !!assetFile(agentsHome(), id);
+		};
+	};
+	const fitsAssets = (items: Record<string, unknown>) => {
+		let size = 0, count = 0;
+		for (const [id, value] of Object.entries(items)) {
+			if (value === null || favorite(id)) continue;
+			if (typeof value !== "string") return false;
+			size += Buffer.byteLength(value, raster.test(id) ? "base64" : "utf8");
+			if (++count > 1000 || size > 8 * 1024 * 1024) return false;
+		}
+		return true;
+	};
+	const readAssets = async (rules: readonly SyncRule[]) => {
+		const allowed = assetPolicy(rules), home = agentsHome();
+		const items: Record<string, unknown> = {};
+		let size = 0, count = 0;
+		for (const id of assetIds(home)) {
+			if (!allowed(id)) continue;
+			const file = assetFile(home, id);
+			if (!file) continue;
+			const st = lstatSync(file.path);
+			if (!st.isFile() || st.size > FOLDER_LIMITS.file) continue;
+			const b = readFileSync(file.path);
+			const value = b.toString(file.binary ? "base64" : "utf8");
+			if (!assetBytes(file, value)?.equals(b)) continue;
+			size += b.length;
+			if (size > 8 * 1024 * 1024 || ++count > 1000) throw new Error("too many sync assets; narrow syncignore");
+			items[id] = value;
+		}
+		for (const key of ["favModels", "favSkills"]) if (allowed(`client/${key}`)) {
+			const v = await clientSetting(key);
+			if (validFavorites(v)) items[`client/${key}`] = v;
+		}
+		return items;
+	};
+	const applyAssets = async (entries: Record<string, unknown>, rules: readonly SyncRule[], before: Record<string, unknown>) => {
+		const allowed = assetPolicy(rules), changed: string[] = [];
+		const valid = Object.entries(entries).filter(([id, value]) => {
+			if (id.length > 300 || !allowed(id) || itemHash(value) === itemHash(before[id])) return false;
+			if (value === null) return true;
+			if (favorite(id)) return validFavorites(value);
+			const file = assetFile(agentsHome(), id);
+			return !!file && !!assetBytes(file, value);
+		});
+		if (!fitsAssets({ ...before, ...Object.fromEntries(valid) })) {
+			log("asset sync skipped: narrow syncignore (1000 files / 8 MiB)");
+			return changed;
+		}
+		for (const [id, value] of valid) {
+			if (favorite(id)) {
+				if (itemHash(await clientSetting(id.slice(7))) !== itemHash(before[id])) continue;
+				const res = await own("PUT", `/client-settings/${id.slice(7)}`, { value: value ?? [] });
+				if (!res.ok) throw new Error(`could not sync ${id} (${res.status})`);
+			} else {
+				const f = assetFile(agentsHome(), id);
+				if (!f || (existsSync(f.path) && !Object.hasOwn(before, id))) continue;
+				if (Object.hasOwn(before, id)) {
+					const was = assetBytes(f, before[id]);
+					if (!was || !existsSync(f.path) || !lstatSync(f.path).isFile() || !readFileSync(f.path).equals(was)) continue;
+				}
+				if (value === null) {
+					if (!Object.hasOwn(before, id)) continue;
+					rmSync(f.path, { force: true });
+				} else {
+					const bytes = assetBytes(f, value);
+					if (!bytes) continue;
+					mkdirSync(dirname(f.path), { recursive: true });
+					const tmp = `${f.path}.${randomBytes(8).toString("hex")}.tmp`;
+					writeFileSync(tmp, bytes, { flag: "wx", mode: 0o600 });
+					renameSync(tmp, f.path);
+				}
+			}
+			changed.push(`asset:${id}`);
+		}
+		return changed;
+	};
+
 	/** This server's items of one two-way kind, by id (filtered by `rules` when provided). */
 	const localItems = async (kind: Kind, list: readonly string[], rules?: readonly SyncRule[], skipMcp?: ReadonlySet<string>): Promise<Record<string, unknown>> => {
 		const home = agentsHome();
 		// what travels: the portable part of each row, never a row that stays on this server
+		if (kind === "asset") return readAssets(rules ?? activeRules());
 		if (kind === "rows") return travelRows(list, rules ?? activeRules()).rows;
 		if (kind === "mcp") {
 			const r = rules ?? activeRules();
@@ -2708,8 +2951,7 @@ export default (pi: any) => {
 			const t = readText(join(home, ".agents", "AGENTS.md"));
 			return t === null ? {} : { "AGENTS.md": t };
 		}
-		const all = await providerRows();
-		return rules ? Object.fromEntries(Object.entries(all).filter(([id]) => !isIgnoredPath(rules, `providers/${id}`))) : all;
+		return providerRows(rules);
 	};
 	// what both sides compare: never a secret (an MCP header, an extension token), which each side keeps as its own
 	const hashOfItem = (kind: Kind, v: unknown): string =>
@@ -2742,6 +2984,7 @@ export default (pi: any) => {
 			rowKeys: (plain(params.settings) || Array.isArray(params.deleted) || hasMcpParam) ? list : undefined,
 			extensions: plain(params.extensions),
 			skills: plain(params.skills),
+			assets: plain(params.assets) ? await readAssets(rules) : undefined,
 			subagents: plain(params.subagents),
 			agentsMd: typeof params.agentsMd === "string",
 			providers: plain(params.providers),
@@ -2843,8 +3086,15 @@ export default (pi: any) => {
 		}
 		const home = agentsHome();
 		if (plain(params.skills)) {
+			const preserve = new Set(Array.isArray(params.preserveSkillFiles) ? params.preserveSkillFiles : []);
 			const allowedSkills = filterFoldersByRules(rules, "skills", params.skills as Record<string, FileSet>);
-			changed.push(...applyFolders(join(home, ".agents", "skills"), allowedSkills, "skill", (name, rel) => isIgnoredPath(rules, `skills/${name}/${rel}`)));
+			changed.push(...applyFolders(join(home, ".agents", "skills"), allowedSkills, "skill", (name, rel) => preserve.has(`${name}/${rel}`) || isIgnoredPath(rules, `skills/${name}/${rel}`)));
+		}
+		if (plain(params.assets)) {
+			// Compare-and-swap: a concurrent edit on the primary always wins, including a create or delete.
+			const updates = Object.fromEntries(Object.entries(params.assets).filter(([id]) =>
+				plain(params.expectedAssets) && params.expectedAssets[id] === itemHash(before.assets[id])));
+			changed.push(...await applyAssets(updates, rules, before.assets));
 		}
 		if (plain(params.subagents)) {
 			const allowedSub = Object.fromEntries(Object.entries(params.subagents as FileSet).filter(([name]) => !isIgnoredPath(rules, `subagents/${name.replace(/\.md$/i, "")}`)));
@@ -2874,6 +3124,7 @@ export default (pi: any) => {
 			mcp: [...new Set(pushedMcpNames)],
 			ext: Object.keys(plain(params.extensions) ? params.extensions : {}),
 			skill: Object.keys(plain(params.skills) ? params.skills : {}),
+			asset: Object.keys(plain(params.assets) ? params.assets : {}),
 			helper: Object.keys(plain(params.subagents) ? params.subagents : {}),
 			agentsMd: typeof params.agentsMd === "string" ? ["AGENTS.md"] : [],
 			provider: Object.keys(plain(params.providers) ? params.providers : {}),
@@ -2971,9 +3222,20 @@ export default (pi: any) => {
 		}
 		const withExtensions = syncExtensions(rules);
 		const parts: Part[] = [];
+		const base = readBase(url);
+		let offeredAssets: Record<string, unknown> = {};
+		try {
+			offeredAssets = await readAssets(rules);
+			parts.push("assets");
+		} catch (e) { log(`asset sync skipped: ${e instanceof Error ? e.message : String(e)}`); }
 		if (mayIncludeNamespace(rules, "extensions", "install")) parts.push("serverExtensions");
 		if (mayIncludeNamespace(rules, "extensions", "client")) parts.push("clientExtensions");
 		if (mayIncludeNamespace(rules, "skills")) parts.push("skills");
+		const skillFiles = (folders: Record<string, FileSet>) => Object.entries(folders).flatMap(([name, files]) =>
+			plain(files) ? Object.keys(files).map(rel => `${name}/${rel}`) : []);
+		const offerSkillFiles = parts.includes("skills") ? skillFiles(await localItems("skill", [], rules) as Record<string, FileSet>) : [];
+		const preserveSkillFiles = new Set<string>();
+		const hiddenSkillFiles = new Set<string>();
 		if (mayIncludeNamespace(rules, "subagents")) parts.push("subagents");
 		if (mayIncludeNamespace(rules, "agents-md")) parts.push("agentsMd");
 		if (mayIncludeNamespace(rules, "providers")) parts.push("providers");
@@ -2989,6 +3251,8 @@ export default (pi: any) => {
 				...(parts.length ? { parts } : {}),
 				// the rows this server holds, so one the primary lacks is mirrored too (it goes up); key names only
 				offer: allowedKeys(keys(), rules),
+				offerAssets: Object.keys(offeredAssets),
+				offerSkillFiles,
 				// who is pulling, for the primary's page: never the token or anything secret
 				from: { id: selfId(), name: followerLabel(), url: publicUrl(), interval: cfg().interval },
 			}),
@@ -3007,12 +3271,20 @@ export default (pi: any) => {
 		// Two ways only with a primary that takes changes (0.14.0+); push >= 2 supports per-server MCP push (0.19.0+).
 		const pushVersion = typeof body.result?.push === "number" ? body.result.push : 0;
 		const twoWay = pushVersion >= 1;
-		const base = readBase(url);
 		const planned: Kind[] = [];
+		const comparable = async (kind: Kind) => {
+			const items = await localItems(kind, list, rules, kind === "mcp" ? primaryIgnoredMcp : undefined);
+			if (kind === "skill") for (const [name, files] of Object.entries(items)) {
+				if (!plain(files)) continue;
+				for (const rel of Object.keys(files)) if (hiddenSkillFiles.has(`${name}/${rel}`)) delete files[rel];
+				if (!Object.keys(files).length) delete items[name];
+			}
+			return items;
+		};
 		/** Decide every item of one kind: what comes down, what goes up; the items already equal are recorded at once. */
 		const plan = async (kind: Kind, theirs: Record<string, unknown>, ids?: readonly string[]) => {
 			planned.push(kind);
-			const mine = await localItems(kind, list, rules, kind === "mcp" ? primaryIgnoredMcp : undefined);
+			const mine = kind === "asset" ? offeredAssets : await comparable(kind);
 			const items = (base.items[kind] ??= {});
 			const p = hashesOf(kind, theirs);
 			const f = hashesOf(kind, mine);
@@ -3025,7 +3297,8 @@ export default (pi: any) => {
 				const hf = f[id] ?? "";
 				// a row or MCP server never seen while enabled (just re-included) starts by pulling
 				const fresh = deletes && base.seen.includes(kind) && !(id in known) && (hp !== "" || hf === "");
-				const d = decide(hp, hf, items[id], { first: first || fresh, deletes });
+				const trackedAsset = kind === "asset" && (!!hp !== !!hf) && !!items[id] && items[id] !== "local" && !favorite(id);
+				const d = decide(hp, hf, items[id], { first: first || fresh, deletes: deletes || trackedAsset });
 				if (d === "pull") out.pull.push(id);
 				else if (d === "push" && twoWay) out.push.push(id);
 				else if (d === "keep") items[id] = "local";
@@ -3037,7 +3310,7 @@ export default (pi: any) => {
 		/** After pulling: both sides now hold the primary's value, hashed as each stores it. */
 		const settle = async (kind: Kind, ids: readonly string[], p: Record<string, string>) => {
 			if (!ids.length) return;
-			const now = hashesOf(kind, await localItems(kind, list, rules, kind === "mcp" ? primaryIgnoredMcp : undefined));
+			const now = hashesOf(kind, await comparable(kind));
 			const items = (base.items[kind] ??= {});
 			for (const id of ids) {
 				const hp = p[id] ?? "";
@@ -3099,6 +3372,7 @@ export default (pi: any) => {
 			extensions: withExtensions && plain(body.result?.extensions),
 			clientExtensions: parts.includes("clientExtensions") && plain(env.clientExtensions),
 			skills: parts.includes("skills") && plain(env.skills),
+			assets: offeredAssets,
 			subagents: parts.includes("subagents") && plain(env.subagents),
 			agentsMd: parts.includes("agentsMd") && "agentsMd" in env,
 			providers: parts.includes("providers") && plain(env.providers),
@@ -3218,14 +3492,34 @@ export default (pi: any) => {
 		const home = agentsHome();
 		if (parts.includes("clientExtensions") && plain(env.clientExtensions)) changed.push(...(await applyClientExtensions(env.clientExtensions, rules)));
 		if (parts.includes("skills") && plain(env.skills)) {
+			if (Array.isArray(env.ignoredSkillFiles)) for (const id of env.ignoredSkillFiles) if (typeof id === "string") hiddenSkillFiles.add(id);
+			for (const id of skillFiles(env.skills)) if (isIgnoredPath(rules, `skills/${id}`)) preserveSkillFiles.add(id);
 			const theirs = filterFoldersByRules(rules, "skills", env.skills as Record<string, FileSet>);
 			for (const name of Object.keys(base.items.skill ?? {})) {
 				if (isIgnoredPath(rules, `skills/${name}`) && !(name in theirs)) delete base.items.skill![name];
 			}
 			const r = await plan("skill", theirs);
-			changed.push(...applyFolders(join(home, ".agents", "skills"), pick(theirs, r.pull), "skill", (name, rel) => isIgnoredPath(rules, `skills/${name}/${rel}`)));
+			changed.push(...applyFolders(join(home, ".agents", "skills"), pick(theirs, r.pull), "skill", (name, rel) => hiddenSkillFiles.has(`${name}/${rel}`) || isIgnoredPath(rules, `skills/${name}/${rel}`)));
 			await settle("skill", r.pull, r.p);
 			up.push({ kind: "skill", ids: r.push, mine: r.mine });
+		}
+		if (parts.includes("assets") && plain(env.assets) && Array.isArray(env.missingAssets)) {
+			const allowed = assetPolicy(rules);
+			const eligible = (id: string) => {
+				if (id.length > 300 || !allowed(id)) return false;
+				if (favorite(id) || Object.hasOwn(offeredAssets, id)) return true;
+				const f = assetFile(home, id);
+				return !!f && !existsSync(f.path);
+			};
+			const theirs = Object.fromEntries(Object.entries(env.assets).filter(([id, v]) => eligible(id) && v !== null));
+			const ids = new Set([...Object.keys(theirs), ...env.missingAssets.filter(id => typeof id === "string" && Object.hasOwn(offeredAssets, id) && eligible(id))]);
+			for (const id of Object.keys(base.items.asset ?? {})) if (!ids.has(id)) delete base.items.asset![id];
+			const r = await plan("asset", theirs, [...ids]);
+			const updates = Object.fromEntries(r.pull.map(id => [id, theirs[id] ?? null]));
+			const applied = await applyAssets(updates, rules, before.assets);
+			changed.push(...applied);
+			await settle("asset", applied.map(k => k.slice(6)), r.p);
+			up.push({ kind: "asset", ids: r.push, mine: r.mine });
 		}
 		if (parts.includes("subagents") && plain(env.subagents)) {
 			const theirs = Object.fromEntries(Object.entries(env.subagents as FileSet).filter(([name]) => !isIgnoredPath(rules, `subagents/${name.replace(/\.md$/i, "")}`)));
@@ -3245,7 +3539,8 @@ export default (pi: any) => {
 			up.push({ kind: "agentsMd", ids: r.push, mine: r.mine });
 		}
 		if (parts.includes("providers") && plain(env.providers)) {
-			const theirs = Object.fromEntries(Object.entries(env.providers as Record<string, Record<string, unknown>>).filter(([id]) => !isIgnoredPath(rules, `providers/${id}`)));
+			const theirs = Object.fromEntries(Object.entries(env.providers as Record<string, Record<string, unknown>>).filter(([id, v]) => plain(v) && !isIgnoredPath(rules, `providers/${id}`)));
+			for (const [id, v] of Object.entries(theirs)) if (isIgnoredPath(rules, `providers/${id}/icons`)) theirs[id] = providerTransfer(id, v, rules);
 			for (const id of Object.keys(base.items.provider ?? {})) if (isIgnoredPath(rules, `providers/${id}`)) delete base.items.provider![id];
 			const r = await plan("provider", theirs);
 			changed.push(...(await applyProviders(pick(theirs, r.pull))));
@@ -3253,6 +3548,7 @@ export default (pi: any) => {
 			up.push({ kind: "provider", ids: r.push, mine: r.mine });
 		}
 		// A kind no longer synced forgets its history: turned on again later, it starts by pulling, like the first time.
+		if (!planned.includes("asset") && base.seen.includes("asset")) planned.push("asset");
 		for (const kind of Object.keys(base.items) as Kind[]) if (!planned.includes(kind)) delete base.items[kind];
 		base.seen = twoWay ? [...planned] : base.seen.filter((k) => planned.includes(k));
 		writeBase(base);
@@ -3289,11 +3585,26 @@ export default (pi: any) => {
 				// A pre-0.19 primary only takes the whole `mcp_servers` row, which would replace its own local servers and
 				// header values with this server's public copy: nothing goes up to it (its changes still come down).
 			} else if (kind === "ext") main.extensions = Object.fromEntries(ids.filter((id) => id in mine).map((id) => [id, publicOf(mine[id] as Record<string, unknown>)]));
+			else if (kind === "asset") {
+				let batch: Record<string, unknown> = {}, expectedAssets: Record<string, string> = {}, size = 0;
+				for (const id of ids) {
+					const v = mine[id] ?? null;
+					const bytes = Buffer.byteLength(JSON.stringify(v)) + id.length;
+					if (size && size + bytes > 800000) {
+						batches.push({ assets: batch, expectedAssets });
+						batch = {}; expectedAssets = {}; size = 0;
+					}
+					batch[id] = v; size += bytes;
+					const old = base.items.asset?.[id];
+					expectedAssets[id] = old && old !== "local" ? old.p : "";
+				}
+				batches.push({ assets: batch, expectedAssets });
+			}
 			else if (kind === "helper") main.subagents = pick(mine, ids);
 			else if (kind === "agentsMd") { if (typeof mine["AGENTS.md"] === "string") main.agentsMd = mine["AGENTS.md"]; }
 			else if (kind === "provider") main.providers = Object.fromEntries(ids.filter((id) => id in mine).map((id) => [id, publicOf(mine[id] as Record<string, unknown>)]));
 			// a skill can be up to 2 MB: one request each, under the server's body limit
-			else if (kind === "skill") for (const id of ids) if (id in mine) batches.push({ skills: { [id]: mine[id] } });
+			else if (kind === "skill") for (const id of ids) if (id in mine) batches.push({ skills: { [id]: mine[id] }, preserveSkillFiles: [...preserveSkillFiles].filter(path => path.startsWith(`${id}/`)) });
 		}
 		if (Object.keys(main).length) batches.unshift(main);
 		for (const params of batches) {
@@ -3307,6 +3618,7 @@ export default (pi: any) => {
 				for (const id of ids) {
 					if (!(id in got)) continue;
 					const hp = typeof got[id] === "string" ? got[id]! : "";
+					if (kind === "asset" && hp !== (f[id] ?? "")) { delete items[id]; continue; }
 					if (!hp && !f[id]) delete items[id];
 					else items[id] = { p: hp, f: f[id] ?? "" };
 				}
@@ -3501,8 +3813,9 @@ export default (pi: any) => {
 		let targetStates = theirs.states;
 		if (rules) {
 			if (Array.isArray(theirs.list)) {
+				const incomingIds = new Set(theirs.list.map(itemId));
 				const keptLocal = Array.isArray(current.list)
-					? current.list.filter((x) => { const id = itemId(x); return id ? isIgnoredPath(rules, `extensions/${id}/client`) : isIgnoredPath(rules, "extensions/__unknown__/client"); })
+					? current.list.filter((x) => { const id = itemId(x); return !incomingIds.has(id) || isIgnoredPath(rules, `extensions/${id || "__unknown__"}/client`); })
 					: [];
 				const keptIds = new Set(keptLocal.map(itemId).filter(Boolean));
 				const incoming = theirs.list.filter((x) => {
@@ -3513,8 +3826,9 @@ export default (pi: any) => {
 				targetList = [...keptLocal, ...incoming];
 			}
 			if (plain(theirs.states)) {
+				const incomingIds = new Set(Object.keys(theirs.states));
 				const keptStates = plain(current.states)
-					? Object.fromEntries(Object.entries(current.states).filter(([id]) => isIgnoredPath(rules, `extensions/${id}/client`)))
+					? Object.fromEntries(Object.entries(current.states).filter(([id]) => !incomingIds.has(id) || isIgnoredPath(rules, `extensions/${id}/client`)))
 					: {};
 				const incomingStates = Object.fromEntries(Object.entries(theirs.states).filter(([id]) => !isIgnoredPath(rules, `extensions/${id}/client`)));
 				targetStates = { ...keptStates, ...incomingStates };
@@ -3566,6 +3880,7 @@ export default (pi: any) => {
 		const mine = await providerRows();
 		const changed: string[] = [];
 		const all = await storedProviders();
+		const rules = activeRules();
 		for (const [id, value] of Object.entries(theirs)) {
 			if (!/^[a-z][a-z0-9_-]{0,63}$/.test(id) || !plain(value)) continue;
 			// a connection to this machine (here or as sent) stays this server's own
@@ -3573,6 +3888,15 @@ export default (pi: any) => {
 			// never `keys` or `proxy`: left out, the route keeps this server's own
 			const body = providerPublic(value);
 			const current = mine[id] ? providerPublic(mine[id]!) : undefined;
+			if (value.keepIcons === true || isIgnoredPath(rules, `providers/${id}/icons`)) {
+				delete body.icon;
+				if (current?.icon) body.icon = current.icon;
+				const existing = new Map((Array.isArray(current?.models) ? current.models : []).filter(plain).map(m => [m.id, m.icon]));
+				if (Array.isArray(body.models)) for (const m of body.models) if (plain(m)) {
+					delete m.icon;
+					if (existing.get(m.id)) m.icon = existing.get(m.id);
+				}
+			}
 			if (current && itemHash(current) === itemHash(body)) continue;
 			// Moving a connection to another address makes the server drop its keys (they must never reach the new
 			// host). A connection here that holds keys keeps its address: listed on the page, never changed silently.
@@ -3580,6 +3904,7 @@ export default (pi: any) => {
 				providerConflicts = [...new Set([...providerConflicts, id])];
 				continue;
 			}
+			if (!await ensureImages(body, value.images)) throw new Error(`missing or invalid icon for ${id}`);
 			const res = await own("PUT", `/configuration/providers/${id}`, body);
 			if (!res.ok) throw new Error(`pulled from the primary, but could not save the provider ${id} on this server (${res.status}: ${reason(res)})`);
 			changed.push(`provider:${id}`);
@@ -3621,6 +3946,7 @@ export default (pi: any) => {
 		extensions: Record<string, Record<string, unknown>>;
 		clientExtensions?: { list: unknown; states: unknown };
 		skills: Record<string, FileSet>;
+		assets: Record<string, unknown>;
 		subagents: FileSet;
 		agentsMd: string | null;
 		providers: Record<string, Record<string, unknown>>;
@@ -3630,6 +3956,7 @@ export default (pi: any) => {
 		extensions?: boolean;
 		clientExtensions?: boolean;
 		skills?: boolean;
+		assets?: Record<string, unknown>;
 		subagents?: boolean;
 		agentsMd?: boolean;
 		providers?: boolean;
@@ -3641,6 +3968,7 @@ export default (pi: any) => {
 			extensions: opts.extensions ? await extensionSettings() : {},
 			clientExtensions: opts.clientExtensions ? await clientExtensionRows() : undefined,
 			skills: opts.skills ? readFolders(join(home, ".agents", "skills")) : {},
+			assets: opts.assets ?? {},
 			subagents: opts.subagents ? readFiles(join(home, ".agents", "subagents"), /\.md$/) : {},
 			agentsMd: opts.agentsMd ? readText(join(home, ".agents", "AGENTS.md")) : null,
 			providers: opts.providers ? await providerRows() : {},
@@ -3680,6 +4008,10 @@ export default (pi: any) => {
 				const name = k.slice(6);
 				(rec.skills ??= {})[name] = name in before.skills ? before.skills[name]! : null;
 				rec.summary.push(k);
+			} else if (k.startsWith("asset:")) {
+				const id = k.slice(6);
+				(rec.assets ??= {})[id] = before.assets[id] ?? null;
+				rec.summary.push(k);
 			} else if (k.startsWith("helper:")) {
 				const name = k.slice(7);
 				const file = `${name}.md`;
@@ -3690,7 +4022,7 @@ export default (pi: any) => {
 				rec.summary.push(k);
 			} else if (k.startsWith("provider:")) {
 				const id = k.slice(9);
-				(rec.providers ??= {})[id] = id in before.providers ? providerPublic(before.providers[id]!) : null;
+				(rec.providers ??= {})[id] = id in before.providers ? before.providers[id]! : null;
 				rec.summary.push(k);
 			} else if (!k.includes(":")) {
 				// a row that holds a secret or this machine's own value is never written to a backup
@@ -3709,6 +4041,7 @@ export default (pi: any) => {
 			extensions: !!target.extensions,
 			clientExtensions: !!target.clientExtensions,
 			skills: !!target.skills,
+			assets: target.assets ? await readAssets(activeRules()) : undefined,
 			subagents: !!target.subagents,
 			agentsMd: "agentsMd" in target,
 			providers: !!target.providers,
@@ -3775,6 +4108,7 @@ export default (pi: any) => {
 			}
 			if (Object.keys(toApply).length) restored.push(...applyFolders(join(home, ".agents", "skills"), toApply, "skill"));
 		}
+		if (target.assets) restored.push(...await applyAssets(target.assets, activeRules(), before.assets));
 		if (target.subagents) {
 			const toApply: FileSet = {};
 			for (const [file, text] of Object.entries(target.subagents)) {
@@ -3875,6 +4209,7 @@ export default (pi: any) => {
 			extensions: !!target.extensions,
 			clientExtensions: !!target.clientExtensions,
 			skills: !!target.skills,
+			assets: target.assets ? await readAssets(activeRules()) : undefined,
 			subagents: !!target.subagents,
 			agentsMd: "agentsMd" in target,
 			providers: !!target.providers,
@@ -3903,6 +4238,7 @@ export default (pi: any) => {
 			const a = files === null ? null : { ko: `파일 ${Object.keys(files).length}개`, en: `${Object.keys(files).length} files` };
 			if (JSON.stringify(c) !== JSON.stringify(a)) rows.push({ id: `r${rows.length}`, cells: [keyLabel(`skill:${name}`), c ?? { ko: "(없음)", en: "(none)" }, a ?? { ko: "(없음)", en: "(none)" }] });
 		}
+		for (const [id, v] of Object.entries(target.assets ?? {})) add(`asset:${id}`, itemHash(cur.assets[id]) || null, itemHash(v) || null);
 		for (const [file, text] of Object.entries(target.subagents ?? {})) add(`helper:${file.replace(/\.md$/, "")}`, cur.subagents[file] ?? null, text);
 		if ("agentsMd" in target) add("agents-md", cur.agentsMd, target.agentsMd ?? null);
 		for (const [pid, val] of Object.entries(target.providers ?? {})) add(`provider:${pid}`, pid in cur.providers ? providerPublic(cur.providers[pid]!) : null, val ? providerPublic(val) : null);
@@ -4034,6 +4370,14 @@ export default (pi: any) => {
 		for (const file of Object.keys(readFiles(join(home, ".agents", "subagents"), /\.md$/)).sort()) {
 			pushItem(`subagents/${file.replace(/\.md$/i, "")}`);
 		}
+		for (const id of [...assetIds(home), "client/favModels", "client/favSkills"]) {
+			const owner = assetOwner(id);
+			if (owner && evalPath(owner).ignored) {
+				const m = evalPath(owner);
+				items.push({ path: id, synced: false, matchedBy: m.matchedBy, source: m.source });
+			} else pushItem(id);
+			if (/^subagents\/[^/]+\/SUBAGENT\.md$/.test(id)) pushItem(id.slice(0, -"/SUBAGENT.md".length));
+		}
 		// 6. Global AGENTS.md.
 		if (readText(join(home, ".agents", "AGENTS.md")) !== null) pushItem("agents-md");
 		// 7. Custom providers.
@@ -4041,6 +4385,7 @@ export default (pi: any) => {
 			for (const [id, v] of Object.entries(await storedProviders()).sort(([a], [b]) => a.localeCompare(b))) {
 				if (localProvider(v)) local.set(`providers/${id}`, machineBound(v.baseUrl) ?? "loopback");
 				pushItem(`providers/${id}`);
+				if (v.icon || imageRefs(v).size) pushItem(`providers/${id}/icons`);
 			}
 		} catch { /* ignore */ }
 		// 8. ~/.agents/extensions (local agent extensions).
@@ -4074,7 +4419,8 @@ export default (pi: any) => {
 		if (testPaths?.length) {
 			result.tested = testPaths.slice(0, MAX_KEYS).map((raw) => {
 				const p = normalizeSyncPathAlias(raw.slice(0, 300).replace(/^\/+/, "").replace(/\/+$/, ""));
-				const m = evalPath(p);
+				const owner = assetOwner(p);
+				const m = owner && evalPath(owner).ignored ? evalPath(owner) : evalPath(p);
 				return { path: p, synced: !m.ignored, matchedBy: m.matchedBy, source: m.source };
 			});
 		}
@@ -4140,7 +4486,7 @@ export default (pi: any) => {
 				"Both sides evaluate independently and rule files are never synced: an item syncs only when allowed by BOTH the primary and the follower (excluded on either side = not synced). Exclude on the primary to hide an item from all followers; exclude on a follower to keep it local to that machine only (!pattern on a follower cannot override a primary exclusion).",
 				"On each server, `extension-data/server-sync/syncignore` (scope='server', default for agent edits) runs first and `syncignore.ui` (scope='client', edited from the app UI) applies on top; last matching rule wins and !pattern re-includes.",
 				"Workflow: 1) Call action='inspect' first to see this server's role, exact file paths, active rules, security gates, and every discovered item's canonical path and synced status. 2) Edit with scope='server' by default (action='add'/'remove' with `patterns` for incremental edits, action='set' with full `content`, action='reset' for defaults, or action='test' to dry-run).",
-				"Namespaces: settings/<key>, mcp/<name>, extensions/<id>[/{install,settings,client,code}], skills/<name>[/<file>], subagents/<name>, agents-md, providers/<id>, agent-extensions/<name>, secrets/providers/<id>, secrets/extensions/<id>[/<key>].",
+				"Namespaces: settings/<key>, mcp/<name>, extensions/<id>[/{install,settings,client,code}], skills/<name>[/<file>], subagents/<name>[/<file>], templates/<name>, icons/{mcp,tools,client,server}/<name>.png, client/{favModels,favSkills}, agents-md, providers/<id>[/icons], agent-extensions/<name>, secrets/providers/<id>, secrets/extensions/<id>[/<key>].",
 				"Security switches (syncLocalExtensions, syncSecrets, shareSecrets) and NEVER_SYNCED keys cannot be bypassed by ! rules.",
 			].join(" "),
 			parameters: T.Object({
@@ -4326,6 +4672,10 @@ export default (pi: any) => {
 	};
 
 	const refresh = () => {
+		if (hasRulesFile() && !LEGACY_SCOPE_KEYS.some(k => k in settings())) {
+			const previous = role() === "primary" ? "follower" : "primary";
+			if (readText(rulesFile()) === defaultRulesText(previous)) writeTextFile(rulesFile(), defaultRulesText(role()));
+		}
 		void fillPeerToken();
 		showStatus();
 		void refreshInspection();

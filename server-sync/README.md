@@ -1,6 +1,6 @@
 # server-sync
 
-An extension that keeps one pipaya server (the **follower**) and another (the **primary**) in step, both ways,: its settings and, box by box, what is installed there — extensions, their settings, skill files, helper roles, the global AGENTS.md and model providers — so two servers you use behave the same without configuring each by hand.
+An extension that keeps one pipaya server (the **follower**) and another (the **primary**) in step, both ways: its settings and, box by box, what is installed there — extensions, their settings, skill files, helper roles, the global AGENTS.md and model providers — so two servers you use behave the same without configuring each by hand.
 
 The settings page is in Korean: `pipaya.settings` labels are plain strings with no per-language form, and the author's servers are Korean.
 
@@ -36,7 +36,9 @@ path, a program this machine starts, or a runtime file.
 | MCP servers | `stdio` servers, a `command` without transport, a machine-bound URL; header and env values (sent only with both secret switches on and `mcpSecrets: true` on the follower; this server's own always stay). Only the schema's public fields travel. While this server keeps a header for a server, that server's address stays too, and a peer's header lands only on the same address as the peer's. A server holding this server's own header is never removed by a peer (it stays as this server's own). A name local on either side is left alone on both. A primary older than 0.19 gets no MCP push (its whole-row format would replace local servers). |
 | Extension settings | fields the manifest marks `secret`/`password` or named like one, and any value with such a field inside; machine-bound values; any address-like value (by field name, a URL, a `host:port`, or such a value nested in an object) while this server keeps a token and the peer's names another server (or none). A field once marked secret here stays secret (`secret-fields.json`), even if a peer's manifest drops the mark; if that record cannot be read or written, extensions are not synced. An extension whose declarations cannot be read sends and takes nothing, and is left out of backups. |
 | Extension folders | every file the sync does not manage (dependencies, caches, hidden files, binaries, files too large to copy) carries over when an extension is replaced; if one cannot, the folder stays as it was. |
-| Model connections | everything outside the server's own `PUT` schema (allowlist: `name`, `baseUrl`, `api`, `authRequired`, `maxConcurrent`, `models` with their schema fields), so keys, proxy, status and unknown fields stay; a connection to this machine. A connection that has keys is never removed by a restore. A connection that moved on the primary keeps its address here while this server holds its key (moving it would erase the key): the page lists it. |
+| Packaged roles, templates, icons and raster assets | yes, including tracked removals | |
+| Model and skill favorites | yes | |
+| Model connections | everything outside the server's own `PUT` schema (allowlist: `name`, `baseUrl`, `api`, `authRequired`, `icon`, `maxConcurrent`, `models` with their schema fields), so keys, proxy, status and unknown fields stay; a connection to this machine. A connection that has keys is never removed by a restore. A connection that moved on the primary keeps its address here while this server holds its key (moving it would erase the key): the page lists it. |
 | API keys | the voice keys (`voice_input`, `voice_realtime`); a key pinned to a local address; a key goes only to a connection at the same address as on the primary (`apiKeyOrigins`), so a same-named connection elsewhere gets none. |
 | Backups | hold only what sync may change; restore merges back like a pull. |
 
@@ -58,7 +60,7 @@ other; when both changed the same item, the primary's value wins. The follower k
 |---|---|---|
 | Settings rows (앱 설정) | yes, removals too | |
 | Extension settings values | yes, without tokens or keys | tokens/keys with the secrets option |
-| Skill folders, helper roles, AGENTS.md | yes, new and edited ones (a removed file comes back) | |
+| Skill text, legacy helper roles, AGENTS.md | yes, new and edited ones (a removed file comes back) | |
 | Model connections | yes, without the API key | API keys with the secrets option |
 | Extension installs and code, the apps' extension list and on/off | | yes |
 
@@ -98,7 +100,11 @@ app never clobber hand-edited server rules (and server file edits never wipe cli
 | `mcp/<name>` | Individual MCP servers by name (merged per server on both pull and push; `settings/mcp_servers` aliases `mcp/*`) |
 | `extensions/<id>` | Server extension install, settings, client list/states, and local code (or target one aspect via `extensions/<id>/{install,settings,client,code}`) |
 | `skills/<name>[/<file>]` | `~/.agents/skills/<name>` folders and individual files inside them (excluded local files are never pruned) |
-| `subagents/<name>` | `~/.agents/subagents/<name>.md` (`subagents/<name>.md` also works) |
+| `subagents/<name>[/<file>]` | `SUBAGENT.md`, `icon.png`, Markdown, text and raster references; legacy `<name>.md` and `<name>.png` |
+| `templates/<name>` | Global prompt templates (`templates/<name>.md` also works) |
+| `icons/{tools,mcp,server,client}/<name>.png` | Tool and extension logos; excluding the MCP or extension excludes its icon too |
+| `client/favModels`, `client/favSkills` | Model and skill favorites; not the sidebar or folders |
+| `providers/<id>/icons` | Provider and model logos, including referenced uploads |
 | `agents-md` | `~/.agents/AGENTS.md` (`AGENTS.md` also works) |
 | `providers/<id>` | Custom model providers (`custom_providers`) |
 | `agent-extensions/<name>` | `~/.agents/extensions` files and folders (requires **직접 만든 확장도 복사**) |
@@ -120,8 +126,8 @@ settings/default_workdir
 
 ### Defaults, security switches, and compatibility
 
-- **Default follower rules** (when no `syncignore` file exists yet): syncs `settings/*` and `mcp/*`, excludes `extensions/*`, `skills/*`, `subagents/*`, `agents-md`, `providers/*`, and `agent-extensions/*`.
-- **Default primary rules**: empty (serves everything unless patterns are added).
+- **Default `syncignore` (0.22.0)**: Both sides exclude `settings/default_workdir`, `settings/guard`, `secrets/**`, `agent-extensions/**`, and `extensions/*/code`. New followers also exclude `extensions/*/install` and `extensions/*/client`. Existing custom rules are kept. Only unchanged 0.21 templates without UI overrides, legacy settings or enabled security switches migrate automatically.
+- **Pair only servers you trust.** The first sync can replace global instructions, skills, roles and provider settings. Review both rule files before pairing. To keep a whole category local, add e.g. `subagents/**` or `skills/**`.
 - **Security switches stay in the form** and can never be bypassed by `!` rules:
   - **직접 만든 확장도 복사** (`syncLocalExtensions`, follower, off by default): copying unreviewed extension code and `~/.agents/extensions`.
   - **API 키·토큰도 가져오기** (`syncSecrets`, follower, off) + **비밀값 내보내기 허용** (`shareSecrets`, primary, off): model API keys and extension secrets.
@@ -146,6 +152,8 @@ not synced. This extension's own settings are never copied.
 and 2 MB per skill; files it lacks are removed from that folder unless excluded by local `syncignore`); helper roles and AGENTS.md are made identical. A skill
 or role only here, and a symlinked skill folder, stay.
 
+**Assets (0.22.0 on both servers)**: global templates, packaged roles, icons and skill images (PNG, JPEG, GIF, WebP) sync by file. Icons are PNG up to 512×512 and 64 KiB. Other assets are limited to 512 KiB each, 1,000 files and 8 MiB total. Tracked deletions are mirrored; the first sync keeps follower-only files. Asset changes are backed up. Favorites use `/client-settings`; referenced logo bytes are read from `model_icons` and uploaded through `POST /configuration/icons` before the provider is saved.
+
 **Providers (`providers/<id>`)**: each custom provider's address, API type and model list, through `PUT /configuration/providers/:id`.
 
 Paths sent by a peer are checked part by part (no `..`, no hidden files) and can only land inside the folder they
@@ -153,7 +161,7 @@ belong to.
 
 ## Secrets
 
-Tokens and keys are not copied by default. Both sides must agree, and either one can stop it:
+Tokens and keys are not copied by default. Both rule files must allow the specific `secrets/` path on their respective servers, and both switches must be on:
 
 - the **primary** turns on 비밀값 내보내기 허용 (otherwise it sends none, whatever the follower asks);
 - the **follower** turns on API 키·토큰도 가져오기.
