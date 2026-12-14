@@ -180,9 +180,11 @@ const boot = (s: Side, initial: Record<string, unknown>, o: { urls?: string[]; p
 	const { settings, api } = settingsOf(initial);
 	const hooks: (() => void)[] = [];
 	use(s);
+	const dataDir = mkdtempSync(join(root, `${s.name}-ext-`));
+	if (initial.shareSecrets === true) write(join(dataDir, "syncignore"), "!secrets/**\n");
 	factory({
 		home: s.home,
-		dataDir: mkdtempSync(join(root, `${s.name}-ext-`)),
+		dataDir,
 		settings: api,
 		api: { request: routes(s) },
 		server: { info: () => ({ port: 8787, host: "0.0.0.0", urls: o.urls ?? ["http://192.168.0.5:8787", "http://100.64.0.7:8787"] }) },

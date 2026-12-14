@@ -36,7 +36,7 @@ const boot = (file: string, dataDir: string, token: string, settings: Record<str
 	const methods = new Map<string, (params?: unknown) => unknown>();
 	const data = ownData();
 	const pi = {
-		dataDir: data,
+		dataDir: data, home: data,
 		settings: {
 			get: () => settings,
 			set: (next: Record<string, unknown>) => { for (const k of Object.keys(settings)) delete settings[k]; Object.assign(settings, next); return settings; },
@@ -185,7 +185,7 @@ describe("connecting by address alone", () => {
 		process.env.PIPAYA_DB = followerDb;
 		process.env.PIPAYA_DATA_DIR = followerDir;
 		factory({
-			dataDir: data,
+			dataDir: data, home: data,
 			settings: {
 				get: () => settings,
 				set: (next: Record<string, unknown>) => { for (const k of Object.keys(settings)) delete settings[k]; Object.assign(settings, next); onChange?.(); return settings; },
@@ -221,7 +221,7 @@ describe("connecting by address alone", () => {
 		const set = (next: Record<string, unknown>) => { for (const k of Object.keys(settings)) delete settings[k]; Object.assign(settings, next); onChange?.(); return settings; };
 		const methods = new Map<string, (p?: unknown) => unknown>();
 		factory({
-			dataDir: data,
+			dataDir: data, home: data,
 			settings: { get: () => settings, set, onChange: (fn: () => void) => { onChange = fn; return () => {}; } },
 			log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => void methods.set(n, f), emit: () => {}, on: () => {},
 		});
@@ -272,7 +272,7 @@ describe("connecting by address alone", () => {
 		write(followerDir, "quota-monitor", { httpOrigin: "http://mine:1", apiToken: "mine" });
 		write(followerDir, "no-token", { httpOrigin: "http://mine:1" });
 		seed(followerDb, {});
-		const follower = boot(followerDb, followerDir, "follower-admin-token", { role: "follower", remoteUrl: `http://127.0.0.1:${server!.port}`, remoteToken: "t" });
+		const follower = boot(followerDb, followerDir, "follower-admin-token", { role: "follower", syncExtensions: false, remoteUrl: `http://127.0.0.1:${server!.port}`, remoteToken: "t" });
 		process.env.PIPAYA_PORT = String(server!.port);
 		const off = (await follower.methods.get("sync")!()) as { applied: string[] };
 		expect(off.applied.some((k) => k.startsWith("ext:"))).toBe(false);

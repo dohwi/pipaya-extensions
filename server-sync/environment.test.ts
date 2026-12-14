@@ -42,9 +42,12 @@ const as = <T>(s: typeof P, fn: () => T): T => {
 
 const boot = (s: typeof P, settings: Record<string, unknown>) => {
 	const methods = new Map<string, (p?: unknown) => unknown>();
+	const dataDir = mkdtempSync(join(root, "ext-"));
+	// Existing installations may already opt in to sharing secrets or code via their rules.
+	if (settings.shareSecrets === true) write(join(dataDir, "syncignore"), "!secrets/**\n");
 	as(s, () => factory({
 		home: s.home,
-		dataDir: mkdtempSync(join(root, "ext-")),
+		dataDir,
 		settings: { get: () => settings, set: (n: Record<string, unknown>) => { for (const k of Object.keys(settings)) delete settings[k]; Object.assign(settings, n); return settings; }, onChange: () => () => {} },
 		log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => void methods.set(n, f), emit: () => {}, on: () => {},
 	}));
@@ -153,9 +156,9 @@ const follower = (extra: Record<string, unknown>) => {
 };
 
 describe("environment parts", () => {
-	test("nothing beyond settings rows moves unless its box is checked", async () => {
+	test("legacy settings-only followers keep their scope", async () => {
 		write(join(P.home, ".agents", "AGENTS.md"), "primary rules");
-		const f = follower({});
+		const f = follower({ syncApp: true });
 		const res = await f.sync();
 		expect(res.applied.some((k) => k.includes(":") || k === "agents-md")).toBe(false);
 		expect(existsSync(join(F.home, ".agents", "AGENTS.md"))).toBe(false);
@@ -267,6 +270,8 @@ describe("what the primary sees and what a peer cannot do", () => {
 
 describe("extensions that are not in the marketplace", () => {
 	test("are reported, not copied, until their own box is checked; then their code comes over with this server's settings kept", async () => {
+		use(P);
+		try { await primary.get("setRules")!({ content: "!extensions/*/code\n!agent-extensions/**" }); } finally { use(F); }
 		write(join(P.data, "extensions", "my-tool", "package.json"), JSON.stringify({ version: "0.1.0", pipaya: { title: "My tool" } }));
 		write(join(P.data, "extensions", "my-tool", "index.ts"), "export default (pi) => pi.log('primary build');");
 		write(join(P.data, "extensions", "my-tool", "lib", "util.ts"), "export const x = 1;");
@@ -326,7 +331,7 @@ describe("extensions that are not in the marketplace", () => {
 		expect(res.applied).toEqual(expect.arrayContaining(["agent-ext:korean", "agent-ext:tools"]));
 		expect(existsSync(join(F.home, ".agents", "extensions", "korean.ts"))).toBe(true);
 		// The copy box without the install box means nothing.
-		const alone = follower({ syncLocalExtensions: true });
+		const alone = follower({ syncExtensions: false, syncLocalExtensions: true });
 		rmSync(join(F.home, ".agents", "extensions"), { recursive: true, force: true });
 		expect((await alone.sync()).applied.some((k) => k.startsWith("agent-ext:"))).toBe(false);
 	});
