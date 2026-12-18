@@ -169,9 +169,11 @@ export function accountsFromSnapshot(snapshot) {
     }
     const failed = a.status === 'error' || a.status === 'stale' || a.stale === true;
     const checked = observedAt(a);
+    const plan = typeof a.plan_type === 'string' ? a.plan_type.trim() : '';
     out.push({
       id, provider: tileName(provider), name: name || id,
       status: failed && !windows.length ? 'error' : windows.length ? 'ok' : 'unavailable',
+      ...(/^[a-z0-9][a-z0-9 _+.-]{0,39}$/i.test(plan) ? { plan } : {}),
       ...(checked ? { checkedAt: checked } : {}),
       // the plugin marks per provider the account CLIProxyAPI served last (`current_account`): the app puts it first, framed
       ...(a.current_account === true ? { inUse: true } : {}),
