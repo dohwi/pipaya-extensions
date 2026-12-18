@@ -200,3 +200,15 @@ test('mistral: a money budget carries its spend and allowance; nonsense leaves t
   const [b] = accountsFromSnapshot(snap([{ provider: 'claude', account_key: 'c', windows: [{ name: 'five-hour', window_minutes: 300, used_percent: 5 }] }]));
   assert.equal('amount' in b.windows[0], false);
 });
+
+test('forwards only reported account plans, not model tiers or malformed values', () => {
+  const accounts = accountsFromSnapshot(snap([
+    { provider: 'claude', plan_type: 'max_20x' },
+    { provider: 'codex', plan_type: ' plus ' },
+    { provider: 'antigravity', plan_type: 'ultra', model_tier: '4' },
+    { provider: 'antigravity', model_tier: '4' },
+    ...[null, 2, {}, '', 'x'.repeat(41), '<script>'].map(plan_type => ({ provider: 'mistral', plan_type }))
+  ]));
+  assert.deepEqual(accounts.slice(0, 3).map(a => a.plan), ['max_20x', 'plus', 'ultra']);
+  assert.ok(accounts.slice(3).every(a => !('plan' in a)));
+});
