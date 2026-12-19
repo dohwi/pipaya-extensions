@@ -209,6 +209,16 @@ test('forwards only reported account plans, not model tiers or malformed values'
     { provider: 'antigravity', model_tier: '4' },
     ...[null, 2, {}, '', 'x'.repeat(41), '<script>'].map(plan_type => ({ provider: 'mistral', plan_type }))
   ]));
-  assert.deepEqual(accounts.slice(0, 3).map(a => a.plan), ['max_20x', 'plus', 'ultra']);
+  assert.deepEqual(accounts.slice(0, 3).map(a => a.plan), ['max_20x', 'plus', 'AI Ultra']);
   assert.ok(accounts.slice(3).every(a => !('plan' in a)));
+});
+
+test('plan labels are scoped to the reporting provider and preserve other plans', () => {
+  const accounts = accountsFromSnapshot(snap([
+    { provider: 'antigravity', plan_type: ' pro ' }, { provider: 'antigravity', plan_type: 'standard' },
+    { provider: 'mistral', plan_type: 'edu' }, { provider: 'mistral-vibe', plan_type: 'edu' },
+    { provider: 'codex', plan_type: 'edu' }, { provider: 'claude', plan_type: 'ultra' },
+    { provider: 'codex', plan_type: 'pro_200' }, { provider: 'mistral', plan_type: 'pro' }
+  ]));
+  assert.deepEqual(accounts.map(a => a.plan), ['AI Pro', 'standard', 'Student', 'Student', 'edu', 'ultra', 'pro_200', 'pro']);
 });

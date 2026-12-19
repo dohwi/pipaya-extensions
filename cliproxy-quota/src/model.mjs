@@ -169,7 +169,11 @@ export function accountsFromSnapshot(snapshot) {
     }
     const failed = a.status === 'error' || a.status === 'stale' || a.stale === true;
     const checked = observedAt(a);
-    const plan = typeof a.plan_type === 'string' ? a.plan_type.trim() : '';
+    const tier = typeof a.plan_type === 'string' ? a.plan_type.trim() : '';
+    const plan = provider === 'Mistral' && tier === 'edu' ? 'Student'
+      : provider === 'Antigravity' && tier === 'pro' ? 'AI Pro'
+      : provider === 'Antigravity' && tier === 'ultra' ? 'AI Ultra'
+      : tier;
     out.push({
       id, provider: tileName(provider), name: name || id,
       status: failed && !windows.length ? 'error' : windows.length ? 'ok' : 'unavailable',
