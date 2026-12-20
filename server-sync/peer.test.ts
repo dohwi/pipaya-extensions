@@ -32,6 +32,9 @@ const tokenIn = (data: string) => {
 	try { return String(JSON.parse(readFileSync(join(data, "peer.json"), "utf8")).token ?? ""); } catch { return ""; }
 };
 
+// Stop fixture timers before another suite reuses the process-wide database path.
+const unloads: (() => void)[] = [];
+const on = (event: string, fn: () => void) => { if (event === "extension_unload") unloads.push(fn); };
 const boot = (file: string, dataDir: string, token: string, settings: Record<string, unknown>): Harness => {
 	const methods = new Map<string, (params?: unknown) => unknown>();
 	const data = ownData();
@@ -45,7 +48,7 @@ const boot = (file: string, dataDir: string, token: string, settings: Record<str
 		log: () => {},
 		registerMethod: (name: string, fn: (params?: unknown) => unknown) => void methods.set(name, fn),
 		emit: () => {},
-		on: () => {},
+		on,
 	};
 	// The extension reads the db path and token from the environment, which is per process: set it around the call.
 	process.env.PIPAYA_DB = file;
@@ -112,6 +115,7 @@ beforeAll(() => {
 });
 
 afterAll(() => {
+	while (unloads.length) unloads.pop()!();
 	server?.stop(true);
 	rmSync(dir, { recursive: true, force: true });
 });
@@ -231,7 +235,7 @@ describe("connecting by address alone", () => {
 				set: (next: Record<string, unknown>) => { for (const k of Object.keys(settings)) delete settings[k]; Object.assign(settings, next); onChange?.(); return settings; },
 				onChange: (fn: () => void) => { onChange = fn; return () => {}; },
 			},
-			log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => void methods.set(n, f), emit: () => {}, on: () => {},
+			log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => void methods.set(n, f), emit: () => {}, on,
 		});
 		const line = () => (methods.get("status")!() as { status: { ko: string } }).status.ko;
 		for (let i = 0; i < 50 && !line().startsWith("✕"); i++) await Bun.sleep(10);
@@ -263,7 +267,7 @@ describe("connecting by address alone", () => {
 		factory({
 			dataDir: data, home: data,
 			settings: { get: () => settings, set, onChange: (fn: () => void) => { onChange = fn; return () => {}; } },
-			log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => void methods.set(n, f), emit: () => {}, on: () => {},
+			log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => void methods.set(n, f), emit: () => {}, on,
 		});
 		const line = () => (methods.get("status")!() as { status: { ko: string } }).status.ko;
 		for (let i = 0; i < 100 && !line().startsWith("● 연결됨"); i++) await Bun.sleep(10);
