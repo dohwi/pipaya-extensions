@@ -290,4 +290,45 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 			}
 		}
 	}, 50_000);
+
+	test("paired servers discover each other and deliver a peer message without an allowlist", async () => {
+		const enable = async (s: Server, extra: object) => {
+			const settings = { peerEnabled: true, ...extra };
+			expect((await api(s, "PUT", "/extensions/server-sync/settings", { settings, keys: Object.keys(settings) })).status).toBe(200);
+		};
+		await enable(P, { peerAuto: true });
+		await enable(F, { followerName: "laptop" });
+		await sync();
+		const session = async (s: Server) => {
+			const cwd = join(root, s === P ? "primary" : "follower", "work");
+			const { id } = (await api(s, "POST", "/sessions", { cwd, provider: "echo", model: ECHO.id })).json;
+			const path = `/sessions/${id}`;
+			const name = (await api(s, "GET", path)).json.name;
+			const messages = async () => (await api(s, "GET", `${path}/messages`)).json.messages.map((m: any) => m.message);
+			const peer = async (args: object) => {
+				await api(s, "POST", `${path}/messages`, { text: `!peer ${JSON.stringify(args)}` });
+				for (let i = 0; i < 200; i++) {
+					if (!(await api(s, "GET", `${path}/status`)).json.running) {
+						return (await messages()).findLast((m: any) => m.role === "toolResult")?.content[0].text;
+					}
+					await Bun.sleep(50);
+				}
+				throw new Error("Peer tool did not finish");
+			};
+			return { name, messages, peer };
+		};
+		const primary = await session(P), follower = await session(F);
+		let alias = "";
+		for (let i = 0; i < 10; i++) {
+			alias = await primary.peer({ action: "servers" });
+			if (alias?.startsWith("laptop-")) break;
+			await Bun.sleep(300);
+		}
+		expect(alias).toMatch(/^laptop-[a-f0-9]{12}$/);
+		expect(await follower.peer({ action: "servers" })).toBe("primary");
+		await primary.peer({ action: "send", to: `${alias}/${follower.name}`, message: "hello across servers" });
+		const received = JSON.stringify(await follower.messages());
+		expect(received).toContain(`[from @primary/${primary.name}, another session via peer network;`);
+		expect(received).toContain("hello across servers");
+	}, 30_000);
 });

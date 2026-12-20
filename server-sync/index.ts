@@ -2735,7 +2735,17 @@ export default (pi: any) => {
 		}
 		return snap;
 	};
-	pi.registerMethod("snapshot", (params: unknown) => snapshot(params));
+	type PeerCaller = { role: string; device: string | null; extension?: string };
+	let syncedPeer: ((device: string, from: FollowerInfo) => void) | undefined;
+	pi.registerMethod("snapshot", async (params: unknown, _ctx: unknown, caller?: PeerCaller) => {
+		// Only a normal pull, not inspection or a code fetch. Never carry consent across a bridge reset.
+		const record = syncedPeer;
+		const from = record && caller?.role === "device" && caller.device && caller.extension === undefined &&
+			plain(params) && Array.isArray(params.offer) && !params.diagnostics && !params.codeOf ? followerFrom(params.from) : null;
+		const result = await snapshot(params);
+		if (from && caller?.device && record === syncedPeer) record?.(caller.device, from);
+		return result;
+	});
 
 	/** This server's environment parts, as a follower asked for them (filtered by this server's sync rules). */
 	const readEnvironment = async (parts: readonly Part[], rules: readonly SyncRule[] = activeRules()): Promise<Environment> => {
@@ -5438,6 +5448,7 @@ export default (pi: any) => {
 		});
 		stopPeers = () => {
 			registration++;
+			syncedPeer = undefined;
 			clearInterval(interval);
 			interval = undefined;
 			const drop = release;
@@ -5445,11 +5456,11 @@ export default (pi: any) => {
 			peers.reset();
 			try { drop?.(); } catch { log("Could not release the peer network"); }
 		};
-		pi.registerMethod("peerRelay", (params: unknown, _ctx: unknown, caller?: { role: string; device: string | null; extension?: string }) => {
+		pi.registerMethod("peerRelay", (params: unknown, _ctx: unknown, caller?: PeerCaller) => {
 			if (caller?.role !== "device" || !caller.device || caller.extension !== undefined) throw new Error("Paired server required");
 			if (!release || role() !== "primary") throw new Error("Peer network inactive");
 			// Explicit loss of authorization is different from a transient transport outage.
-			if (plain(params) && params.op === "poll" && !peerDirectory({ ...settings(), role: role() }).names.has(caller.device)) return { denied: true };
+			if (plain(params) && params.op === "poll" && settings().peerAuto !== true && !peerDirectory({ ...settings(), role: role() }).names.has(caller.device)) return { denied: true };
 			return peers.relay(params, { deviceId: caller.device });
 		});
 		armPeers = () => {
@@ -5457,7 +5468,10 @@ export default (pi: any) => {
 			if (gone || settings().peerEnabled !== true || isPaused()) return;
 			try {
 				if (role() === "follower") authorizedPair();
-				else if (!peerDirectory({ ...settings(), role: role() }).names.size) return;
+				else {
+					const directory = peerDirectory({ ...settings(), role: role() });
+					if (!directory.auto && !directory.names.size) return;
+				}
 				const current = registration;
 				const drop = pi.registerPeerNetwork((request: PeerRequest) => {
 					if (!release || current !== registration) return Promise.reject(new Error("Peer network inactive"));
@@ -5465,6 +5479,7 @@ export default (pi: any) => {
 				});
 				if (typeof drop !== "function") throw new Error("Missing peer release");
 				release = drop;
+				if (role() === "primary" && settings().peerAuto === true) syncedPeer = (id, from) => peers.synced(id, from);
 			} catch {
 				log("Peer network inactive: check pairing, aliases and whether another extension owns the bridge");
 				return;
@@ -5480,7 +5495,7 @@ export default (pi: any) => {
 	}
 	const peerPolicy = () => {
 		const s = settings();
-		return JSON.stringify([role(), s.paused, s.remoteUrl, s.peerEnabled, s.peerPrimary, s.peerAllowlist, s.peerRead, s.peerCreate]);
+		return JSON.stringify([role(), s.paused, s.remoteUrl, s.peerEnabled, s.peerPrimary, s.peerAuto, s.peerAllowlist, s.peerRead, s.peerCreate]);
 	};
 	let lastPolicy = peerPolicy();
 	let optedIn = settings().peerEnabled === true;
@@ -5560,7 +5575,7 @@ type PeerRequest = {
 };
 type PeerConfig = {
 	role: "primary" | "follower"; peerEnabled?: boolean; peerPrimary?: string;
-	peerAllowlist?: string; peerRead?: boolean; peerCreate?: boolean;
+	peerAuto?: boolean; peerAllowlist?: string; peerRead?: boolean; peerCreate?: boolean;
 };
 const peerName = (v: unknown): v is string => typeof v === "string" && /^[\p{L}\p{N}_-]{1,30}$/u.test(v);
 const peerText = (value: unknown): string => {
@@ -5588,6 +5603,8 @@ function peerRequest(raw: unknown): PeerRequest {
 function peerDirectory(cfg: PeerConfig) {
 	const primary = cfg.peerPrimary || "primary";
 	if (!peerName(primary)) throw new Error("Invalid primary alias");
+	const auto = cfg.peerAuto === true;
+	if (auto && cfg.peerAllowlist?.trim()) throw new Error("Choose either automatic discovery or an allowlist");
 	const names = new Map<string, string>();
 	const ids = new Map<string, string>();
 	for (const entry of (cfg.peerAllowlist ?? "").split(",")) {
@@ -5600,7 +5617,7 @@ function peerDirectory(cfg: PeerConfig) {
 		names.set(id, alias);
 		ids.set(alias.toLowerCase(), id);
 	}
-	return { primary, names, ids };
+	return { primary, names, ids, auto };
 }
 
 export function createPeerNetwork(io: {
@@ -5610,6 +5627,7 @@ export function createPeerNetwork(io: {
 	devices(): Promise<string[]>;
 }) {
 	const online = new Map<string, number>();
+	const pulls = new Map<string, { alias: string; until: number }>();
 	const pending = new Map<string, {
 		from: string | null; to: string; request: PeerRequest; sent: boolean;
 		finish(value?: string): void;
@@ -5620,7 +5638,38 @@ export function createPeerNetwork(io: {
 	function reset() {
 		generation++;
 		online.clear();
+		pulls.clear();
 		for (const job of pending.values()) job.finish();
+	}
+	function directory(cfg: PeerConfig) {
+		const dir = peerDirectory(cfg);
+		if (!dir.auto) return dir;
+		const now = Date.now();
+		for (const [id, entry] of pulls) {
+			if (entry.until <= now) {
+				pulls.delete(id);
+				online.delete(id);
+				for (const job of pending.values()) if (job.from === id || job.to === id) job.finish();
+				continue;
+			}
+			dir.names.set(id, entry.alias);
+			dir.ids.set(entry.alias.toLowerCase(), id);
+		}
+		return dir;
+	}
+	function synced(id: string, from: FollowerInfo) {
+		const cfg = io.config();
+		if (cfg.role !== "primary" || cfg.peerEnabled !== true || cfg.peerAuto !== true) return;
+		const dir = directory(cfg);
+		if (!pulls.has(id) && pulls.size >= 64) return;
+		// The reported name is cosmetic. Bind every address to the authenticated device, never from.id.
+		const label = from.name.replace(/^Server Sync · /, "").replace(/ \(.*\)$/, "");
+		const base = Array.from(label.replace(/[^\p{L}\p{N}_-]+/gu, "-").replace(/^-+|-+$/g, "")).slice(0, 17).join("") || "sync";
+		const suffix = createHash("sha256").update(id).digest("hex").slice(0, 12);
+		const alias = pulls.get(id)?.alias ?? `${base}-${suffix}`;
+		const key = alias.toLowerCase();
+		if (key === dir.primary.toLowerCase() || (dir.ids.has(key) && dir.ids.get(key) !== id)) return;
+		pulls.set(id, { alias, until: Date.now() + Math.min(600, Math.max(180, from.interval * 3)) * 1000 });
 	}
 	function enabled(epoch: number, role: PeerConfig["role"]) {
 		const cfg = io.config();
@@ -5637,7 +5686,7 @@ export function createPeerNetwork(io: {
 	async function route(request: PeerRequest, from: string | null, epoch: number): Promise<string> {
 		const devices = await io.devices();
 		const cfg = enabled(epoch, "primary");
-		const { primary, names, ids } = peerDirectory(cfg);
+		const { primary, names, ids } = directory(cfg);
 		const source = from === null ? primary : names.get(from);
 		if (!source || (from !== null && !devices.includes(from))) throw new Error("Peer device not allowed");
 		const live = (id: string) => devices.includes(id) && (online.get(id) ?? 0) > Date.now();
@@ -5672,7 +5721,8 @@ export function createPeerNetwork(io: {
 		try {
 			const result = await route(request, from, epoch);
 			if (from !== null && !(await io.devices()).includes(from)) throw new Error("Peer device revoked");
-			enabled(epoch, "primary");
+			const current = enabled(epoch, "primary");
+			if (from !== null && !directory(current).names.has(from)) throw new Error("Peer access expired");
 			return result;
 		} finally { active--; }
 	}
@@ -5680,7 +5730,9 @@ export function createPeerNetwork(io: {
 		const epoch = generation;
 		const cfg = enabled(epoch, "primary");
 		const id = caller?.deviceId;
-		const { names } = peerDirectory(cfg);
+		const { names, auto } = directory(cfg);
+		// A follower starts polling before its first pull. Do not permanently disarm it while waiting.
+		if (auto && id && !names.has(id) && plain(params) && params.op === "poll") return {};
 		if (!id || !names.has(id) || !plain(params)) throw new Error("Peer device not allowed");
 		if (params.op === "request") return dispatch(params.request, id, epoch);
 		if (params.op === "reply" && typeof params.id === "string") {
@@ -5689,7 +5741,7 @@ export function createPeerNetwork(io: {
 			const devices = await io.devices();
 			const current = enabled(epoch, "primary");
 			if (pending.get(params.id) !== job) throw new Error("Unknown peer request");
-			if (!devices.includes(id) || peerDirectory(current).names.get(id) !== names.get(id)) {
+			if (!devices.includes(id) || directory(current).names.get(id) !== names.get(id)) {
 				job.finish();
 				throw new Error("Peer device revoked");
 			}
@@ -5699,8 +5751,8 @@ export function createPeerNetwork(io: {
 		if (params.op !== "poll") throw new Error("Unknown peer operation");
 		// The host authenticates each poll. Recheck queued sources before exposing any content.
 		const devices = await io.devices();
-		enabled(epoch, "primary");
-		if (!devices.includes(id)) throw new Error("Peer device revoked");
+		const current = directory(enabled(epoch, "primary"));
+		if (!devices.includes(id) || !current.names.has(id)) throw new Error("Peer device revoked");
 		online.set(id, Date.now() + 10_000);
 		for (const [key, job] of pending) {
 			if (job.to !== id || job.sent) continue;
@@ -5734,5 +5786,5 @@ export function createPeerNetwork(io: {
 		enabled(epoch, role);
 		return peerText(result);
 	}
-	return { handle, relay, poll, reset };
+	return { handle, relay, poll, reset, synced };
 }

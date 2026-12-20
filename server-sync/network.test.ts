@@ -154,3 +154,63 @@ describe("paired peer network", () => {
 		expect(calls).toEqual([{ op: "poll" }]);
 	});
 });
+
+const from = { id: "0123456789abcdef", name: "hub", url: "", interval: 60 };
+function automatic() {
+	const f = fixture();
+	Object.assign(f.cfg, { peerAuto: true, peerAllowlist: "" });
+	return f;
+}
+
+describe("automatic peer discovery", () => {
+	test("same reported identity and primary name cannot redirect either follower", async () => {
+		const { a, b, c, primary, received } = automatic();
+		await a.poll(); // before sync: retry, not a permanent denial or a valid heartbeat
+		primary.synced("one", from);
+		primary.synced("two", from);
+		await expect(a.handle(discover)).rejects.toThrow("poll");
+		await a.poll(); await b.poll(); await c.poll();
+		await expect(c.handle(discover)).rejects.toThrow();
+		const [first, second] = (await primary.handle(discover)).split("\n");
+		expect(first).toMatch(/^hub-[a-f0-9]{12}$/);
+		expect(second).toMatch(/^hub-[a-f0-9]{12}$/);
+		expect(second).not.toBe(first);
+		expect(await a.handle(discover)).toBe(`hub\n${second}`);
+		expect(await a.handle({ ...send, server: "hub" })).toBe("done");
+		for (const sender of [a, primary]) {
+			const result = sender.handle({ ...send, server: second! });
+			await next(); await b.poll(); expect(await result).toBe("done");
+		}
+		expect(received.map(r => r.server)).toEqual([first, first, "hub"]);
+		for (const action of ["read", "create"] as const) {
+			await expect(a.handle({ ...send, server: "hub", action })).rejects.toThrow("not allowed");
+		}
+	});
+	test("expiry cancels queued sends, renewal requires polling again, revocation and reset block access", async () => {
+		const { a, b, primary, devices, received } = automatic();
+		try {
+			primary.synced("one", from); await a.poll();
+			primary.synced("two", { ...from, interval: 300 }); await b.poll();
+			const server = (await a.handle(discover)).split("\n")[1]!;
+			const failed = denied(a.handle({ ...send, server }));
+			await next(); setSystemTime(Date.now() + 181_000);
+			await b.poll(); expect(await failed).toBe(true);
+			expect(received).toHaveLength(0);
+			await a.poll(); await expect(a.handle(discover)).rejects.toThrow();
+			primary.synced("one", from);
+			await expect(a.handle(discover)).rejects.toThrow("poll"); await a.poll();
+			devices.shift(); await expect(a.handle(discover)).rejects.toThrow();
+			expect(await b.handle(discover)).toBe("hub");
+			primary.reset(); await b.poll(); await expect(b.handle(discover)).rejects.toThrow();
+		} finally { setSystemTime(); }
+	});
+	test("reserved generated alias and mixed policies fail closed", async () => {
+		const { cfg, primary, a } = automatic();
+		primary.synced("one", from); await a.poll();
+		cfg.peerPrimary = (await primary.handle(discover)).toUpperCase(); primary.reset();
+		primary.synced("one", from); await a.poll();
+		await expect(a.handle(discover)).rejects.toThrow();
+		cfg.peerAllowlist = "ok=one";
+		await expect(a.poll()).rejects.toThrow("automatic");
+	});
+});

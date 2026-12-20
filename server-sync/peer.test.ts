@@ -129,7 +129,7 @@ afterAll(() => {
 describe("connecting by address alone", () => {
 	test("only an opted-in primary owns the bridge; conflicts leave sync methods available", async () => {
 		const data = ownData();
-		const settings = { role: "primary", peerEnabled: false, peerAllowlist: "", paused: false, interval: 30 };
+		const settings = { role: "primary", peerEnabled: false, peerAuto: false, peerAllowlist: "", paused: false, interval: 30 };
 		let change!: () => void;
 		let conflict = true, registrations = 0, releases = 0;
 		let handle!: (req: unknown) => Promise<string>;
@@ -173,9 +173,29 @@ describe("connecting by address alone", () => {
 			settings.peerEnabled = false; change();
 			expect(poll).toThrow("inactive");
 			expect([registrations, releases]).toEqual([3, 2]);
-			settings.peerEnabled = true; change();
+			settings.peerEnabled = true; settings.peerAuto = true; change();
+			expect(poll).toThrow("inactive"); // cannot mix policies
+			settings.peerAllowlist = ""; change();
+			const pull = methods.get("snapshot")!;
+			const caller = { role: "device", device: "one" };
+			const params = { offer: [], from: { id: "0123456789abcdef", name: "laptop" } };
+			const list = () => handle({ action: "servers", sender: "dev", server: "" });
+			for (const other of [undefined, { ...caller, role: "admin" }, { ...caller, extension: "other" }, { ...caller, device: "two" }]) {
+				await pull(params, null, other);
+			}
+			await pull({ ...params, diagnostics: true }, null, caller);
+			await pull({ from: params.from }, null, caller);
+			await poll(); expect(await list()).toContain("No other");
+			await pull(params, null, caller);
+			expect(await list()).toContain("No other");
+			await poll(); expect(await list()).toMatch(/^laptop-/);
+			const pending = pull(params, null, caller);
+			settings.paused = true; change();
+			expect(poll).toThrow("inactive");
+			settings.paused = false; change(); await pending;
+			await poll(); expect(await list()).toContain("No other");
 		} finally { for (const stop of unload) stop(); }
-		expect(releases).toBe(3);
+		expect(releases).toBe(4);
 		expect(poll).toThrow("inactive");
 	});
 
