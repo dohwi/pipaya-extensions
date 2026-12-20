@@ -1271,9 +1271,9 @@ export default (pi: any) => {
 			return null;
 		}
 	};
-	let network: ReturnType<typeof createPeerNetwork> | undefined;
+	let stopPeers: (() => void) | undefined;
 	const writePeer = (peer: Peer | null) => {
-		network?.reset();
+		stopPeers?.();
 		const file = peerFile();
 		if (!peer) return rmSync(file, { force: true });
 		mkdirSync(join(file, ".."), { recursive: true, mode: 0o700 });
@@ -3247,7 +3247,7 @@ export default (pi: any) => {
 	 * A token typed in by hand is used as-is, so a peer too old for codes still works.
 	 */
 	pi.registerMethod("connect", async (params: unknown, _ctx: unknown, caller?: { role: string; extension?: string }) => {
-		if (caller ? caller.role !== "admin" || caller.extension !== undefined : network || settings().peerEnabled === true) throw new Error("Only an administrator can change the primary");
+		if (caller ? caller.role !== "admin" || caller.extension !== undefined : stopPeers || settings().peerEnabled === true) throw new Error("Only an administrator can change the primary");
 		const input = (params ?? {}) as { url?: unknown; token?: unknown; code?: unknown };
 		const url = String(input.url ?? "").trim().replace(/\/+$/, "");
 		if (!url) throw new Error("a peer address is required");
@@ -5399,8 +5399,15 @@ export default (pi: any) => {
 	};
 	let armPeers: (() => void) | undefined;
 	if (typeof pi.registerPeerNetwork === "function" && typeof pi.localPeer === "function") {
+		let release: (() => void) | undefined;
+		let interval: ReturnType<typeof setInterval> | undefined;
+		let registration = 0;
+		const checkPair = () => {
+			try { return authorizedPair(); }
+			catch (err) { stopPeers?.(); throw err; }
+		};
 		const peers = createPeerNetwork({
-			config: () => ({ ...settings(), role: role(), peerEnabled: !gone && !isPaused() && settings().peerEnabled === true }),
+			config: () => ({ ...settings(), role: role(), peerEnabled: !!release && !gone && !isPaused() && settings().peerEnabled === true }),
 			local: request => pi.localPeer(request),
 			devices: async () => {
 				const res = await own("GET", "/devices/tokens");
@@ -5409,38 +5416,67 @@ export default (pi: any) => {
 			},
 			remote: async params => {
 				// Never fall back to a legacy admin token, follow redirects or send to an edited address.
-				const pair = authorizedPair();
+				const current = registration;
+				const pair = checkPair();
 				try {
 					const res = await fetch(`${pair.url}/server-extensions/server-sync/methods/peerRelay`, {
 						method: "POST", redirect: "error", signal: AbortSignal.timeout(15_000),
 						headers: { authorization: `Bearer ${pair.token}`, "content-type": "application/json" },
 						body: JSON.stringify(params),
 					});
+					if (current === registration && (res.status === 401 || res.status === 403)) stopPeers?.();
 					if (res.ok) {
 						const { result } = await res.json() as { result: unknown };
-						if (authorizedPair().peerGrant === pair.peerGrant) return result;
+						if (current === registration && checkPair().peerGrant === pair.peerGrant) {
+							if (plain(result) && result.denied === true) stopPeers?.();
+							else return result;
+						}
 					}
 				} catch { /* do not expose the address, credentials or remote errors */ }
 				throw new Error("Peer relay unavailable or request denied; check pairing and permissions");
 			},
 		});
-		network = peers;
-		pi.registerPeerNetwork(peers.handle);
+		stopPeers = () => {
+			registration++;
+			clearInterval(interval);
+			interval = undefined;
+			const drop = release;
+			release = undefined;
+			peers.reset();
+			try { drop?.(); } catch { log("Could not release the peer network"); }
+		};
 		pi.registerMethod("peerRelay", (params: unknown, _ctx: unknown, caller?: { role: string; device: string | null; extension?: string }) => {
 			if (caller?.role !== "device" || !caller.device || caller.extension !== undefined) throw new Error("Paired server required");
+			if (!release || role() !== "primary") throw new Error("Peer network inactive");
+			// Explicit loss of authorization is different from a transient transport outage.
+			if (plain(params) && params.op === "poll" && !peerDirectory({ ...settings(), role: role() }).names.has(caller.device)) return { denied: true };
 			return peers.relay(params, { deviceId: caller.device });
 		});
-		const poll = () => { void peers.poll().catch(() => { /* retry next tick, never replay a message */ }); };
-		let interval: ReturnType<typeof setInterval> | undefined;
 		armPeers = () => {
-			clearInterval(interval);
-			if (gone || role() !== "follower" || settings().peerEnabled !== true || isPaused()) return;
+			stopPeers?.();
+			if (gone || settings().peerEnabled !== true || isPaused()) return;
+			try {
+				if (role() === "follower") authorizedPair();
+				else if (!peerDirectory({ ...settings(), role: role() }).names.size) return;
+				const current = registration;
+				const drop = pi.registerPeerNetwork((request: PeerRequest) => {
+					if (!release || current !== registration) return Promise.reject(new Error("Peer network inactive"));
+					return peers.handle(request);
+				});
+				if (typeof drop !== "function") throw new Error("Missing peer release");
+				release = drop;
+			} catch {
+				log("Peer network inactive: check pairing, aliases and whether another extension owns the bridge");
+				return;
+			}
+			if (role() !== "follower") return;
+			const poll = () => { void peers.poll().catch(() => { /* retry next tick, never replay a message */ }); };
 			interval = setInterval(poll, 1500);
 			interval.unref?.();
 			poll();
 		};
 		armPeers();
-		pi.on("extension_unload", () => { clearInterval(interval); peers.reset(); });
+		pi.on("extension_unload", stopPeers);
 	}
 	const peerPolicy = () => {
 		const s = settings();
@@ -5450,7 +5486,7 @@ export default (pi: any) => {
 	let optedIn = settings().peerEnabled === true;
 	pi.settings.onChange(() => {
 		const enabled = settings().peerEnabled === true;
-		if (network && enabled !== optedIn) {
+		if (stopPeers && enabled !== optedIn) {
 			optedIn = enabled;
 			const pair = readPeer();
 			granted = enabled && role() === "follower" && pair && pair.url === peerUrl() && pair.token.startsWith("hdt_")
@@ -5458,7 +5494,7 @@ export default (pi: any) => {
 			if (pair && pair.peerGrant !== granted) writePeer({ ...pair, peerGrant: granted });
 		}
 		const policy = peerPolicy();
-		if (policy !== lastPolicy) { lastPolicy = policy; network?.reset(); armPeers?.(); }
+		if (policy !== lastPolicy) { lastPolicy = policy; armPeers?.(); }
 		refresh();
 	});
 	pi.on("extension_unload", () => {
@@ -5579,7 +5615,7 @@ export function createPeerNetwork(io: {
 		finish(value?: string): void;
 	}>();
 	let generation = 0;
-	let polling = false;
+	let polling: number | undefined;
 	let active = 0;
 	function reset() {
 		generation++;
@@ -5605,6 +5641,7 @@ export function createPeerNetwork(io: {
 		const source = from === null ? primary : names.get(from);
 		if (!source || (from !== null && !devices.includes(from))) throw new Error("Peer device not allowed");
 		const live = (id: string) => devices.includes(id) && (online.get(id) ?? 0) > Date.now();
+		if (from !== null && !live(from)) throw new Error("Peer must poll before making requests");
 		if (request.action === "servers") {
 			const others = [...names].filter(([id]) => id !== from && live(id)).map(([, name]) => name);
 			if (from !== null) others.unshift(primary);
@@ -5649,16 +5686,22 @@ export function createPeerNetwork(io: {
 		if (params.op === "reply" && typeof params.id === "string") {
 			const job = pending.get(params.id);
 			if (!job?.sent || job.to !== id) throw new Error("Unknown peer request");
+			const devices = await io.devices();
+			const current = enabled(epoch, "primary");
+			if (pending.get(params.id) !== job) throw new Error("Unknown peer request");
+			if (!devices.includes(id) || peerDirectory(current).names.get(id) !== names.get(id)) {
+				job.finish();
+				throw new Error("Peer device revoked");
+			}
 			job.finish(params.failed === true ? undefined : peerText(params.result));
 			return {};
 		}
 		if (params.op !== "poll") throw new Error("Unknown peer operation");
 		// The host authenticates each poll. Recheck queued sources before exposing any content.
-		online.set(id, Date.now() + 10_000);
-		if (![...pending.values()].some(job => job.to === id && !job.sent)) return {};
 		const devices = await io.devices();
 		enabled(epoch, "primary");
 		if (!devices.includes(id)) throw new Error("Peer device revoked");
+		online.set(id, Date.now() + 10_000);
 		for (const [key, job] of pending) {
 			if (job.to !== id || job.sent) continue;
 			if (job.from !== null && !devices.includes(job.from)) { job.finish(); continue; }
@@ -5668,10 +5711,10 @@ export function createPeerNetwork(io: {
 		return {};
 	}
 	async function poll() {
-		if (polling) return;
+		if (polling === generation) return;
 		const epoch = generation;
 		enabled(epoch, "follower");
-		polling = true;
+		polling = epoch;
 		try {
 			const job = await io.remote({ op: "poll" });
 			const cfg = enabled(epoch, "follower");
@@ -5680,7 +5723,7 @@ export function createPeerNetwork(io: {
 			try { result = await deliver(peerRequest(job.request), cfg); } catch { /* never forward exceptions */ }
 			enabled(epoch, "follower");
 			await io.remote({ op: "reply", id: job.id, ...(result === undefined ? { failed: true } : { result }) });
-		} finally { polling = false; }
+		} finally { if (polling === epoch) polling = undefined; }
 	}
 	async function handle(raw: PeerRequest) {
 		const epoch = generation;

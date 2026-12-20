@@ -42,6 +42,9 @@ describe("paired peer network", () => {
 	});
 	test("primary and follower routes, server identity and strict field projection", async () => {
 		const { a, b, primary, received } = fixture();
+		await expect(a.handle(discover)).rejects.toThrow("poll");
+		await expect(a.handle({ ...send, server: "hub" })).rejects.toThrow("poll");
+		await a.poll();
 		await expect(a.handle(send)).rejects.toThrow("unavailable");
 		await b.poll();
 		expect(await a.handle(discover)).toBe("hub\n맥북");
@@ -59,6 +62,7 @@ describe("paired peer network", () => {
 	});
 	test("read/create require destination permission, never source permission", async () => {
 		const { a, b, cfg, received } = fixture();
+		await a.poll();
 		await b.poll();
 		for (const action of ["read", "create"] as const) {
 			const r = { ...send, action };
@@ -74,6 +78,7 @@ describe("paired peer network", () => {
 	});
 	test("revoked sources cannot deliver queued work; revoked targets disappear immediately", async () => {
 		const { a, b, devices, primary, received } = fixture();
+		await a.poll();
 		await b.poll();
 		const failed = denied(a.handle(send));
 		await next(); devices.shift(); await b.poll(); expect(await failed).toBe(true);
@@ -84,6 +89,7 @@ describe("paired peer network", () => {
 	});
 	test("only the intended recipient can answer once; polling never replays", async () => {
 		const { a, b, primary } = fixture();
+		await a.poll();
 		await b.poll();
 		const result = a.handle(send);
 		await next();
@@ -91,15 +97,31 @@ describe("paired peer network", () => {
 		const reply = { op: "reply", id: job.id, result: "ok" };
 		expect(await primary.relay({ op: "poll" }, { deviceId: "two" })).toEqual({});
 		await expect(primary.relay(reply, { deviceId: "one" })).rejects.toThrow();
-		await primary.relay(reply, { deviceId: "two" });
+		const replies = await Promise.allSettled([primary.relay(reply, { deviceId: "two" }), primary.relay(reply, { deviceId: "two" })]);
+		expect(replies.filter(r => r.status === "fulfilled")).toHaveLength(1);
 		expect(await result).toBe("ok");
 		await expect(primary.relay(reply, { deviceId: "two" })).rejects.toThrow();
+	});
+	test("revocation or reset while checking a reply prevents its acceptance", async () => {
+		for (const reset of [false, true]) {
+			const { a, b, devices, primary } = fixture();
+			await a.poll(); await b.poll();
+			const failed = denied(a.handle(send));
+			await next();
+			const job = await primary.relay({ op: "poll" }, { deviceId: "two" }) as { id: string };
+			const reply = primary.relay({ op: "reply", id: job.id, result: "stale" }, { deviceId: "two" });
+			if (reset) primary.reset();
+			else devices.splice(1, 1);
+			await expect(reply).rejects.toThrow(reset ? "changed" : "revoked");
+			expect(await failed).toBe(true);
+		}
 	});
 	test("invalid requests never reach agents; bounded queues reset on settings changes", async () => {
 		const { a, b, primary, received } = fixture();
 		for (const bad of [{ sender: "bad\nname" }, { action: "delete" }, { name: "bad/name" }, { message: "x".repeat(8001) }, { action: "read", count: 41 }]) {
 			await expect(a.handle({ ...send, ...bad, server: "hub" } as Request)).rejects.toThrow();
 		}
+		await a.poll();
 		await b.poll();
 		const pending = Array.from({ length: 8 }, () => denied(a.handle(send)));
 		await next();
@@ -115,6 +137,7 @@ describe("paired peer network", () => {
 		try {
 			setSystemTime(Date.now() + 11_000);
 			expect(await primary.handle(discover)).not.toContain("맥북");
+			await expect(b.handle(discover)).rejects.toThrow("poll");
 			await b.poll();
 			expect(await primary.handle(discover)).toContain("맥북");
 		} finally { setSystemTime(); }
