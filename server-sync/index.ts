@@ -1261,17 +1261,19 @@ export default (pi: any) => {
 	 * (the status line or any checkbox) and the follower went back to redeeming a code already used.
 	 */
 	const peerFile = () => join(typeof pi.dataDir === "string" && pi.dataDir ? pi.dataDir : join(dataDir(), "extension-data", SELF_ID), "peer.json");
-	type Peer = { url: string; token: string; code: string };
+	type Peer = { url: string; token: string; code: string; peerGrant?: string };
 	const readPeer = (): Peer | null => {
 		try {
 			const v: unknown = JSON.parse(readFileSync(peerFile(), "utf8"));
 			if (!plain(v) || typeof v.url !== "string" || typeof v.token !== "string" || !v.token) return null;
-			return { url: v.url, token: v.token, code: typeof v.code === "string" ? v.code : "" };
+			return { url: v.url, token: v.token, code: typeof v.code === "string" ? v.code : "", peerGrant: typeof v.peerGrant === "string" ? v.peerGrant : undefined };
 		} catch {
 			return null;
 		}
 	};
+	let stopPeers: (() => void) | undefined;
 	const writePeer = (peer: Peer | null) => {
+		stopPeers?.();
 		const file = peerFile();
 		if (!peer) return rmSync(file, { force: true });
 		mkdirSync(join(file, ".."), { recursive: true, mode: 0o700 });
@@ -3244,7 +3246,8 @@ export default (pi: any) => {
 	 * Connect to a peer with the address and the one-time code it shows: redeem the code for its token, then pull.
 	 * A token typed in by hand is used as-is, so a peer too old for codes still works.
 	 */
-	pi.registerMethod("connect", async (params: unknown) => {
+	pi.registerMethod("connect", async (params: unknown, _ctx: unknown, caller?: { role: string; extension?: string }) => {
+		if (caller ? caller.role !== "admin" || caller.extension !== undefined : stopPeers || settings().peerEnabled === true) throw new Error("Only an administrator can change the primary");
 		const input = (params ?? {}) as { url?: unknown; token?: unknown; code?: unknown };
 		const url = String(input.url ?? "").trim().replace(/\/+$/, "");
 		if (!url) throw new Error("a peer address is required");
@@ -3254,7 +3257,7 @@ export default (pi: any) => {
 		const token = typed || (given ? await redeemPeerCode(url, given) : "");
 		if (!token) throw new Error("a peer address and its code are required");
 		writePeer({ url, token, code: given && !typed ? codeDigest(given) : "" });
-		pi.settings.set({ ...withoutToken(settings()), role: "follower", remoteUrl: url });
+		pi.settings.set({ ...withoutToken(settings()), peerEnabled: false, peerRead: false, peerCreate: false, role: "follower", remoteUrl: url });
 		const applied = await pull();
 		return { applied, ...status() };
 	});
@@ -5144,7 +5147,7 @@ export default (pi: any) => {
 			rejected = null;
 			lastError = null;
 			writePeer({ url, token, code: codeDigest(pasted) });
-			pi.settings.set({ ...withoutToken(settings()), remoteUrl: url, shareCode: "" });
+			pi.settings.set({ ...withoutToken(settings()), peerEnabled: false, peerRead: false, peerCreate: false, remoteUrl: url, shareCode: "" });
 			arm();
 			log(`redeemed the peer's code at ${url}`);
 			// Pull now: the page should say "connected" right after the save, not one interval later.
@@ -5283,7 +5286,7 @@ export default (pi: any) => {
 				previewRowsCache = null;
 				editingRules = false;
 				rulesPreviewCache = null;
-				pi.settings.set({ ...withoutToken(settings()), remoteUrl: "", shareCode: "" });
+				pi.settings.set({ ...withoutToken(settings()), peerEnabled: false, peerRead: false, peerCreate: false, remoteUrl: "", shareCode: "" });
 				arm(true);
 				showStatus();
 			} else if (e.id === "resume-sync") {
@@ -5384,7 +5387,116 @@ export default (pi: any) => {
 		clearInterval(tick);
 		clearTimeout(bootTick);
 	});
-	pi.settings.onChange(refresh);
+	// Keep consent with the private pairing, never in a snapshot or in editable manifest fields.
+	// Re-pairing (even at the same URL) writes a fresh record without this grant.
+	const peerIdentity = (pair: Peer) => codeDigest(JSON.stringify([pair.url, pair.token]));
+	let granted = readPeer()?.peerGrant;
+	const authorizedPair = () => {
+		const pair = readPeer();
+		if (!pair || !granted || pair.peerGrant !== granted || peerIdentity(pair) !== granted ||
+			!pair.token.startsWith("hdt_") || pair.url !== peerUrl()) throw new Error("Pair this follower and enable peer access first");
+		return pair;
+	};
+	let armPeers: (() => void) | undefined;
+	if (typeof pi.registerPeerNetwork === "function" && typeof pi.localPeer === "function") {
+		let release: (() => void) | undefined;
+		let interval: ReturnType<typeof setInterval> | undefined;
+		let registration = 0;
+		const checkPair = () => {
+			try { return authorizedPair(); }
+			catch (err) { stopPeers?.(); throw err; }
+		};
+		const peers = createPeerNetwork({
+			config: () => ({ ...settings(), role: role(), peerEnabled: !!release && !gone && !isPaused() && settings().peerEnabled === true }),
+			local: request => pi.localPeer(request),
+			devices: async () => {
+				const res = await own("GET", "/devices/tokens");
+				if (!res.ok || !Array.isArray(res.body?.tokens)) throw new Error("Cannot verify peer devices");
+				return res.body.tokens.map((t: { id: string }) => t.id);
+			},
+			remote: async params => {
+				// Never fall back to a legacy admin token, follow redirects or send to an edited address.
+				const current = registration;
+				const pair = checkPair();
+				try {
+					const res = await fetch(`${pair.url}/server-extensions/server-sync/methods/peerRelay`, {
+						method: "POST", redirect: "error", signal: AbortSignal.timeout(15_000),
+						headers: { authorization: `Bearer ${pair.token}`, "content-type": "application/json" },
+						body: JSON.stringify(params),
+					});
+					if (current === registration && (res.status === 401 || res.status === 403)) stopPeers?.();
+					if (res.ok) {
+						const { result } = await res.json() as { result: unknown };
+						if (current === registration && checkPair().peerGrant === pair.peerGrant) {
+							if (plain(result) && result.denied === true) stopPeers?.();
+							else return result;
+						}
+					}
+				} catch { /* do not expose the address, credentials or remote errors */ }
+				throw new Error("Peer relay unavailable or request denied; check pairing and permissions");
+			},
+		});
+		stopPeers = () => {
+			registration++;
+			clearInterval(interval);
+			interval = undefined;
+			const drop = release;
+			release = undefined;
+			peers.reset();
+			try { drop?.(); } catch { log("Could not release the peer network"); }
+		};
+		pi.registerMethod("peerRelay", (params: unknown, _ctx: unknown, caller?: { role: string; device: string | null; extension?: string }) => {
+			if (caller?.role !== "device" || !caller.device || caller.extension !== undefined) throw new Error("Paired server required");
+			if (!release || role() !== "primary") throw new Error("Peer network inactive");
+			// Explicit loss of authorization is different from a transient transport outage.
+			if (plain(params) && params.op === "poll" && !peerDirectory({ ...settings(), role: role() }).names.has(caller.device)) return { denied: true };
+			return peers.relay(params, { deviceId: caller.device });
+		});
+		armPeers = () => {
+			stopPeers?.();
+			if (gone || settings().peerEnabled !== true || isPaused()) return;
+			try {
+				if (role() === "follower") authorizedPair();
+				else if (!peerDirectory({ ...settings(), role: role() }).names.size) return;
+				const current = registration;
+				const drop = pi.registerPeerNetwork((request: PeerRequest) => {
+					if (!release || current !== registration) return Promise.reject(new Error("Peer network inactive"));
+					return peers.handle(request);
+				});
+				if (typeof drop !== "function") throw new Error("Missing peer release");
+				release = drop;
+			} catch {
+				log("Peer network inactive: check pairing, aliases and whether another extension owns the bridge");
+				return;
+			}
+			if (role() !== "follower") return;
+			const poll = () => { void peers.poll().catch(() => { /* retry next tick, never replay a message */ }); };
+			interval = setInterval(poll, 1500);
+			interval.unref?.();
+			poll();
+		};
+		armPeers();
+		pi.on("extension_unload", stopPeers);
+	}
+	const peerPolicy = () => {
+		const s = settings();
+		return JSON.stringify([role(), s.paused, s.remoteUrl, s.peerEnabled, s.peerPrimary, s.peerAllowlist, s.peerRead, s.peerCreate]);
+	};
+	let lastPolicy = peerPolicy();
+	let optedIn = settings().peerEnabled === true;
+	pi.settings.onChange(() => {
+		const enabled = settings().peerEnabled === true;
+		if (stopPeers && enabled !== optedIn) {
+			optedIn = enabled;
+			const pair = readPeer();
+			granted = enabled && role() === "follower" && pair && pair.url === peerUrl() && pair.token.startsWith("hdt_")
+				? peerIdentity(pair) : undefined;
+			if (pair && pair.peerGrant !== granted) writePeer({ ...pair, peerGrant: granted });
+		}
+		const policy = peerPolicy();
+		if (policy !== lastPolicy) { lastPolicy = policy; armPeers?.(); }
+		refresh();
+	});
 	pi.on("extension_unload", () => {
 		gone = true;
 		if (timer) clearTimeout(timer);
@@ -5439,4 +5551,188 @@ function firstAddress(): string {
 	} catch {
 		return "";
 	}
+}
+
+// Peer traffic is transient and separate from sync snapshots, backups and conflict resolution.
+type PeerRequest = {
+	action: "servers" | "list" | "send" | "read" | "create";
+	server: string; sender: string; name?: string; message?: string; count?: number;
+};
+type PeerConfig = {
+	role: "primary" | "follower"; peerEnabled?: boolean; peerPrimary?: string;
+	peerAllowlist?: string; peerRead?: boolean; peerCreate?: boolean;
+};
+const peerName = (v: unknown): v is string => typeof v === "string" && /^[\p{L}\p{N}_-]{1,30}$/u.test(v);
+const peerText = (value: unknown): string => {
+	if (typeof value !== "string" || value.length > 32_000) throw new Error("Invalid or oversized peer response");
+	return value;
+};
+
+/** Rebuild, never spread an inbound object into localPeer (no cwd, model, tools, etc.). */
+function peerRequest(raw: unknown): PeerRequest {
+	if (!plain(raw) || !peerName(raw.sender)) throw new Error("Invalid peer sender");
+	const { action, sender, server, name, message, count } = raw;
+	if (action === "servers") return { action, sender, server: "" };
+	if (!peerName(server)) throw new Error("Invalid peer address");
+	if (action === "list") return { action, sender, server };
+	if (action === "read" && peerName(name) && (count === undefined || (typeof count === "number" && Number.isInteger(count) && count >= 1 && count <= 40))) {
+		return { action, sender, server, ...(count === undefined ? {} : { count }), name };
+	}
+	if ((action === "send" || action === "create") && typeof message === "string" && message.trim() && message.length <= 8000) {
+		if (action === "create") return { action, sender, server, message };
+		if (peerName(name)) return { action, sender, server, name, message };
+	}
+	throw new Error("Invalid peer request");
+}
+
+function peerDirectory(cfg: PeerConfig) {
+	const primary = cfg.peerPrimary || "primary";
+	if (!peerName(primary)) throw new Error("Invalid primary alias");
+	const names = new Map<string, string>();
+	const ids = new Map<string, string>();
+	for (const entry of (cfg.peerAllowlist ?? "").split(",")) {
+		if (!entry.trim()) continue;
+		const [alias, id, extra] = entry.split("=").map(s => s.trim());
+		if (!peerName(alias) || !id || id.startsWith("hdt_") || !/^[a-zA-Z0-9_-]{1,64}$/.test(id) || extra !== undefined || ids.size >= 64 ||
+			alias.toLowerCase() === primary.toLowerCase() || ids.has(alias.toLowerCase()) || names.has(id)) {
+			throw new Error("Invalid or duplicate peer allowlist entry");
+		}
+		names.set(id, alias);
+		ids.set(alias.toLowerCase(), id);
+	}
+	return { primary, names, ids };
+}
+
+export function createPeerNetwork(io: {
+	config(): PeerConfig;
+	local(request: PeerRequest): Promise<string>;
+	remote(params: unknown): Promise<unknown>;
+	devices(): Promise<string[]>;
+}) {
+	const online = new Map<string, number>();
+	const pending = new Map<string, {
+		from: string | null; to: string; request: PeerRequest; sent: boolean;
+		finish(value?: string): void;
+	}>();
+	let generation = 0;
+	let polling: number | undefined;
+	let active = 0;
+	function reset() {
+		generation++;
+		online.clear();
+		for (const job of pending.values()) job.finish();
+	}
+	function enabled(epoch: number, role: PeerConfig["role"]) {
+		const cfg = io.config();
+		if (epoch !== generation || cfg.peerEnabled !== true || cfg.role !== role) throw new Error("Peer network disabled or changed");
+		return cfg;
+	}
+	async function deliver(request: PeerRequest, cfg: PeerConfig) {
+		if (request.action === "servers" || (request.action === "read" && cfg.peerRead !== true) || (request.action === "create" && cfg.peerCreate !== true)) {
+			throw new Error("Peer action not allowed on destination");
+		}
+		try { return peerText(await io.local(request)); }
+		catch { throw new Error("Local peer action failed"); }
+	}
+	async function route(request: PeerRequest, from: string | null, epoch: number): Promise<string> {
+		const devices = await io.devices();
+		const cfg = enabled(epoch, "primary");
+		const { primary, names, ids } = peerDirectory(cfg);
+		const source = from === null ? primary : names.get(from);
+		if (!source || (from !== null && !devices.includes(from))) throw new Error("Peer device not allowed");
+		const live = (id: string) => devices.includes(id) && (online.get(id) ?? 0) > Date.now();
+		if (from !== null && !live(from)) throw new Error("Peer must poll before making requests");
+		if (request.action === "servers") {
+			const others = [...names].filter(([id]) => id !== from && live(id)).map(([, name]) => name);
+			if (from !== null) others.unshift(primary);
+			return others.join("\n") || "No other peer servers online.";
+		}
+		const target = request.server.toLowerCase();
+		const inbound = { ...request, server: source };
+		if (target === primary.toLowerCase() && from !== null) return deliver(inbound, cfg);
+		const to = ids.get(target);
+		if (!to || to === from || !live(to)) throw new Error("Peer server unavailable");
+		if ([...pending.values()].filter(job => job.to === to).length >= 8) throw new Error("Peer queue full");
+		return new Promise<string>((resolve, reject) => {
+			const id = randomBytes(16).toString("hex");
+			const finish = (value?: string) => {
+				clearTimeout(timer);
+				pending.delete(id);
+				if (value === undefined) reject(new Error("Peer request failed or timed out; delivery uncertain"));
+				else resolve(value);
+			};
+			const timer = setTimeout(finish, 12_000);
+			pending.set(id, { from, to, request: inbound, sent: false, finish });
+		});
+	}
+	async function dispatch(raw: unknown, from: string | null, epoch: number) {
+		if (active >= 32) throw new Error("Peer network busy");
+		const request = peerRequest(raw);
+		active++;
+		try {
+			const result = await route(request, from, epoch);
+			if (from !== null && !(await io.devices()).includes(from)) throw new Error("Peer device revoked");
+			enabled(epoch, "primary");
+			return result;
+		} finally { active--; }
+	}
+	async function relay(params: unknown, caller: { deviceId?: string } | null) {
+		const epoch = generation;
+		const cfg = enabled(epoch, "primary");
+		const id = caller?.deviceId;
+		const { names } = peerDirectory(cfg);
+		if (!id || !names.has(id) || !plain(params)) throw new Error("Peer device not allowed");
+		if (params.op === "request") return dispatch(params.request, id, epoch);
+		if (params.op === "reply" && typeof params.id === "string") {
+			const job = pending.get(params.id);
+			if (!job?.sent || job.to !== id) throw new Error("Unknown peer request");
+			const devices = await io.devices();
+			const current = enabled(epoch, "primary");
+			if (pending.get(params.id) !== job) throw new Error("Unknown peer request");
+			if (!devices.includes(id) || peerDirectory(current).names.get(id) !== names.get(id)) {
+				job.finish();
+				throw new Error("Peer device revoked");
+			}
+			job.finish(params.failed === true ? undefined : peerText(params.result));
+			return {};
+		}
+		if (params.op !== "poll") throw new Error("Unknown peer operation");
+		// The host authenticates each poll. Recheck queued sources before exposing any content.
+		const devices = await io.devices();
+		enabled(epoch, "primary");
+		if (!devices.includes(id)) throw new Error("Peer device revoked");
+		online.set(id, Date.now() + 10_000);
+		for (const [key, job] of pending) {
+			if (job.to !== id || job.sent) continue;
+			if (job.from !== null && !devices.includes(job.from)) { job.finish(); continue; }
+			job.sent = true; // at most once, even if the HTTP response is lost
+			return { id: key, request: job.request };
+		}
+		return {};
+	}
+	async function poll() {
+		if (polling === generation) return;
+		const epoch = generation;
+		enabled(epoch, "follower");
+		polling = epoch;
+		try {
+			const job = await io.remote({ op: "poll" });
+			const cfg = enabled(epoch, "follower");
+			if (!plain(job) || typeof job.id !== "string" || !/^[0-9a-f]{32}$/.test(job.id)) return;
+			let result: string | undefined;
+			try { result = await deliver(peerRequest(job.request), cfg); } catch { /* never forward exceptions */ }
+			enabled(epoch, "follower");
+			await io.remote({ op: "reply", id: job.id, ...(result === undefined ? { failed: true } : { result }) });
+		} finally { if (polling === epoch) polling = undefined; }
+	}
+	async function handle(raw: PeerRequest) {
+		const epoch = generation;
+		const role = io.config().role;
+		enabled(epoch, role);
+		if (role === "primary") return dispatch(raw, null, epoch);
+		const result = await io.remote({ op: "request", request: peerRequest(raw) });
+		enabled(epoch, role);
+		return peerText(result);
+	}
+	return { handle, relay, poll, reset };
 }
