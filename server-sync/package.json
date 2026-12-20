@@ -1,6 +1,6 @@
 {
   "name": "pipaya-extension-server-sync",
-  "version": "0.22.1",
+  "version": "0.23.0",
   "description": "Keeps two pipaya servers in step, both ways, with .gitignore-style file-based sync rules (`syncignore`). The primary wins a conflict. Secrets and local code only when explicitly allowed.",
   "license": "MIT",
   "author": "dohwi",
@@ -102,6 +102,57 @@
         "label": "동기화 일시 중지",
         "default": false,
         "description": "켜면 자동 동기화(팔로워)와 동기화 응답(기준 서버)을 멈춥니다. 백업을 복원한 뒤 다시 덮어쓰이는 것을 막을 때 쓰세요."
+      },
+      {
+        "key": "peerEnabled",
+        "type": "boolean",
+        "label": "서버 간 세션 연결",
+        "description": "허용한 서버끼리 세션 목록을 보고 메시지를 보낼 수 있습니다. 메시지를 받으면 에이전트가 실행될 수 있습니다. 연결 후 각 서버에서 켜세요.",
+        "default": false
+      },
+      {
+        "key": "peerPrimary",
+        "type": "string",
+        "label": "기준 서버 별칭",
+        "description": "다른 서버에서 이 서버를 부를 이름입니다. 글자, 숫자, 밑줄, 하이픈만 사용하세요(최대 30자).",
+        "default": "primary",
+        "when": {
+          "key": "role",
+          "equals": "primary"
+        }
+      },
+      {
+        "key": "peerAllowlist",
+        "type": "string",
+        "label": "허용할 팔로워",
+        "description": "별칭=기기ID 형식으로 쉼표로 구분하세요. 예: desktop=기기ID,맥북=다른기기ID. 토큰은 입력하지 마세요. 비워 두면 모두 차단합니다.",
+        "default": "",
+        "when": {
+          "key": "role",
+          "equals": "primary"
+        }
+      },
+      {
+        "key": "peerRead",
+        "type": "boolean",
+        "label": "다른 서버에서 대화 읽기 허용",
+        "description": "허용한 서버에서 이 서버의 최근 대화 내용을 읽을 수 있습니다. 대화에 민감한 정보가 포함될 수 있습니다.",
+        "default": false,
+        "when": {
+          "key": "peerEnabled",
+          "equals": true
+        }
+      },
+      {
+        "key": "peerCreate",
+        "type": "boolean",
+        "label": "다른 서버에서 세션 만들기 허용",
+        "description": "허용한 서버에서 이 서버의 기본 설정으로 새 에이전트 세션을 시작할 수 있습니다.",
+        "default": false,
+        "when": {
+          "key": "peerEnabled",
+          "equals": true
+        }
       }
     ],
     "translations": {
@@ -124,7 +175,17 @@
         "켜면 팔로워가 요청할 때 이 서버의 모델 API 키와 확장 토큰을 건네줍니다(로그인으로 연결한 계정은 제외). 팔로워가 내 서버일 때만 켜세요. 끄면 비밀값은 절대 나가지 않습니다.": "When on, this server hands its model API keys and extension tokens to a follower that asks (accounts connected by login are excluded). Turn it on only when the follower is your own server. Off: no secret ever leaves.",
         "동기화 일시 중지": "Pause sync",
         "켜면 자동 동기화(팔로워)와 동기화 응답(기준 서버)을 멈춥니다. 백업을 복원한 뒤 다시 덮어쓰이는 것을 막을 때 쓰세요.": "Pauses automatic sync (follower) and sync responses (primary). Useful after restoring a backup so changes are not overwritten again.",
-        "기준: 팔로워와 설정을 맞추고, 양쪽에서 같은 항목을 바꾸면 이 서버 값이 이깁니다. 팔로워: 동기화 규칙(syncignore)에 따라 기준 서버와 양방향으로 맞춥니다.": "Primary: keeps followers in step; when both changed the same item, this server wins. Follower: keeps this server in step with the primary both ways according to your sync rules (syncignore)."
+        "기준: 팔로워와 설정을 맞추고, 양쪽에서 같은 항목을 바꾸면 이 서버 값이 이깁니다. 팔로워: 동기화 규칙(syncignore)에 따라 기준 서버와 양방향으로 맞춥니다.": "Primary: keeps followers in step; when both changed the same item, this server wins. Follower: keeps this server in step with the primary both ways according to your sync rules (syncignore).",
+        "서버 간 세션 연결": "Connect sessions across servers",
+        "허용한 서버끼리 세션 목록을 보고 메시지를 보낼 수 있습니다. 메시지를 받으면 에이전트가 실행될 수 있습니다. 연결 후 각 서버에서 켜세요.": "Allowed servers can list sessions and send messages that may start an agent run. Turn this on separately on each server after pairing.",
+        "기준 서버 별칭": "Primary alias",
+        "다른 서버에서 이 서버를 부를 이름입니다. 글자, 숫자, 밑줄, 하이픈만 사용하세요(최대 30자).": "How other servers address this one. Use letters, digits, underscores or hyphens (up to 30 characters).",
+        "허용할 팔로워": "Allowed followers",
+        "별칭=기기ID 형식으로 쉼표로 구분하세요. 예: desktop=기기ID,맥북=다른기기ID. 토큰은 입력하지 마세요. 비워 두면 모두 차단합니다.": "Enter comma-separated alias=deviceID pairs, e.g. desktop=deviceID,laptop=otherID. Never enter a token. Leave empty to block all followers.",
+        "다른 서버에서 대화 읽기 허용": "Allow remote transcript reads",
+        "허용한 서버에서 이 서버의 최근 대화 내용을 읽을 수 있습니다. 대화에 민감한 정보가 포함될 수 있습니다.": "Allowed servers can read recent messages on this server. Messages may contain sensitive information.",
+        "다른 서버에서 세션 만들기 허용": "Allow remote session creation",
+        "허용한 서버에서 이 서버의 기본 설정으로 새 에이전트 세션을 시작할 수 있습니다.": "Allowed servers can start new agent sessions here using this server’s defaults."
       }
     }
   },

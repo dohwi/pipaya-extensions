@@ -2,10 +2,29 @@
 
 An extension that keeps one pipaya server (the **follower**) and another (the **primary**) in step, both ways: its settings and, box by box, what is installed there — extensions, their settings, skill files, helper roles, the global AGENTS.md and model providers — so two servers you use behave the same without configuring each by hand.
 
-The settings page is in Korean: `pipaya.settings` labels are plain strings with no per-language form, and the author's servers are Korean.
+The settings form is available in English and Korean.
 
 One file on purpose (`index.ts`): a server from before 0.8.4 busts the module cache for the entry file alone, so a
 folder extension kept running its old helper after a reload and failed with "Export named X not found".
+
+## Optional cross-server sessions (0.23.0)
+
+Requires a pipaya server with the Server Sync peer bridge on **each** machine. Pair followers normally first. No new port or incoming connection to a follower is required. Leave the feature off unless you trust every participating server: a message can start an agent run with the destination’s permissions.
+
+1. On the primary, find each paired server’s **device ID** (`GET /devices/tokens` → `tokens[].id` as administrator). Verify which pairing belongs to which machine. Never paste a bearer token, connection code or URL into the allowlist.
+2. Under Server Sync, set **Primary alias** (default `primary`) and **Allowed followers**, e.g. `desktop=0123456789abcdef,맥북=fedcba9876543210` using your actual IDs. Up to 64 unique pairs; use unique aliases of 1–30 letters, digits, `_` or `-`, ignoring case. Blank blocks all followers; invalid or duplicate entries fail closed. A display name alone grants nothing.
+3. Turn on **Connect sessions across servers** on the primary and each participating follower. All permitted servers can see each other’s session lists (including titles and paths) and send messages. On each **destination**, turn on remote transcript reading and/or session creation only if needed. All three permissions default off and stay on that server; they are not synced.
+4. Ask the agent to use `peer(action="servers")`, then `peer(action="list", server="desktop")` or `peer(action="send", to="맥북/review", message="Please review the latest change.")`. Local `@name` still means this server. Remote creation uses the destination’s defaults. No file sharing or remote session administration.
+
+The primary relays the text in memory, not end-to-end encrypted. Use HTTPS or a trusted private network. The pairing credential is used only for authentication, never forwarded to another follower. No settings, keys or files are attached to peer requests. Messages, session metadata and transcripts can themselves contain secrets: do not send them or enable reads for untrusted peers. The primary authenticates the sending **server**, not a human or an individual session on it.
+
+Followers poll about every 1.5 seconds. A silent follower disappears after 10 seconds. The primary queues at most 8 calls per destination and accepts 32 concurrent calls; queued requests time out after 12 seconds and are never automatically redelivered. A timeout does not prove a message was not delivered. Check before retrying. Pause sync or disable the feature to stop participating. Remove a mapping to withdraw access, or revoke the paired device to stop both sync and peer access. Pairing again requires a fresh ID and opt-in.
+
+### 서버 간 세션 연결
+
+먼저 각 서버를 연결하세요. 기준 서버에서 **허용할 팔로워**에 `desktop=기기ID,맥북=다른기기ID` 형식으로 입력합니다. 연결 토큰이 아니라 기준 서버의 기기 ID를 사용하세요. 기준 서버와 참여할 팔로워에서 각각 **서버 간 세션 연결**을 켜면 `peer(action="servers")`로 상대를 찾고 `@맥북/review` 같은 주소로 메시지를 보낼 수 있습니다. 대화 읽기와 세션 만들기는 받는 서버에서 별도로 허용해야 합니다. 설정은 다른 서버에 복사되지 않습니다.
+
+허용한 서버는 세션 제목과 경로를 볼 수 있고, 보낸 메시지로 에이전트를 실행할 수 있습니다. 기준 서버가 메시지와 응답을 중계하므로 신뢰할 수 있는 서버끼리만 연결하고 민감한 내용은 보내지 마세요. 동기화를 일시 중지하거나 연결 기능을 끄면 참여가 중단됩니다. 접근을 차단하려면 허용 목록에서 지우거나 기기 연결을 취소하세요.
 
 ## What it syncs
 
