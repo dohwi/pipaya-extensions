@@ -33,7 +33,7 @@ path, a program this machine starts, or a runtime file.
 | Item | Stays on each server |
 |---|---|
 | Settings rows | a row named like a secret (`api_key`, `github_token`), a row holding a secret (by field name, a filled secret container, or too deep to tell) or a machine-bound value; `default_workdir` (built-in rule `settings/default_workdir`, re-include with `!settings/default_workdir`); the per-project parts of `skills` and `disabled_subagents`. A malformed row from a peer is skipped, never applied. |
-| MCP servers | `stdio` servers, a `command` without transport, a machine-bound URL; header and env values (sent only with both secret switches on and `mcpSecrets: true` on the follower; this server's own always stay). Only the schema's public fields travel. While this server keeps a header for a server, that server's address stays too, and a peer's header lands only on the same address as the peer's. A server holding this server's own header is never removed by a peer (it stays as this server's own). A name local on either side is left alone on both. A primary older than 0.19 gets no MCP push (its whole-row format would replace local servers). |
+| MCP servers | Only common HTTP(S) entries travel, including `displayName`, `enabled`, tool filters, `skills`, `allowSkills` and the matching icon. Local programs, paths, loopback and credential-bearing URLs stay local even under `!mcp/*`. Existing credentials never move to another URL or disappear on peer deletion. A primary older than 0.19 gets no MCP push. |
 | Extension settings | fields the manifest marks `secret`/`password` or named like one, and any value with such a field inside; machine-bound values; any address-like value (by field name, a URL, a `host:port`, or such a value nested in an object) while this server keeps a token and the peer's names another server (or none). A field once marked secret here stays secret (`secret-fields.json`), even if a peer's manifest drops the mark; if that record cannot be read or written, extensions are not synced. An extension whose declarations cannot be read sends and takes nothing, and is left out of backups. |
 | Extension folders | every file the sync does not manage (dependencies, caches, hidden files, binaries, files too large to copy) carries over when an extension is replaced; if one cannot, the folder stays as it was. |
 | Packaged roles, templates, icons and raster assets | yes, including tracked removals | |
@@ -108,6 +108,7 @@ app never clobber hand-edited server rules (and server file edits never wipe cli
 | `agents-md` | `~/.agents/AGENTS.md` (`AGENTS.md` also works) |
 | `providers/<id>` | Custom model providers (`custom_providers`) |
 | `agent-extensions/<name>` | `~/.agents/extensions` files and folders (requires **직접 만든 확장도 복사**) |
+| `secrets/mcp/<name>` | Off by default. To fill missing credentials from the primary, enable both secret switches and add the literal `!secrets/mcp/docs` (replace `docs` with the MCP name) as the last matching rule on **both** servers. Wildcards and older peers do not opt in. Local values win. |
 | `secrets/providers/<id>` | Model API keys (requires both secret switches) |
 | `secrets/extensions/<id>[/<key>]` | Extension secret settings (requires both secret switches) |
 
@@ -303,7 +304,17 @@ of the items that actually changed is saved to `extension-data/server-sync/backu
 a server without it (the old way). `server.test.ts` starts two real servers, each its own process, and runs only with a
 pipaya checkout: `PIPAYA_APP=/path/to/pipaya/server bun test`.
 
-## Methods and agent tool
+## Methods and agent tools
+
+The `server_sync` agent tool accepts `action: "status" | "compare" | "diagnose" | "repair" | "sync" | "history"`.
+Use it on the follower for a live comparison; the primary cannot initiate a connection back to a follower.
+`sync` is the normal **bidirectional** operation, including deletion propagation. It is not a repair.
+
+- `compare` — compare live portable values by path, not the last sync timestamp. `items` contains `primaryHash`, `followerHash`, `reason` (`same`, `different`, `missing` on the follower, `local-only`, `ignored`, `conflict`, `auth-required`) and `repairable`. Missing or excluded hashes are `null`. Authentication checks indicate missing fields, not whether a credential works.
+- `diagnose` — also compare each local MCP PNG with the bytes published under its `mcp:<name>` key by `GET /tool-icons?scope=server` on each server.
+- `repair` — preview by default. Review `planned`, then pass `apply: true` and optionally `paths: ["icons/mcp/search.png"]`. All three actions accept exact `paths`. Repair rechecks the live state, requires a primary reporting its role, saves a local backup before writing, and never pushes, prunes, installs, transfers secrets or falls back to direct database writes. Untracked differences and follower edits require review. Existing bidirectional schedules remain unchanged.
+- `history` — recent operations since load and retained backup summaries (not their contents).
+
 
 - `snapshot` — the primary's side: `{ keys, settings, ignoredMcp?, extensions?, environment?, push }`.
 - `code` — the primary's side: `{ url, code }`, a fresh pairing code for this server.
@@ -315,5 +326,8 @@ pipaya checkout: `PIPAYA_APP=/path/to/pipaya/server bun test`.
 - `backups` — `{ backups: { id, at, reason, summary }[] }`, newest first.
 - `restore` — `{ id? }` restores the given backup (or the latest one when omitted) and returns `{ id, restored }`.
 - Agent tool `server_sync_rules` — lets an AI agent `inspect`, `set`, `add`, `remove`, `reset`, or `test` this server's `syncignore` rules without ever touching `settings.json` or secrets.
+  - `migrate_mcp` previews removing a single adjacent `mcp/*`, `!mcp/search` pair from a follower's server file. **Do not apply if search-only was intentional.** Review local eligibility changes and remember that portable peer-only and future MCPs may also sync in both directions. Other rules and the UI file stay intact.
+  - `migrate_subagents` moves local `<name>.md` and its optional `<name>.png` to `<name>/SUBAGENT.md` and `<name>/icon.png`. Byte-identical duplicates keep the folder copy; differing files, unsafe paths or case collisions block the batch. Unpaired PNGs and other folder assets stay untouched. Coordinate all peers to avoid recreating old files.
+  - Both are local dry runs unless repeated with `apply` set to the returned `previewId` after explicit approval. Changed inputs require a fresh preview. Before changing originals, the tool saves them and a manifest in a private `migration-*` folder in extension data (separate from sync history). On an I/O failure check for partial changes against that backup; never overwrite a subsequently edited file.
 
 The follower also emits an ephemeral `synced` event (`{ keys, at }`) to connected clients whenever a pull changed something.

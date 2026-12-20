@@ -40,6 +40,9 @@ const as = <T>(s: typeof P, fn: () => T): T => {
 	try { return fn(); } finally { use(F); }
 };
 
+// Stop fixture timers before another suite reuses the process-wide database path.
+const unloads: (() => void)[] = [];
+const on = (event: string, fn: () => void) => { if (event === "extension_unload") unloads.push(fn); };
 const boot = (s: typeof P, settings: Record<string, unknown>) => {
 	const methods = new Map<string, (p?: unknown) => unknown>();
 	const dataDir = mkdtempSync(join(root, "ext-"));
@@ -49,7 +52,7 @@ const boot = (s: typeof P, settings: Record<string, unknown>) => {
 		home: s.home,
 		dataDir,
 		settings: { get: () => settings, set: (n: Record<string, unknown>) => { for (const k of Object.keys(settings)) delete settings[k]; Object.assign(settings, n); return settings; }, onChange: () => () => {} },
-		log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => void methods.set(n, f), emit: () => {}, on: () => {},
+		log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => void methods.set(n, f), emit: () => {}, on,
 	}));
 	return methods;
 };
@@ -140,6 +143,7 @@ beforeAll(() => {
 });
 
 afterAll(() => {
+	while (unloads.length) unloads.pop()!();
 	globalThis.fetch = realFetch;
 	delete process.env.PIPAYA_PORT;
 	peer.stop(true);
@@ -384,7 +388,7 @@ describe("a pulled extension that lacks a secret here", () => {
 			home: F.home, dataDir: mkdtempSync(join(root, "ext-")),
 			settings: { get: () => settings, set: (n: Record<string, unknown>) => { for (const k of Object.keys(settings)) delete settings[k]; Object.assign(settings, n); return settings; }, onChange: () => () => {} },
 			ui: { setPanel: (n: unknown) => void panels.push(JSON.stringify(n)), onEvent: () => {} },
-			log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => { if (n === "sync") (globalThis as Record<string, unknown>).__sync = f; }, emit: () => {}, on: () => {},
+			log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => { if (n === "sync") (globalThis as Record<string, unknown>).__sync = f; }, emit: () => {}, on,
 		}));
 		await as(F, () => (globalThis as unknown as { __sync: () => Promise<unknown> }).__sync());
 		const page = panels.at(-1)!;
@@ -484,12 +488,12 @@ describe("what never leaves a machine by default", () => {
 		expect((await f.sync()).applied).toEqual([]);
 	});
 
-	test("with secrets on both sides, an MCP header this server lacks comes along; one it has stays", async () => {
+	test("both secret switches and broad rules alone do not opt in to any MCP", async () => {
 		primary = boot(P, { role: "primary", shareSecrets: true });
 		setRow(P.db, "mcp_servers", [{ name: "docs", enabled: true, transport: "http", url: "https://doc.example/mcp", headers: { Authorization: "Bearer primary-token" } }]);
 		setRow(F.db, "mcp_servers", []);
 		await follower({ syncApp: true, syncSecrets: true }).sync();
-		expect(row(F.db, "mcp_servers")[0].headers).toEqual({ Authorization: "Bearer primary-token" });
+		expect(row(F.db, "mcp_servers")[0].headers).toBeUndefined();
 	});
 
 	test("a settings row with a secret field or a local address stays; a voice row pointing at a LAN host travels", async () => {
@@ -610,7 +614,7 @@ describe("review: what a peer cannot take away", () => {
 		as(F, () => factory({
 			home: F.home, dataDir,
 			settings: { get: () => settings, set: (x: Record<string, unknown>) => { Object.assign(settings, x); return settings; }, onChange: () => () => {} },
-			log: () => {}, registerMethod: (name: string, fn: (p?: unknown) => unknown) => void methods.set(name, fn), emit: () => {}, on: () => {},
+			log: () => {}, registerMethod: (name: string, fn: (p?: unknown) => unknown) => void methods.set(name, fn), emit: () => {}, on,
 		}));
 		await as(F, () => methods.get("sync")!());
 		const got = readFileSync(join(F.data, "extensions", "nest", "settings.json"), "utf8");
@@ -654,7 +658,7 @@ describe("two ways: what changed on one side goes to the other, the primary wins
 		as(F, () => factory({
 			home: F.home, dataDir,
 			settings: { get: () => settings, set: (n: Record<string, unknown>) => { for (const k of Object.keys(settings)) delete settings[k]; Object.assign(settings, n); return settings; }, onChange: () => () => {} },
-			log: () => {}, registerMethod: (n: string, fn: (p?: unknown) => unknown) => void methods.set(n, fn), emit: () => {}, on: () => {},
+			log: () => {}, registerMethod: (n: string, fn: (p?: unknown) => unknown) => void methods.set(n, fn), emit: () => {}, on,
 		}));
 		f = { methods, settings, sync: () => as(F, () => methods.get("sync")!()) as Promise<{ applied: string[] }> };
 		await f.sync();
@@ -786,7 +790,7 @@ describe("what belongs to one PC", () => {
 		as(P, () => factory({
 			home: P.home, dataDir: primaryData,
 			settings: { get: () => ({ role: "primary" }), set: (n: Record<string, unknown>) => n, onChange: () => () => {} },
-			log: () => {}, registerMethod: (n: string, fn: (p?: unknown) => unknown) => void primary.set(n, fn), emit: () => {}, on: () => {},
+			log: () => {}, registerMethod: (n: string, fn: (p?: unknown) => unknown) => void primary.set(n, fn), emit: () => {}, on,
 		}));
 		const panels: string[] = [];
 		const settings: Record<string, unknown> = { role: "follower", remoteUrl: `http://127.0.0.1:${peer.port}`, remoteToken: "t", syncApp: true };
@@ -797,7 +801,7 @@ describe("what belongs to one PC", () => {
 			home: F.home, dataDir,
 			settings: { get: () => settings, set: (n: Record<string, unknown>) => { Object.assign(settings, n); return settings; }, onChange: () => () => {} },
 			ui: { setPanel: (n: unknown) => void panels.push(JSON.stringify(n)), onEvent: () => {} },
-			log: () => {}, registerMethod: (n: string, fn: (p?: unknown) => unknown) => void methods.set(n, fn), emit: () => {}, on: () => {},
+			log: () => {}, registerMethod: (n: string, fn: (p?: unknown) => unknown) => void methods.set(n, fn), emit: () => {}, on,
 		}));
 		const sync = () => as(F, () => methods.get("sync")!()) as Promise<{ applied: string[] }>;
 		await sync();
@@ -836,7 +840,7 @@ describe("automatic pre-change backups and restore", () => {
 			home: s.home,
 			dataDir,
 			settings: { get: () => settings, set: (n: Record<string, unknown>) => { for (const k of Object.keys(settings)) delete settings[k]; Object.assign(settings, n); return settings; }, onChange: () => () => {} },
-			log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => void methods.set(n, f), emit: () => {}, on: () => {},
+			log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => void methods.set(n, f), emit: () => {}, on,
 		}));
 		return { methods, backupDir: join(dataDir, "backups") };
 	};
@@ -963,7 +967,7 @@ describe("automatic pre-change backups and restore", () => {
 			home: F.home, dataDir,
 			settings: { get: () => settings, set: (n: Record<string, unknown>) => { Object.assign(settings, n); return settings; }, onChange: () => () => {} },
 			ui: { setPanel: (n: unknown) => void panels.push(n), onEvent: (fn: typeof onEvent) => { onEvent = fn; } },
-			log: () => {}, registerMethod: (n: string, fn: (p?: unknown) => unknown) => void methods.set(n, fn), emit: () => {}, on: () => {},
+			log: () => {}, registerMethod: (n: string, fn: (p?: unknown) => unknown) => void methods.set(n, fn), emit: () => {}, on,
 		}));
 
 		await as(F, () => methods.get("sync")!());
