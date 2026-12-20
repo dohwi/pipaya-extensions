@@ -225,14 +225,17 @@ export function withLocalParts(key: string, incoming: unknown, current: unknown)
 	return incoming;
 }
 
-/** An MCP server that belongs to this machine: a program it starts (stdio), or an address on this machine itself. */
-export const localMcp = (e: Record<string, unknown> | undefined): boolean =>
-	!!e && (e.transport === "stdio" || (e.transport === undefined && typeof e.command === "string") || machineBound(e.url) !== null);
+/** Only portable HTTP endpoints travel. Even an explicit inclusion cannot start or replace a local program. */
+export function localMcp(e: Record<string, unknown> | undefined): boolean {
+	if (!e) return false;
+	if ((e.transport !== undefined && e.transport !== "http") || e.command || e.args || e.inheritEnv || typeof e.url !== "string") return true;
+	if (!/^https?:\/\//i.test(e.url.trim()) || !URL.canParse(e.url) || machineBound(e.url)) return true;
+	return !!machineBound([e.displayName, e.skills, e.allowTools, e.denyTools]);
+}
 /** The fields of an MCP server that hold secrets (header values, environment values). */
 const MCP_SECRET_FIELDS = ["headers", "env"] as const;
-/** An MCP server without its secrets: what every side compares and what travels without the secret switches. */
 /** The fields of an MCP server that travel (the server's own schema, less `headers` and `env`): anything else stays. */
-const MCP_PUBLIC = new Set(["name", "enabled", "transport", "command", "args", "inheritEnv", "url", "allowTools", "denyTools", "skills", "allowSkills"]);
+const MCP_PUBLIC = new Set(["name", "displayName", "enabled", "transport", "url", "allowTools", "denyTools", "skills", "allowSkills"]);
 export function mcpPublic(e: Record<string, unknown>): Record<string, unknown> {
 	return Object.fromEntries(Object.entries(e).filter(([k]) => MCP_PUBLIC.has(k)));
 }
@@ -256,21 +259,27 @@ export const mcpHasSecret = (e: Record<string, unknown> | undefined): boolean =>
 export function mcpMerged(incoming: Record<string, unknown>, current: Record<string, unknown> | undefined, secrets: boolean): Record<string, unknown> {
 	const out: Record<string, unknown> = mcpPublic(incoming);
 	// A header kept here was entered for this server's address: it never goes to another one. The address stays then.
-	const sameServer = sameOrigin(current?.url, incoming.url);
-	if (mcpHasSecret(current) && !sameServer) {
-		out.url = current!.url;
-		if (current!.transport !== undefined) out.transport = current!.transport;
-	}
+	const sameServer = current?.url === incoming.url;
+	if (current && (localMcp(current) || localMcp(incoming) || (mcpHasSecret(current) && !sameServer))) return current;
 	// A peer's header was entered for the peer's address: it lands only where this server's address is the same one
 	// (a new server here takes the peer's address, so it is the same).
 	const takeTheirs = secrets && (!current || sameServer);
 	for (const f of MCP_SECRET_FIELDS) {
 		const mine = current && plainObject(current[f]) ? (current[f] as Record<string, unknown>) : {};
 		const theirs = takeTheirs && plainObject(incoming[f]) ? (incoming[f] as Record<string, unknown>) : {};
-		const merged: Record<string, unknown> = {};
-		for (const [k, v] of Object.entries(theirs)) if (typeof v === "string" && v) merged[k] = v;
-		for (const [k, v] of Object.entries(mine)) if (typeof v === "string" && (v || !(k in merged))) merged[k] = v;
-		if (Object.keys(merged).length) out[f] = merged;
+		const merged = new Map(Object.entries(mine).filter(([, v]) => typeof v === "string"));
+		// HTTP header names are case-insensitive. A second spelling must not shadow a local credential.
+		const canonical = (k: string) => f === "headers" ? k.toLowerCase() : k;
+		const keys = new Map([...merged.keys()].map(k => [canonical(k), k]));
+		for (const [k, v] of Object.entries(theirs)) {
+			if (typeof v !== "string" || !v) continue;
+			const key = keys.get(canonical(k)) ?? k;
+			if (!merged.get(key)) {
+				merged.set(key, v);
+				keys.set(canonical(k), key);
+			}
+		}
+		if (merged.size) out[f] = Object.fromEntries(merged);
 	}
 	return out;
 }
@@ -324,6 +333,12 @@ interface DatabaseLike {
 
 /** What a primary serves: the rows it mirrors and the keys they cover. */
 interface Snapshot {
+	diagnostics?: {
+		role: "primary" | "follower";
+		excluded: Record<string, "ignored" | "local-only">;
+		authFields: Record<string, string[]>;
+		icons?: Record<string, string>;
+	};
 	keys: string[];
 	settings: Record<string, unknown>;
 	/** MCP server names hidden by the primary's own syncignore (so a follower never mistakes them for deleted). */
@@ -763,7 +778,7 @@ function writeIfChanged(file: string, text: string): boolean {
  * says a file is excluded by local sync rules and must stay). A folder only here stays: a follower keeps what it added
  * itself. A symlinked folder here is someone's own link and is left alone.
  */
-function applyFolders(root: string, theirs: Record<string, FileSet>, label: string, preserve?: (name: string, rel: string) => boolean): string[] {
+function applyFolders(root: string, theirs: Record<string, FileSet>, label: string, preserve?: (name: string, rel: string) => boolean, pruneMissing = true): string[] {
 	const changed: string[] = [];
 	for (const [name, files] of Object.entries(theirs)) {
 		if (!SAFE_NAME.test(name) || !plain(files)) continue;
@@ -799,7 +814,7 @@ function applyFolders(root: string, theirs: Record<string, FileSet>, label: stri
 				touched = true;
 			}
 		};
-		prune(dir);
+		if (pruneMissing) prune(dir);
 		if (touched) changed.push(`${label}:${name}`);
 	}
 	return changed;
@@ -1088,6 +1103,17 @@ export function matchSyncPath(rules: readonly SyncRule[], path: string): { ignor
 	return { ignored, matchedBy };
 }
 
+/** Only a literal, winning !secrets/mcp/<name> opts in. Broad secret rules and legacy booleans never do. */
+export function mcpSecretNames(rules: readonly SyncRule[], enabled: boolean): Set<string> {
+	const names = new Set<string>();
+	if (!enabled) return names;
+	for (const rule of rules) {
+		const name = /^secrets\/mcp\/([a-zA-Z0-9_-]{1,32})$/.exec(rule.pattern)?.[1];
+		if (name && rule.negate && matchSyncPath(rules, rule.pattern).matchedBy === rule && !matchSyncPath(rules, `mcp/${name}`).ignored) names.add(name);
+	}
+	return names;
+}
+
 /**
  * Whether any item under `ns` (which may be multi-segment like `"secrets/providers"`, plus optional trailing sub-aspect
  * `sub` such as `"settings"` / `"install"` / `"client"` / `"code"` for `"extensions"`) might be included by `rules`.
@@ -1176,7 +1202,7 @@ export function defaultRulesText(role: "primary" | "follower", legacySettings?: 
 
 /** Index an `mcp_servers` row array by trimmed server name. */
 function mcpMap(value: unknown): Record<string, Record<string, unknown>> {
-	const out: Record<string, Record<string, unknown>> = {};
+	const out: Record<string, Record<string, unknown>> = Object.create(null);
 	if (!Array.isArray(value)) return out;
 	for (const entry of value) {
 		if (!plain(entry) || typeof entry.name !== "string") continue;
@@ -1194,7 +1220,7 @@ function mcpArray(current: unknown, next: Record<string, Record<string, unknown>
 		for (const entry of current) {
 			if (!plain(entry) || typeof entry.name !== "string") continue;
 			const name = entry.name.trim();
-			if (name && name in next && !seen.has(name)) {
+			if (name && Object.hasOwn(next, name) && !seen.has(name)) {
 				out.push(next[name]!);
 				seen.add(name);
 			}
@@ -1543,9 +1569,9 @@ export default (pi: any) => {
 		if (!why) return null;
 		return why !== "secret" && why !== "secret-url" && explicitlyIncluded(rules, `settings/${key}`) ? null : why;
 	};
-	/** An MCP server that stays on this server: a local program or address, unless `!mcp/<name>` asks for it. */
-	const mcpStays = (rules: readonly SyncRule[], name: string, entry: Record<string, unknown> | undefined): boolean =>
-		localMcp(entry) && !(machineBound(entry?.url) !== "secret-url" && explicitlyIncluded(rules, `mcp/${name}`));
+	/** A local endpoint stays regardless of re-inclusions. Apply the same rule to its icon. */
+	const mcpStays = (rules: readonly SyncRule[], name: string, entry: Record<string, unknown> | undefined) =>
+		localMcp(entry) || isIgnoredPath(rules, `mcp/${name}`);
 	/**
 	 * This server's rows as they travel: the portable part of each (`portableRow`), without the rows that stay here.
 	 * `mcp_servers` is returned whole: its servers are judged one by one.
@@ -2042,6 +2068,7 @@ export default (pi: any) => {
 
 	/** A manual pull from the page is running: its button shows that. */
 	let pulling = false;
+	let activePulls = 0;
 
 	let selectedBackupId = "";
 	let confirmRestoreId: string | null = null;
@@ -2604,27 +2631,43 @@ export default (pi: any) => {
 
 	// ---- what a peer reads: the rows this server mirrors and the keys they cover ----
 
-	pi.registerMethod("snapshot", async (params: unknown): Promise<Snapshot> => {
-		if (isPaused()) throw new Error("sync is paused on the primary");
+	const snapshot = async (params: unknown, local = false): Promise<Snapshot> => {
+		if (!local && isPaused()) throw new Error("sync is paused on the primary");
 		const rules = activeRules();
 		// A follower (0.20.0+) offers the rows it holds: one this server lacks is mirrored too (it goes up), unless excluded here.
 		const wanted = allowedKeys(withOffered(keys(), plain(params) ? params.offer : undefined), rules);
 		// A row that stays here (a secret, this machine's address or folder) is left out of the list too: the follower keeps its own.
 		const { rows: rawSettings, staying } = travelRows(wanted, rules);
 		const list = wanted.filter((k) => !staying.includes(k));
+		const authFields: Record<string, string[]> = Object.create(null);
 		let ignoredMcp: string[] | undefined;
 		if ("mcp_servers" in rawSettings) {
 			// MCP header and environment values travel only when both sides turned secrets on (like model API keys).
-			const withMcpSecrets = settings().shareSecrets === true && plain(params) && params.mcpSecrets === true;
+			const allowed = mcpSecretNames(rules, role() === "primary" && settings().shareSecrets === true);
+			const requested = new Set(plain(params) && Array.isArray(params.mcpSecrets) ? params.mcpSecrets : []);
 			const allMcp = mcpMap(rawSettings.mcp_servers);
-			const kept: Record<string, Record<string, unknown>> = {};
+			const kept: Record<string, Record<string, unknown>> = Object.create(null);
 			const hidden: string[] = [];
 			for (const [name, entry] of Object.entries(allMcp)) {
-				if (isIgnoredPath(rules, `mcp/${name}`) || mcpStays(rules, name, entry)) { hidden.push(name); continue; }
-				kept[name] = withMcpSecrets && !isIgnoredPath(rules, `secrets/mcp/${name}`) ? mcpWithSecrets(entry) : mcpPublic(entry);
+				if (mcpStays(rules, name, entry)) { hidden.push(name); continue; }
+				if (plain(params) && params.diagnostics && mcpHasSecret(entry)) {
+					// Compare field presence, never send their values or a digest of those values.
+					authFields[`mcp/${name}`] = MCP_SECRET_FIELDS.flatMap(field => Object.entries(plain(entry[field]) ? entry[field] : {})
+						.filter(([, value]) => typeof value === "string" && value.trim())
+						.map(([key]) => itemHash([field, field === "headers" ? key.toLowerCase() : key])));
+				}
+				kept[name] = allowed.has(name) && requested.has(name) ? mcpWithSecrets(entry) : mcpPublic(entry);
 			}
 			rawSettings.mcp_servers = mcpArray(rawSettings.mcp_servers, kept);
 			if (hidden.length) ignoredMcp = hidden;
+		}
+		// An excluded name can be absent here. Its omission must not delete the follower's own entry.
+		if (plain(params) && Array.isArray(params.offerMcp)) {
+			const hidden = new Set(ignoredMcp);
+			for (const name of params.offerMcp.slice(0, MAX_KEYS)) {
+				if (typeof name === "string" && /^[a-zA-Z0-9_-]{1,32}$/.test(name) && isIgnoredPath(rules, `mcp/${name}`)) hidden.add(name);
+			}
+			if (hidden.size) ignoredMcp = [...hidden];
 		}
 		const snap: Snapshot = {
 			keys: list,
@@ -2677,8 +2720,20 @@ export default (pi: any) => {
 			const srvList = env.serverExtensions ?? (await installedServerExtensions()).filter((e) => !isIgnoredPath(rules, `extensions/${e.id}/install`));
 			env.serverExtensions = srvList.map((e) => (codeOf.includes(e.id) ? { ...e, files: extensionFiles(e.id) } : e));
 		}
+		if (plain(params) && params.diagnostics) {
+			// Never enumerate excluded names on the wire: only answer for paths already offered.
+			const offered = Array.isArray(params.paths) ? params.paths.filter((v): v is string => typeof v === "string" && v.length <= 420).slice(0, 5000) : [];
+			const inspection = await inspectRules(undefined, offered);
+			const excluded: NonNullable<Snapshot["diagnostics"]>["excluded"] = Object.create(null);
+			for (const [i, item] of (local ? inspection.items : inspection.tested ?? []).entries()) {
+				if (!item.synced) excluded[local ? item.path : offered[i]!] = item.source === "builtin" ? "local-only" : "ignored";
+			}
+			snap.diagnostics = { role: role(), excluded, authFields };
+			if (params.diagnostics === "diagnose") snap.diagnostics.icons = await checkIcons(snap);
+		}
 		return snap;
-	});
+	};
+	pi.registerMethod("snapshot", (params: unknown) => snapshot(params));
 
 	/** This server's environment parts, as a follower asked for them (filtered by this server's sync rules). */
 	const readEnvironment = async (parts: readonly Part[], rules: readonly SyncRule[] = activeRules()): Promise<Environment> => {
@@ -2931,7 +2986,7 @@ export default (pi: any) => {
 			const all = mcpMap(withDb((conn) => readSettings(conn, ["mcp_servers"])).mcp_servers);
 			// a local program or address never travels, and its secrets stay here (`mcpMerged` puts them back)
 			return Object.fromEntries(Object.entries(all)
-				.filter(([name, e]) => !isIgnoredPath(r, `mcp/${name}`) && !skipMcp?.has(name) && !mcpStays(r, name, e))
+				.filter(([name, e]) => !skipMcp?.has(name) && !mcpStays(r, name, e))
 				.map(([name, e]) => [name, mcpPublic(e)]));
 		}
 		if (kind === "ext") {
@@ -3011,11 +3066,11 @@ export default (pi: any) => {
 					const incomingMap = k in rows ? mcpMap(rows[k]) : {};
 					// a server that will not be replaced by a valid one from the follower, and holds this server's own header,
 					// stays as it is (a removal by omission, or a replacement that is refused, never loses a secret)
-					const survives = (n: string) => n in incomingMap && !isIgnoredPath(rules, `mcp/${n}`) && !mcpStays(rules, n, incomingMap[n]);
-					const keptIgnored = Object.fromEntries(Object.entries(curMcp).filter(([n, e]) => isIgnoredPath(rules, `mcp/${n}`) || mcpStays(rules, n, e) || (mcpHasSecret(e) && !survives(n))));
+					const keptIgnored = Object.fromEntries(Object.entries(curMcp).filter(([n, e]) =>
+						mcpStays(rules, n, e) || (Object.hasOwn(incomingMap, n) ? localMcp(incomingMap[n]) : mcpHasSecret(e))));
 					if (k in rows) {
 						const incoming = Object.fromEntries(Object.entries(incomingMap)
-							.filter(([n, e]) => !isIgnoredPath(rules, `mcp/${n}`) && !(n in keptIgnored) && !mcpStays(rules, n, e))
+							.filter(([n, e]) => !Object.hasOwn(keptIgnored, n) && !mcpStays(rules, n, e))
 							.map(([n, e]) => [n, mcpMerged(e, curMcp[n], false)]));
 						next[k] = mcpArray(curRows.mcp_servers, { ...keptIgnored, ...incoming });
 					} else if (gone.includes(k)) {
@@ -3044,9 +3099,9 @@ export default (pi: any) => {
 			let touchedMcp = false;
 			for (const [name, val] of Object.entries(upserted)) {
 				const trimmed = name.trim();
-				if (!trimmed || !plain(val) || isIgnoredPath(rules, `mcp/${trimmed}`)) continue;
+				if (!trimmed || !plain(val)) continue;
 				// a server that is this machine's own (here or as sent) stays; header and env values never come from a follower
-				if (mcpStays(rules, trimmed, nextMap[trimmed]) || mcpStays(rules, trimmed, val)) continue;
+				if (mcpStays(rules, trimmed, nextMap[trimmed]) || localMcp(val)) continue;
 				nextMap[trimmed] = mcpMerged({ ...val, name: trimmed }, nextMap[trimmed], false);
 				pushedMcpNames.push(trimmed);
 				touchedMcp = true;
@@ -3055,7 +3110,7 @@ export default (pi: any) => {
 				const trimmed = name.trim();
 				// a server holding a header or env value of this server's own is removed here by hand only: a follower's
 				// removal would lose a secret that never left this machine (and is in no backup)
-				if (!trimmed || isIgnoredPath(rules, `mcp/${trimmed}`) || mcpStays(rules, trimmed, nextMap[trimmed]) || mcpHasSecret(nextMap[trimmed])) continue;
+				if (!trimmed || mcpStays(rules, trimmed, nextMap[trimmed]) || mcpHasSecret(nextMap[trimmed])) continue;
 				delete nextMap[trimmed];
 				pushedMcpNames.push(trimmed);
 				touchedMcp = true;
@@ -3223,6 +3278,15 @@ export default (pi: any) => {
 		const withExtensions = syncExtensions(rules);
 		const parts: Part[] = [];
 		const base = readBase(url);
+		const mcpSecrets = mcpSecretNames(rules, wantSecrets() && mayIncludeNamespace(rules, "mcp"));
+		const offeredMcp: string[] = [];
+		if (mayIncludeNamespace(rules, "mcp")) {
+			const local = mcpMap(withDb(conn => readSettings(conn, ["mcp_servers"])).mcp_servers);
+			for (const [name, entry] of Object.entries(local)) {
+				if (mcpStays(rules, name, entry)) mcpSecrets.delete(name);
+				else offeredMcp.push(name);
+			}
+		}
 		let offeredAssets: Record<string, unknown> = {};
 		try {
 			offeredAssets = await readAssets(rules);
@@ -3247,11 +3311,12 @@ export default (pi: any) => {
 			body: JSON.stringify({
 				...(withExtensions ? { extensions: true, ...(wantSecrets() && mayIncludeNamespace(rules, "secrets/extensions") ? { secrets: true } : {}) } : {}),
 				// MCP header/environment values: only with the secrets switch here (and the primary's 비밀값 내보내기)
-				...(wantSecrets() && mayIncludeNamespace(rules, "secrets/mcp") ? { mcpSecrets: true } : {}),
+				...(mcpSecrets.size ? { mcpSecrets: [...mcpSecrets] } : {}),
 				...(parts.length ? { parts } : {}),
 				// the rows this server holds, so one the primary lacks is mirrored too (it goes up); key names only
 				offer: allowedKeys(keys(), rules),
 				offerAssets: Object.keys(offeredAssets),
+				offerMcp: offeredMcp,
 				offerSkillFiles,
 				// who is pulling, for the primary's page: never the token or anything secret
 				from: { id: selfId(), name: followerLabel(), url: publicUrl(), interval: cfg().interval },
@@ -3352,10 +3417,10 @@ export default (pi: any) => {
 			const rawPeerMcp = "mcp_servers" in peer ? mcpMap((peer as Record<string, unknown>).mcp_servers) : {};
 			// this server's own local servers (a program it starts, an address on this machine) are never touched
 			const localMcpNow = mcpMap(withDb((conn) => readSettings(conn, ["mcp_servers"])).mcp_servers);
-			for (const [name, e] of Object.entries(localMcpNow)) if (mcpStays(rules, name, e)) primaryIgnoredMcp.add(name);
+			for (const [name, e] of Object.entries(localMcpNow)) if (localMcp(e)) primaryIgnoredMcp.add(name);
 			// a name that is local on the primary's side (an older primary still sends it) is left out on both sides too,
 			// so a portable server of the same name here is never read as deleted there
-			for (const [name, e] of Object.entries(rawPeerMcp)) if (mcpStays(rules, name, e)) primaryIgnoredMcp.add(name);
+			for (const [name, e] of Object.entries(rawPeerMcp)) if (localMcp(e)) primaryIgnoredMcp.add(name);
 			peerMcp = Object.fromEntries(Object.entries(rawPeerMcp).filter(([name]) => !isIgnoredPath(rules, `mcp/${name}`) && !primaryIgnoredMcp.has(name)));
 			for (const name of Object.keys(base.items.mcp ?? {})) {
 				if (isIgnoredPath(rules, `mcp/${name}`) || primaryIgnoredMcp.has(name)) delete base.items.mcp![name];
@@ -3404,7 +3469,8 @@ export default (pi: any) => {
 				const nextMap = mcpMap(curRaw);
 				for (const name of mcpPlan.pull) {
 					// header and environment values: this server's own stay; one it lacks comes only with secrets on both sides
-					if (name in peerMcp) nextMap[name] = mcpMerged(peerMcp[name]!, nextMap[name], wantSecrets() && !isIgnoredPath(rules, `secrets/mcp/${name}`));
+					if (localMcp(nextMap[name])) { keptMcp.push(name); continue; }
+					if (Object.hasOwn(peerMcp, name)) nextMap[name] = mcpMerged(peerMcp[name]!, nextMap[name], wantSecrets() && mcpSecrets.has(name));
 					// removed on the primary, but it holds a header or env value of this server's own: it stays here, as
 					// this server's own from now on (a secret that never left this machine is in no backup)
 					else if (mcpHasSecret(nextMap[name])) { keptMcp.push(name); }
@@ -3427,9 +3493,9 @@ export default (pi: any) => {
 				const cur = mcpMap(curRaw);
 				let filledAny = false;
 				for (const [name, theirs] of Object.entries(peerMcp)) {
-					if (!(name in cur) || mcpPlan.pull.includes(name) || isIgnoredPath(rules, `secrets/mcp/${name}`)) continue;
+					if (!(name in cur) || mcpPlan.pull.includes(name) || !mcpSecrets.has(name)) continue;
 					// only for the same server as the primary's (compared before any merge), and only the secret fields
-					if (!sameOrigin(theirs.url, cur[name]!.url)) continue;
+					if (theirs.url !== cur[name]!.url || localMcp(cur[name])) continue;
 					const next = mcpMerged(theirs, cur[name], true);
 					const secretsOf = (e: Record<string, unknown> | undefined) => itemHash(Object.fromEntries(MCP_SECRET_FIELDS.map((f) => [f, e?.[f] ?? null])));
 					if (secretsOf(next) === secretsOf(cur[name])) continue;
@@ -4270,14 +4336,19 @@ export default (pi: any) => {
 			secret: "built-in: holds a secret", "secret-url": "built-in: address with a credential", loopback: "built-in: address on this machine",
 			"home-path": "built-in: folder on this machine", stdio: "built-in: program started on this machine", never: "built-in: this server's own state",
 		};
+		const credentialNames = mcpSecretNames(rules, role() === "primary" ? settings().shareSecrets === true : wantSecrets());
+		const bySecretRule = (path: string) => credentialNames.has(path.slice("secrets/mcp/".length)) && !local.has(path.slice("secrets/".length));
 		const evalPath = (path: string): { ignored: boolean; matchedBy: string | null; source: RuleSource | null } => {
 			const cMatch = clientRules.length ? matchSyncPath(clientRules, path) : { ignored: false, matchedBy: null };
 			const sMatch = matchSyncPath(serverRules, path);
 			const bMatch = matchSyncPath(builtinRules, path);
 			const why = local.get(path);
+			if (path.startsWith("secrets/mcp/") && !bySecretRule(path)) {
+				return { ignored: true, matchedBy: "built-in: requires a portable MCP, exact opt-in and secrets switch", source: "builtin" };
+			}
 			const byFile = cMatch.matchedBy ? { ...cMatch, src: "client" as const } : sMatch.matchedBy ? { ...sMatch, src: "server" as const } : null;
 			// a secret or this server's own state stays whatever a file says; a local address or folder unless `!path` names it
-			if (why && (why === "secret" || why === "secret-url" || why === "never" || !byFile || byFile.ignored || !byFile.matchedBy!.negate || byFile.matchedBy!.matchAll)) {
+			if (why && (path.startsWith("mcp/") || why === "secret" || why === "secret-url" || why === "never" || !byFile || byFile.ignored || !byFile.matchedBy!.negate || byFile.matchedBy!.matchAll)) {
 				return { ignored: true, matchedBy: LOCAL_TEXT[why] ?? `built-in: ${why}`, source: "builtin" };
 			}
 			if (byFile) return { ignored: byFile.ignored, matchedBy: byFile.matchedBy!.raw, source: byFile.src };
@@ -4308,8 +4379,9 @@ export default (pi: any) => {
 		for (const k of present) if (KEY.test(k) && NEVER_SYNCED.has(k)) { local.set(`settings/${k}`, "never"); pushItem(`settings/${k}`); }
 		// 2. Individual MCP servers.
 		for (const [name, e] of Object.entries(mcpMap(settingsRows.mcp_servers)).sort(([a], [b]) => a.localeCompare(b))) {
-			if (localMcp(e)) local.set(`mcp/${name}`, e.transport === "stdio" ? "stdio" : machineBound(e.url) ?? "loopback");
+			if (localMcp(e)) local.set(`mcp/${name}`, e.transport === "stdio" || e.command ? "stdio" : machineBound(e.url) ?? "non-portable MCP");
 			pushItem(`mcp/${name}`);
+			if (!localMcp(e)) pushItem(`secrets/mcp/${name}`);
 		}
 		// 3. Installed server extensions, extension settings, and client extensions.
 		const extIds = new Set<string>();
@@ -4417,7 +4489,7 @@ export default (pi: any) => {
 			ignoredCount,
 		};
 		if (testPaths?.length) {
-			result.tested = testPaths.slice(0, MAX_KEYS).map((raw) => {
+			result.tested = testPaths.slice(0, 5000).map((raw) => {
 				const p = normalizeSyncPathAlias(raw.slice(0, 300).replace(/^\/+/, "").replace(/\/+$/, ""));
 				const owner = assetOwner(p);
 				const m = owner && evalPath(owner).ignored ? evalPath(owner) : evalPath(p);
@@ -4475,8 +4547,411 @@ export default (pi: any) => {
 		return saveRulesContent(params.content, parseScope(params.scope));
 	});
 
+	// Local only. Rebuild the plan synchronously on apply; never accept caller-supplied paths or content.
+	const migrate = (action: string, apply: unknown) => {
+		const data = dirname(peerFile());
+		const root = join(agentsHome(), ".agents", "subagents");
+		const stat = (path: string) => lstatSync(path, { throwIfNoEntry: false });
+		const directory = (path: string) => {
+			const s = stat(path);
+			if (s && !s.isDirectory()) throw new Error(`unsafe migration directory: ${path}`);
+			return !!s;
+		};
+		const read = (path: string, limit = FOLDER_LIMITS.file) => {
+			const s = lstatSync(path);
+			if (!s.isFile() || s.nlink !== 1 || s.size > limit) throw new Error(`unsafe migration file: ${path}`);
+			const bytes = readFileSync(path);
+			if (path.endsWith(".png")) {
+				if (!imageOK(bytes, path, true)) throw new Error(`invalid icon: ${path}`);
+				return bytes.toString("base64");
+			}
+			const text = bytes.toString("utf8");
+			if (text.includes("\0") || !bytes.equals(Buffer.from(text))) throw new Error(`invalid text: ${path}`);
+			return text;
+		};
+		const conflicts: string[] = [];
+		const effects: { path: string; before: boolean; after: boolean }[] = [];
+		const changes: { file: string; kind: "move" | "duplicate" | "remove-pair"; original: string; target: string; next: string }[] = [];
+		directory(data);
+		let client = "";
+		if (action === "migrate_mcp") {
+			if (role() !== "follower") throw new Error("MCP migration is follower-only");
+			const original = read(rulesFile(), MAX_RULES_BYTES);
+			client = stat(clientRulesFile()) ? read(clientRulesFile(), MAX_RULES_BYTES) : "";
+			const server = parseSyncRules(original);
+			const ui = parseSyncRules(client);
+			const pairs = server.rules.filter(r => r.pattern === "mcp/*" || r.pattern === "mcp/search");
+			const [first, second] = pairs;
+			if (first?.raw === "mcp/*" && second?.raw === "!mcp/search" && second.line === first.line + 1 && pairs.length === 2) {
+				if (server.warnings.length || ui.warnings.length || builtinRules.length + server.rules.length + ui.rules.length > MAX_RULES_COUNT) {
+					conflicts.push("Resolve rule warnings or overflow first");
+				}
+				const lines = original.split(/(?<=\n)/);
+				lines.splice(first.line - 1, 2);
+				const next = lines.join("");
+				if (LEGACY_SCOPE_KEYS.some(k => k in settings()) || next === defaultRulesText("primary")) conflicts.push("Resolve legacy scope settings or role defaults first");
+				const before = [...builtinRules, ...server.rules, ...ui.rules];
+				const after = [...builtinRules, ...parseSyncRules(next).rules, ...ui.rules];
+				const entries = mcpMap(withDb(conn => readSettings(conn, ["mcp_servers"])).mcp_servers);
+				for (const name of [...new Set([...Object.keys(entries), "search"])].sort()) {
+					const path = `mcp/${name}`;
+					const allowed = (rules: SyncRule[]) => !isIgnoredPath(rules, path) && !localMcp(entries[name]);
+					effects.push({ path, before: allowed(before), after: allowed(after) });
+				}
+				changes.push({ file: "syncignore", kind: "remove-pair", original, target: rulesFile(), next });
+			} else if (pairs.some(r => r.raw === "mcp/*") && pairs.some(r => r.raw === "!mcp/search")) {
+				conflicts.push("Ambiguous MCP rules; review manually");
+			}
+		} else if (directory(dirname(root)) && directory(root)) {
+			const files = readdirSync(root).sort();
+			const legacy = files.filter(file => /\.md$/i.test(file) && !stat(join(root, file))?.isDirectory());
+			if (legacy.length > FOLDER_LIMITS.files) throw new Error("Too many legacy files");
+			let bytes = 0;
+			for (const file of legacy) {
+				const name = file.slice(0, -3);
+				const folder = join(root, name);
+				const alias = (a: string, b: string) => a !== b && a.toLowerCase() === b.toLowerCase();
+				const icon = `${name}.png`;
+				if (!file.endsWith(".md") || !safeAssetName(file) || !safeAssetName(name) ||
+					files.some(f => alias(f, file) || alias(f, name) || alias(f, icon)) ||
+					!assetFile(agentsHome(), `subagents/${name}/SUBAGENT.md`)) {
+					conflicts.push(`${file}: unsafe name, link or case collision`);
+					continue;
+				}
+				const existing = stat(folder);
+				if (existing && !existing.isDirectory()) {
+					conflicts.push(`${file}: incompatible destination`);
+					continue;
+				}
+				const children = existing ? readdirSync(folder) : [];
+				const inputs = [[file, "SUBAGENT.md"]] as [string, string][];
+				if (files.includes(icon)) inputs.unshift([icon, "icon.png"]);
+				for (const [source, dest] of inputs) {
+					const target = join(folder, dest);
+					if (children.some(f => alias(f, dest)) || !assetFile(agentsHome(), `subagents/${name}/${dest}`)) {
+						conflicts.push(`${source}: unsafe destination`);
+						continue;
+					}
+					const original = read(join(root, source));
+					bytes += Buffer.byteLength(original);
+					if (bytes > FOLDER_LIMITS.bytes) throw new Error("Legacy migration exceeds size limit");
+					const duplicate = !!stat(target);
+					if (duplicate && read(target) !== original) conflicts.push(`${source}: ${dest} differs`);
+					else changes.push({ file: source, kind: duplicate ? "duplicate" : "move", original, target, next: original });
+				}
+			}
+		}
+		const previewId = changes.length && !conflicts.length ? itemHash({ action, changes, client, effects }) : undefined;
+		const plan = { action, previewId, conflicts, effects, changes: changes.map(({ file, kind, target }) => ({ file, kind, target })),
+			note: action === "migrate_mcp" ? "Only remove an unintentional search-only allowlist. Other portable MCPs (including future and peer-only entries) may sync both ways; UI and security gates still apply. Effects are local eligibility, not peer state." : "Local only. Migrate other servers separately; old peers can recreate legacy files." };
+		if (apply === undefined) return { ...plan, dryRun: true };
+		if (!previewId || apply !== previewId) throw new Error("Missing, conflicting or stale migration preview; preview again");
+		if (busy || pulling || activePulls) throw new Error("Sync busy; retry later");
+		const backup = join(data, `migration-${Date.now()}-${randomBytes(8).toString("hex")}`);
+		const create = (file: string, text: string) => writeFileSync(file, file.endsWith(".png") ? Buffer.from(text, "base64") : text, { flag: "wx", mode: 0o600 });
+		mkdirSync(backup, { mode: 0o700 });
+		for (const c of changes) create(join(backup, c.file), c.original);
+		create(join(backup, "manifest.json"), JSON.stringify(plan));
+		try {
+			for (const c of changes) {
+				if (c.kind === "remove-pair") {
+					const tmp = join(backup, "new-syncignore");
+					create(tmp, c.next);
+					if (read(c.target) !== c.original) throw new Error("Rules changed");
+					renameSync(tmp, c.target);
+					continue;
+				}
+				directory(dirname(root));
+				directory(root);
+				if (!directory(dirname(c.target))) mkdirSync(dirname(c.target), { mode: 0o700 });
+				if (c.kind === "move") create(c.target, c.next);
+				const source = join(root, c.file);
+				if (read(c.target) !== c.original || read(source) !== c.original) throw new Error("Role changed");
+				rmSync(source);
+			}
+		} catch (e) {
+			throw new Error(`Migration stopped; check partial changes against ${backup}: ${e}`);
+		}
+		return { ...plan, dryRun: false, backup };
+	};
+
+	// A local PNG is not enough: the server must actually publish it under the MCP name.
+	const checkIcons = async (snap: Snapshot): Promise<Record<string, string>> => {
+		let catalog: any;
+		try {
+			const r = await pi.api.request("GET", "/tool-icons", undefined, { query: { scope: "server" } });
+			if (r.status === 200 && plain(r.body?.keys) && Array.isArray(r.body.images)) catalog = r.body;
+		} catch { /* no catalog on older servers */ }
+		const results: Record<string, string> = {};
+		for (const name of Object.keys(mcpMap(snap.settings.mcp_servers))) {
+			if (!/^[\w-]+$/.test(name)) continue;
+			const path = `icons/mcp/${name}.png`;
+			const local = snap.environment?.assets?.[path];
+			if (typeof local !== "string") continue;
+			const i = catalog?.keys[`mcp:${name}`];
+			const encoded = Number.isInteger(i) ? catalog.images[i] : null;
+			results[path] = !catalog ? "unavailable" : !Number.isInteger(i) ? "missing-key"
+				: typeof encoded !== "string" || encoded.length > 87384 || Buffer.from(encoded, "base64").toString("base64") !== encoded ? "invalid-image"
+				: Buffer.from(encoded, "base64").equals(Buffer.from(local, "base64")) ? "match" : "mismatch";
+		}
+		return results;
+	};
+
+	type CompareKind = Kind | "install" | "client";
+	type Entry = { kind: CompareKind; id: string; value: unknown; hash: string };
+	// This index is private. Neither raw settings nor error bodies belong in a diagnostic result.
+	const indexSnapshot = (snap: Snapshot, rules: SyncRule[], hidden: Set<string>, declared: SecretFields) => {
+		const entries = new Map<string, Entry>();
+		const put = (kind: CompareKind, id: string, path: string, value: unknown) => {
+			if (Object.hasOwn(Object.prototype, id) || !id || value == null) return;
+			const hash = kind === "install" || kind === "client" ? itemHash(value) : hashOfItem(kind, value);
+			entries.set(path, { kind, id, value, hash });
+		};
+		for (const id of mirrorKeys(snap.keys, [])) {
+			if (id === "mcp_servers") {
+				for (const [name, e] of Object.entries(mcpMap(snap.settings[id]))) {
+					if (!mcpStays(rules, name, e)) put("mcp", name, `mcp/${name}`, mcpPublic(e));
+				}
+			} else if (Object.hasOwn(snap.settings, id) && !rowStays(rules, id, snap.settings[id])) {
+				put("rows", id, `settings/${id}`, portableRow(id, snap.settings[id]));
+			}
+		}
+		const env = snap.environment ?? {};
+		for (const [id, v] of Object.entries(env.assets ?? {})) put("asset", id, id, v);
+		for (const [id, v] of Object.entries(env.subagents ?? {})) if (SAFE_NAME.test(id) && /\.md$/.test(id)) put("helper", id, `subagents/${id.slice(0, -3)}`, v);
+		put("agentsMd", "AGENTS.md", "agents-md", env.agentsMd);
+		for (const [id, files] of Object.entries(filterFoldersByRules(rules, "skills", env.skills ?? {}))) {
+			const value = Object.fromEntries(Object.entries(files).filter(([rel]) => !hidden.has(`${id}/${rel}`)));
+			if (SAFE_NAME.test(id) && Object.keys(value).length) put("skill", id, `skills/${id}`, value);
+		}
+		for (const [id, v] of Object.entries(env.providers ?? {})) {
+			if (!plain(v) || localProvider(v)) continue;
+			put("provider", id, `providers/${id}`, isIgnoredPath(rules, `providers/${id}/icons`) ? providerTransfer(id, v, rules) : v);
+		}
+		for (const [id, v] of Object.entries(shareable(snap.extensions ?? {}, false, declared))) put("ext", id, `extensions/${id}/settings`, v);
+		for (const e of env.serverExtensions ?? []) put("install", e.id, `extensions/${e.id}/install`, e.version);
+		const clients = env.clientExtensions;
+		if (Array.isArray(clients?.list)) for (const e of clients.list) {
+			const id = e?.manifest?.id;
+			if (typeof id === "string" && EXTENSION_ID.test(id)) put("client", id, `extensions/${id}/client`, { version: e.manifest.version, enabled: plain(clients?.states) && clients.states[id] === true });
+		}
+		return entries;
+	};
+
+	const operations: { at: number; action: string; result: string; count: number }[] = [];
+	const recordOperation = (action: string, result: string, count = 0) => {
+		operations.unshift({ at: Date.now(), action, result, count });
+		operations.length = Math.min(operations.length, 40);
+	};
+	const safeStatus = () => ({ role: role(), paused: isPaused(), busy, lastSyncAt, lastApplied, failures,
+		lastError: !lastError ? null : /refused the token/.test(lastError) ? "auth-required" : "sync-failed",
+		...(role() === "primary" ? { followers: followerList().map(f => ({ name: f.name, lastSyncAt: f.lastAt, silent: followerSilent(f) })) }
+			: { configured: !!cfg().url && !!cfg().token, intervalSeconds: cfg().interval }) });
+
+	const compare = async (action: string, params: Record<string, unknown>) => {
+		const apply = action === "repair" && params.apply === true;
+		if (params.paths !== undefined && (!Array.isArray(params.paths) || !params.paths.length || params.paths.some(p => typeof p !== "string" || !p.trim()))) return { error: "invalid-paths" };
+		const selected = Array.isArray(params.paths) ? new Set(params.paths) : undefined;
+		const rules = activeRules();
+		const { url, token } = cfg();
+		if (apply && (role() !== "follower" || isPaused())) return { error: isPaused() ? "paused" : "follower-required" };
+		const request = { diagnostics: action, extensions: true, parts: ["assets", "skills", "subagents", "agentsMd", "providers", "serverExtensions", "clientExtensions"] };
+		const here = await snapshot(request, true);
+		const declared = await secretFieldsOf();
+		if (role() === "primary") return { ...safeStatus(), error: "follower-required", icons: here.diagnostics?.icons };
+		if (!token || !url) return { error: "auth-required" };
+		const offerSkillFiles = Object.entries(here.environment?.skills ?? {}).flatMap(([id, files]) => Object.keys(files).map(rel => `${id}/${rel}`));
+		const paths = [...indexSnapshot(here, rules, new Set(), declared).keys()];
+		const res = await fetch(`${url}/server-extensions/server-sync/methods/snapshot`, {
+			method: "POST", redirect: "error", signal: AbortSignal.timeout(10_000),
+			headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+			body: JSON.stringify({ ...request, paths, offer: here.keys, offerSkillFiles, offerAssets: Object.keys(here.environment?.assets ?? {}) }),
+		});
+		if (res.status === 401 || res.status === 403) return { error: "auth-required" };
+		if (!res.ok) return { error: "primary-unavailable" };
+		const primary = ((await res.json()) as { result?: Snapshot }).result;
+		if (!primary || !plain(primary.settings) || !Array.isArray(primary.keys)) return { error: "invalid-snapshot" };
+		if (primary.diagnostics?.role === "follower" || (apply && primary.diagnostics?.role !== "primary")) return { error: "primary-unverified" };
+		const hidden = new Set(primary.environment?.ignoredSkillFiles ?? []);
+		const remote = indexSnapshot(primary, rules, hidden, declared);
+		const local = indexSnapshot(here, rules, hidden, declared);
+		const base = readBase(url);
+		const excluded = new Map(Object.entries({ ...primary.diagnostics?.excluded, ...here.diagnostics?.excluded }));
+		for (const id of hidden) excluded.set(`skills/${id}`, "ignored");
+		for (const id of primary.ignoredMcp ?? []) if (local.has(`mcp/${id}`) && !excluded.has(`mcp/${id}`)) excluded.set(`mcp/${id}`, "ignored");
+		const auth = new Set<string>();
+		for (const [path, fields] of Object.entries(primary.diagnostics?.authFields ?? {})) {
+			if (fields.some(key => !here.diagnostics?.authFields[path]?.includes(key))) auth.add(path);
+		}
+		const clients = here.environment?.clientExtensions;
+		for (const e of findNeedsInput(clients?.list, clients?.states, await extensionSettings())) auth.add(`extensions/${e.id}/settings`);
+		const allowed = assetPolicy(rules);
+		const plan = new Map<string, Entry>();
+		const items = [];
+		for (const path of new Set([...remote.keys(), ...local.keys(), ...excluded.keys(), ...auth])) {
+			if (selected && !selected.has(path)) continue;
+			const p = remote.get(path), f = local.get(path);
+			const entry = p ?? f;
+			const b = entry && entry.kind !== "install" && entry.kind !== "client" ? base.items[entry.kind]?.[entry.id] : undefined;
+			const blocked = excluded.get(path) ?? (isIgnoredPath(rules, path) || isIgnoredPath(rules, normalizeSyncPathAlias(path)) ? "ignored" : undefined);
+			if (p?.kind === "provider" && plain(p.value) && p.value.authRequired === true && !await hasProviderKeys(p.id, plain(f?.value) ? f.value : {})) auth.add(path);
+			const reason = blocked ?? (auth.has(path) ? "auth-required" : !p ? "local-only" : !f ? "missing" : p.hash === f.hash ? "same"
+				: !b || b === "local" || b.f !== f.hash ? "conflict" : "different");
+			let repairable = !!p && (reason === "missing" || reason === "different");
+			if (repairable && p) {
+				if (p.kind === "install" || p.kind === "client" || !hasApi) repairable = false;
+				if (p.kind === "provider" && plain(p.value) && plain(f?.value) && Array.isArray(f.value.models)) {
+					const models = new Set(Array.isArray(p.value.models) ? p.value.models.map(m => m.id) : []);
+					if (f.value.models.some(m => !models.has(m.id))) repairable = false;
+				}
+				if (p.kind === "ext" && (undeclared(declared, p.id) || !EXTENSION_ID.test(p.id))) repairable = false;
+				if (p.kind === "asset") {
+					const target = assetFile(agentsHome(), path);
+					if (!allowed(path) || (!favorite(path) && (!target || !assetBytes(target, p.value) || (!f && existsSync(target.path))))) repairable = false;
+				}
+				if (p.kind === "rows" && (!hasApi || !fitsHere(p.id, p.value) || !await rowRequest(p.id, p.value))) repairable = false;
+				if (p.kind === "mcp" && (!hasApi || !plain(p.value) || localMcp(p.value))) repairable = false;
+				if (repairable) plan.set(path, p);
+			}
+			items.push({ path, primaryHash: blocked ? null : p?.hash ?? null, followerHash: blocked ? null : f?.hash ?? null, reason, repairable,
+				...(action === "diagnose" && path.startsWith("icons/mcp/") ? { primaryCatalog: primary.diagnostics?.icons?.[path] ?? null, followerCatalog: here.diagnostics?.icons?.[path] ?? null } : {}) });
+		}
+		const report = { role: "follower", items, ...(action === "repair" ? { dryRun: !apply, planned: [...plan.keys()] } : {}) };
+		if (!apply || !plan.size) return report;
+		return { ...report, ...await repair(plan, local, rules, url, base, hidden) };
+	};
+
+	// A repair never invokes the two-way planner. Save the complete before-image first, then
+	// recheck each selected item against the snapshot before writing it. No tombstones or installs.
+	const repair = async (plan: Map<string, Entry>, local: Map<string, Entry>, rules: SyncRule[], url: string, base: BaseFile, hidden: Set<string>) => {
+		const labels = new Set<string>(), rowKeys = new Set<string>();
+		const kinds = new Set<CompareKind>();
+		for (const { kind, id } of plan.values()) {
+			kinds.add(kind);
+			if (kind === "rows" || kind === "mcp") rowKeys.add(kind === "rows" ? id : "mcp_servers");
+			else labels.add(kind === "agentsMd" ? "agents-md" : kind === "helper" ? `helper:${id.slice(0, -3)}` : `${kind}:${id}`);
+		}
+		const before = await captureBefore({ rowKeys: [...rowKeys], extensions: kinds.has("ext"), skills: kinds.has("skill"),
+			assets: kinds.has("asset") ? await readAssets(rules) : {}, subagents: kinds.has("helper"), agentsMd: kinds.has("agentsMd"), providers: kinds.has("provider") });
+		const expected = [...labels, ...rowKeys];
+		let backup: BackupSummary | null;
+		try { backup = commitBackup("pull", expected, before); }
+		catch { return { error: "backup-failed" }; }
+		if (!backup || backup.summary.length !== expected.length || !readBackup(backup.id)) return { error: "backup-failed" };
+		const home = agentsHome(), applied: string[] = [], skipped: string[] = [];
+		const current = () => !gone && role() === "follower" && cfg().url === url && !isPaused() && stable(activeRules()) === stable(rules);
+		const applyOne = async (path: string, { kind, id, value }: Entry): Promise<string[]> => {
+			if (!current() || kind === "install" || kind === "client") return [];
+			// applyAssets performs its own on-disk compare-and-swap. Avoid rescanning the full asset tree per file.
+			const now = kind === "asset" ? before.assets : await localItems(kind, [id], rules);
+			if (kind === "skill" && plain(now[id])) for (const rel of Object.keys(now[id])) if (hidden.has(`${id}/${rel}`)) delete now[id][rel];
+			if (hashOfItem(kind, now[id]) !== (local.get(path)?.hash ?? "") || !current()) return [];
+			if (kind === "asset") {
+				const target = assetFile(home, id);
+				if (target && !local.has(path) && existsSync(target.path)) return [];
+				const changed = await applyAssets({ [id]: value }, rules, before.assets);
+				if (changed.length) before.assets[id] = value;
+				return changed;
+			}
+			if (kind === "rows" || kind === "mcp") {
+				const key = kind === "rows" ? id : "mcp_servers";
+				const raw = withDb(db => rawRow(db, key));
+				const actual = raw === null ? undefined : JSON.parse(raw);
+				if (kind === "rows" && (itemHash(actual) !== itemHash(before.rows[key]) || rowStays(rules, key, actual))) return [];
+				let next = withLocalParts(key, value, actual);
+				if (kind === "mcp") {
+					if (!plain(value) || value.name !== id || (actual !== undefined && !Array.isArray(actual))) return [];
+					const entries = mcpMap(actual);
+					if (Object.keys(entries).length !== (actual?.length ?? 0) || mcpStays(rules, id, entries[id])) return [];
+					if (itemHash(entries[id]) !== itemHash(mcpMap(before.rows[key])[id])) return [];
+					if (mcpHasSecret(entries[id]) && entries[id]?.url !== value.url) return [];
+					entries[id] = mcpMerged(value, entries[id], false);
+					next = mcpArray(actual, entries);
+				}
+				if (next === undefined || next === MALFORMED) return [];
+				const req = await rowRequest(key, next);
+				if (!req || !current() || withDb(db => rawRow(db, key)) !== raw) return [];
+				return (await own("PUT", req[0], req[1])).ok ? [key] : [];
+			}
+			if (kind === "provider" && plain(value) && providerHash(before.providers[id]) === (local.get(path)?.hash ?? "")) return applyProviders({ [id]: value });
+			if (kind === "ext" && plain(value)) {
+				const cur = (await extensionSettings())[id] ?? {};
+				if (itemHash(cur) !== itemHash(before.extensions[id] ?? {}) || !current()) return [];
+				if (!backupDeclared || undeclared(backupDeclared, id) || !EXTENSION_ID.test(id)) return [];
+				const next = extensionMerged({ ...cur, ...value }, cur, false, backupDeclared[id]);
+				return (await own("PUT", `/extensions/${id}/settings`, { settings: next })).ok ? [`ext:${id}`] : [];
+			}
+			const root = join(home, ".agents");
+			const safeTarget = (parts: string[], old: string | null | undefined) => {
+				if (linkedOnTheWay(home, [".agents", ...parts])) return false;
+				const file = join(root, ...parts);
+				return old == null ? !existsSync(file) : readText(file) === old;
+			};
+			if (kind === "skill" && plain(value)) {
+				for (const rel of Object.keys(value)) if (!safePath(rel) || !safeTarget(["skills", id, ...rel.split("/")], before.skills[id]?.[rel])) return [];
+				return applyFolders(join(root, "skills"), { [id]: value as FileSet }, "skill", undefined, false);
+			}
+			if (kind === "helper" && typeof value === "string" && safeTarget(["subagents", id], before.subagents[id])) return applyFiles(join(root, "subagents"), { [id]: value }, /\.md$/, "helper");
+			if (kind === "agentsMd" && typeof value === "string" && safeTarget(["AGENTS.md"], before.agentsMd)) return applyText(join(root, id), value, "agents-md");
+			return [];
+		};
+		try {
+			for (const [path, entry] of plan) {
+				const changed = await applyOne(path, entry);
+				if (!changed.length) { skipped.push(path); continue; }
+				applied.push(...changed);
+				const { kind, id, hash } = entry;
+				if (kind !== "install" && kind !== "client") {
+					const saved = kind === "asset" ? hash : hashOfItem(kind, (await localItems(kind, [id], rules))[id]);
+					if (saved === hash) (base.items[kind] ??= {})[id] = { p: hash, f: hash };
+				}
+			}
+			if (applied.length && current()) writeBase(base);
+			return { applied, skipped, backupId: backup.id };
+		} catch {
+			return { applied, skipped, backupId: backup.id, error: "repair-incomplete" };
+		} finally {
+			if (applied.length) pi.emit(null, "synced", { keys: applied, at: Date.now(), from: "repair" }, { ephemeral: true });
+		}
+	};
+
+	const runOperation = async (action: string, params: unknown): Promise<Record<string, unknown>> => {
+		try {
+			if (action === "status") return safeStatus();
+			if (action === "history") return { operations, backups: listBackups() };
+			if (busy) return { error: "busy" };
+			if (action === "sync") {
+				if (role() !== "follower" || isPaused()) return { error: isPaused() ? "paused" : "follower-required" };
+				return { applied: (await manualSync()).applied };
+			}
+			if (!["compare", "diagnose", "repair"].includes(action)) return { error: "unknown-action" };
+			busy = true;
+			try {
+				const result = await compare(action, plain(params) ? params : {});
+				if (action === "repair" && plain(params) && params.apply === true) {
+					const outcome = "error" in result && typeof result.error === "string" ? result.error : "ok";
+					recordOperation(action, outcome, "applied" in result && Array.isArray(result.applied) ? result.applied.length : 0);
+				}
+				return result;
+			} finally { busy = false; showStatus(); }
+		} catch {
+			return { error: action === "sync" && /refused the token/.test(lastError ?? "") ? "auth-required" : "operation-failed" };
+		}
+	};
+	for (const action of ["compare", "diagnose", "repair", "history"]) pi.registerMethod(action, (params: unknown) => runOperation(action, params));
+
 	if (typeof pi.registerTool === "function" && pi.Type) {
 		const T = pi.Type;
+		pi.registerTool({
+			name: "server_sync", label: "Server Sync", executionMode: "sequential",
+			description: "Server Sync status and history. On a follower, compare live public hashes, diagnose MCP icon registration, or repair from the Primary (preview by default; apply:true only when requested, backs up, skips conflicts, never pushes or deletes). sync runs the normal bidirectional sync including deletions. Use server_sync_rules for policy.",
+			parameters: T.Object({
+				action: T.String({ description: "status | compare | diagnose | repair | sync | history" }),
+				paths: T.Optional(T.Array(T.String(), { description: "Exact canonical paths for compare, diagnose or repair; omit for all." })),
+				apply: T.Optional(T.Boolean({ description: "Only repair: write safe changes, default false." })),
+			}),
+			execute: async (_id: string, params: Record<string, unknown>) => ({ content: [{ type: "text", text: JSON.stringify(await runOperation(String(params.action), params)) }] }),
+		});
 		pi.registerTool({
 			name: "server_sync_rules",
 			label: "Server Sync Rules",
@@ -4486,11 +4961,12 @@ export default (pi: any) => {
 				"Both sides evaluate independently and rule files are never synced: an item syncs only when allowed by BOTH the primary and the follower (excluded on either side = not synced). Exclude on the primary to hide an item from all followers; exclude on a follower to keep it local to that machine only (!pattern on a follower cannot override a primary exclusion).",
 				"On each server, `extension-data/server-sync/syncignore` (scope='server', default for agent edits) runs first and `syncignore.ui` (scope='client', edited from the app UI) applies on top; last matching rule wins and !pattern re-includes.",
 				"Workflow: 1) Call action='inspect' first to see this server's role, exact file paths, active rules, security gates, and every discovered item's canonical path and synced status. 2) Edit with scope='server' by default (action='add'/'remove' with `patterns` for incremental edits, action='set' with full `content`, action='reset' for defaults, or action='test' to dry-run).",
-				"Namespaces: settings/<key>, mcp/<name>, extensions/<id>[/{install,settings,client,code}], skills/<name>[/<file>], subagents/<name>[/<file>], templates/<name>, icons/{mcp,tools,client,server}/<name>.png, client/{favModels,favSkills}, agents-md, providers/<id>[/icons], agent-extensions/<name>, secrets/providers/<id>, secrets/extensions/<id>[/<key>].",
+				"Namespaces: settings/<key>, mcp/<name>, extensions/<id>[/{install,settings,client,code}], skills/<name>[/<file>], subagents/<name>[/<file>], templates/<name>, icons/{mcp,tools,client,server}/<name>.png, client/{favModels,favSkills}, agents-md, providers/<id>[/icons], agent-extensions/<name>, secrets/providers/<id>, secrets/extensions/<id>[/<key>], secrets/mcp/<name> (literal !secrets/mcp/<name> on both sides plus both secret switches).",
 				"Security switches (syncLocalExtensions, syncSecrets, shareSecrets) and NEVER_SYNCED keys cannot be bypassed by ! rules.",
 			].join(" "),
 			parameters: T.Object({
-				action: T.Optional(T.String({ description: "inspect (call first to see role, paths, rules, and discovered items) | test (dry-run content/paths) | add (append patterns) | remove (delete matching pattern lines) | set (replace full file content) | reset (server defaults or empty client). Default: inspect" })),
+				action: T.Optional(T.String({ description: "inspect (call first to see role, paths, rules, and discovered items) | test (dry-run content/paths) | add (append patterns) | remove (delete matching pattern lines) | set (replace full file content) | reset (server defaults or empty client). migrate_mcp (follower server search-only pair) | migrate_subagents (flat roles and byte-identical duplicates). Migrations preview by default. Default: inspect" })),
+				apply: T.Optional(T.String({ description: "Only for migration actions, after explicit approval: exact previewId from the dry run. Creates a private local backup first." })),
 				scope: T.Optional(T.String({ description: "server (extension-data/server-sync/syncignore, default for agent edits) | client (extension-data/server-sync/syncignore.ui, app UI overrides applied on top of server)" })),
 				content: T.Optional(T.String({ description: "Full .gitignore-style rules text (required for action='set'; optional override for action='test')" })),
 				patterns: T.Optional(T.Array(T.String(), { description: "Pattern lines to add or remove, e.g. ['skills/my-skill', '!mcp/search'] (required for action='add' or 'remove')" })),
@@ -4499,6 +4975,10 @@ export default (pi: any) => {
 			execute: async (_id: string, params: Record<string, unknown>) => {
 				const action = typeof params?.action === "string" ? params.action : "inspect";
 				const scope = parseScope(params?.scope);
+				if (action === "migrate_mcp" || action === "migrate_subagents") {
+					if (params.scope !== undefined && params.scope !== "server") throw new Error("Migrations are server-only");
+					return { content: [{ type: "text", text: JSON.stringify(migrate(action, params.apply), null, 2) }] };
+				}
 				const readScoped = () => (scope === "client" ? readClientRulesText() : readServerRulesText());
 				let result: RulesInspection & { tested?: DiscoveredSyncItem[] };
 				if (action === "inspect") {
@@ -4543,6 +5023,11 @@ export default (pi: any) => {
 		return previewBackup(id);
 	});
 	pi.registerMethod("restore", async (params: unknown) => {
+		if (busy) throw new Error("sync is busy");
+		busy = true;
+		try { return await manualRestore(params); } finally { busy = false; showStatus(); }
+	});
+	const manualRestore = async (params: unknown) => {
 		const id = plain(params) && typeof params.id === "string" ? params.id : undefined;
 		const res = await restoreBackup(id);
 		if (plain(params) && params.pause === true) {
@@ -4551,16 +5036,18 @@ export default (pi: any) => {
 			showStatus();
 		}
 		return res;
-	});
+	};
 
 	/** One pull, with the status and the client event updated either way. Shared by the timer and the method. */
 	const pull = async (): Promise<string[]> => {
+		activePulls++;
 		try {
 			const changed = await syncNow();
 			failures = 0;
 			lastError = null;
 			lastSyncAt = Date.now();
 			lastApplied = changed;
+			recordOperation("sync", "ok", changed.length);
 			if (changed.length) {
 				log(`applied: ${changed.join(", ")}`);
 				pi.emit(null, "synced", { keys: changed, at: lastSyncAt }, { ephemeral: true });
@@ -4568,20 +5055,25 @@ export default (pi: any) => {
 			return changed;
 		} catch (e) {
 			failures++;
+			recordOperation("sync", "failed");
 			lastError = e instanceof Error ? e.message : String(e);
 			log(`sync failed: ${lastError}`);
 			throw e;
 		} finally {
+			activePulls--;
 			showStatus();
 			void refreshInspection();
 		}
 	};
 
-	pi.registerMethod("sync", async () => {
+	const manualSync = async () => {
 		if (role() !== "follower") throw new Error("this server is the primary; set the role to follower to pull");
-		const applied = await pull();
-		return { applied, ...status() };
-	});
+		if (busy) throw new Error("sync is busy");
+		busy = true;
+		try { return { applied: await pull(), ...status() }; }
+		finally { busy = false; showStatus(); }
+	};
+	pi.registerMethod("sync", manualSync);
 
 	// Poll the primary. A miss is logged and retried later (backing off up to MAX_BACKOFF intervals); the loop never throws.
 	/**

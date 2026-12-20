@@ -13,3 +13,23 @@ jobs:
         with:
           node-version: 22
       - run: bun scripts/check.ts
+  server-sync-portable:
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      # Only fixture-backed and pure tests; no pipaya checkout or live server required.
+      - name: Test portable sync rules, assets and safety
+        env:
+          HOME: ${{ runner.temp }}
+          USERPROFILE: ${{ runner.temp }}
+          TMPDIR: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: bun test server-sync/rules.test.ts server-sync/safety.test.ts

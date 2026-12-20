@@ -26,12 +26,14 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		mkdirSync(join(dir, "home"), { recursive: true });
 		mkdirSync(join(dir, "work"), { recursive: true });
 		for (const f of ["index.ts", "package.json"]) copyFileSync(join(import.meta.dir, f), join(data, "extensions", "server-sync", f));
+		// The interval is an internal setting, not an editable field in the public settings schema.
+		if (name === "follower") writeFileSync(join(data, "extensions/server-sync/settings.json"), JSON.stringify({ intervalSeconds: 15 }));
 		const port = freePort();
 		const proc = Bun.spawn(["bun", join(SERVER!, "src/index.ts")], {
 			cwd: SERVER!,
 			// Only what a real server is started with: nothing of the other tests' environment (PIPAYA_DB) leaks in. No
 			// PIPAYA_TOKEN: the server writes its token file, which is removed once it runs (below).
-			env: { PATH: process.env.PATH, HOME: join(dir, "home"), PIPAYA_DATA_DIR: data, PIPAYA_PORT: String(port), PIPAYA_HOST: "127.0.0.1", PIPAYA_WORKSPACE: join(dir, "work"), PIPAYA_LOG_LEVEL: "silent", PIPAYA_PUSH_FCM: "0" },
+			env: { PATH: process.env.PATH, TMPDIR: root, HOME: join(dir, "home"), PIPAYA_DATA_DIR: data, PIPAYA_PORT: String(port), PIPAYA_HOST: "127.0.0.1", PIPAYA_WORKSPACE: join(dir, "work"), PIPAYA_LOG_LEVEL: "silent", PIPAYA_PUSH_FCM: "0" },
 			stdout: "ignore", stderr: "ignore",
 		});
 		const url = `http://127.0.0.1:${port}`;
@@ -53,6 +55,13 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		const r = await api(F, "POST", "/server-extensions/server-sync/methods/sync", {});
 		if (r.status !== 200) throw new Error(JSON.stringify(r.json));
 		return r.json.result.applied as string[];
+	};
+
+	const icon = async (s: Server, key: string, scope: string) => {
+		const { status, json } = await api(s, "GET", `/tool-icons${scope}`);
+		expect(status).toBe(200);
+		const image = json.images[json.keys[key]];
+		return image === undefined ? null : Buffer.from(image, "base64");
 	};
 
 	beforeAll(async () => {
@@ -187,7 +196,20 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		for (const path of files) expect(readFileSync(join(root, "follower", path)).toString("base64")).toBe(png);
 		expect(existsSync(join(root, "follower/data/icons/mcp/loop.png"))).toBe(false);
 		expect((await api(F, "GET", "/client-settings/favModels")).json.value).toEqual(["echo\0echo-model"]);
-		expect((await api(F, "GET", "/tool-icons")).json.keys).toMatchObject({ "mcp:remote": expect.any(Number), "tool:bash": expect.any(Number), "client:demo": expect.any(Number) });
+		for (const scope of ["", "?scope=server"]) {
+			for (const key of ["mcp:remote", "tool:bash", "client:demo"]) {
+				expect(await icon(F, key, scope)).toEqual(Buffer.from(png, "base64"));
+			}
+		}
+		expect(await sync()).toEqual([]);
+		const icons = (await method(F, "diagnose", { paths: ["icons/mcp/remote.png"] })).json.result;
+		expect(icons.items).toMatchObject([{ reason: "same", primaryCatalog: "match", followerCatalog: "match" }]);
+		put("primary", template, "revised");
+		const preview = (await method(F, "repair", { paths: ["templates/demo.md"] })).json.result;
+		expect(preview).toMatchObject({ dryRun: true, planned: ["templates/demo.md"] });
+		expect(readFileSync(join(root, "follower", template), "utf8")).toBe("prompt");
+		const repaired = (await method(F, "repair", { paths: ["templates/demo.md"], apply: true })).json.result;
+		expect(repaired.applied).toEqual(["asset:templates/demo.md"]);
 		expect(await sync()).toEqual([]);
 		put("follower", role, "edited");
 		expect(await sync()).toContain("up:asset:subagents/check/SUBAGENT.md");
@@ -204,7 +226,7 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		await method(F, "setRules", { scope: "client", content: "templates/demo" });
 		put("primary", template, "changed");
 		await sync();
-		expect(readFileSync(join(root, "follower", template), "utf8")).toBe("prompt");
+		expect(readFileSync(join(root, "follower", template), "utf8")).toBe("revised");
 		await method(F, "setRules", { scope: "client", content: "" });
 		await sync();
 		expect(readFileSync(join(root, "follower", template), "utf8")).toBe("changed");
@@ -238,4 +260,34 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		await sync();
 		expect((await brand(F)).icon).toBe("openai");
 	});
+
+	test("consecutive timer pulls publish changed PNG bytes at the same path in both tool-icon scopes", async () => {
+		// Same size, different pixels. No manual sync or settings write between pulls.
+		const pixels = [
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==",
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==",
+		];
+		const dir = join(root, "primary/data/icons/tools");
+		mkdirSync(dir, { recursive: true });
+		const status = async () => (await api(F, "POST", "/server-extensions/server-sync/methods/status", {})).json.result;
+		const initial = await status();
+		expect(initial.intervalSeconds).toBe(15);
+		let lastSyncAt = initial.lastSyncAt;
+		for (const pixel of pixels) {
+			const expected = Buffer.from(pixel, "base64");
+			writeFileSync(join(dir, "read.png"), expected);
+			const deadline = Date.now() + 23_000;
+			let current = await status();
+			while (Date.now() < deadline && (current.lastSyncAt === lastSyncAt || !(await icon(F, "tool:read", "?scope=server"))?.equals(expected))) {
+				await Bun.sleep(500);
+				current = await status();
+			}
+			expect(current.lastSyncAt).toBeGreaterThan(lastSyncAt);
+			lastSyncAt = current.lastSyncAt;
+			for (const scope of ["", "?scope=server"]) {
+				expect(await icon(P, "tool:read", scope)).toEqual(expected);
+				expect(await icon(F, "tool:read", scope)).toEqual(expected);
+			}
+		}
+	}, 50_000);
 });

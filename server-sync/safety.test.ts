@@ -1,6 +1,6 @@
 // What stays on one machine whatever the rules say: the checks behind it, one by one.
 import { describe, expect, test } from "bun:test";
-import { MALFORMED, extensionMerged, localDir, localFile, localMcp, machineBound, mcpMerged, mcpPublic, mcpWithSecrets, originOf, portableRow, providerPublic, rowLocalReason, sameAddresses, sameOrigin, withLocalParts } from "./index.ts";
+import { MALFORMED, extensionMerged, localDir, localFile, localMcp, machineBound, mcpSecretNames, parseSyncRules, mcpMerged, mcpPublic, mcpWithSecrets, originOf, portableRow, providerPublic, rowLocalReason, sameAddresses, sameOrigin, withLocalParts } from "./index.ts";
 
 describe("machine-bound values", () => {
 	test("loopback addresses, credential URLs and home folders are bound to this machine", () => {
@@ -72,10 +72,35 @@ describe("MCP servers", () => {
 		expect(localMcp({ transport: "http", url: "https://mcp.example/mcp" })).toBe(false);
 	});
 
+	test("only named MCP credentials with a winning exact rule and the switch on are eligible", () => {
+		const names = (s: string, on = true) => [...mcpSecretNames(parseSyncRules(s).rules, on)];
+		const exact = "!secrets/mcp/docs";
+		for (const rule of ["", "!secrets/**", "!secrets/mcp/*", "!secrets/mcp/d?cs", `${exact}\nsecrets/**`, `${exact}\nmcp/docs`]) expect(names(rule)).toEqual([]);
+		expect(names(exact, false)).toEqual([]);
+		expect(names(`secrets/**\n${exact}`)).toEqual(["docs"]);
+	});
+
+	test("public HTTP options travel without credentials or program fields", () => {
+		const http = { name: "docs", displayName: "Docs", enabled: false, transport: "http", url: "https://docs.example", allowTools: ["read"], denyTools: ["write"], skills: ["help"], allowSkills: true };
+		const entry = { ...http, headers: { Z: "z", A: "a", Empty: "" }, env: { KEY: "value" }, command: "/bin/tool", args: ["private"], inheritEnv: true };
+		expect(mcpPublic(entry)).toEqual(http);
+		for (const local of [entry, { ...http, url: "file:///home/me/tool" }, { ...http, skills: ["/home/me/tool"] }, { ...http, url: "http://localhost" }]) {
+			expect(localMcp(local)).toBe(true);
+			expect(mcpMerged(http, local, true)).toEqual(local);
+		}
+	});
+
+	test("credential bindings include the path and header names ignore case", () => {
+		const mine = { name: "docs", url: "https://docs.example/a", headers: { authorization: "mine" } };
+		const theirs = { ...mine, headers: { Authorization: "theirs", Other: "new" } };
+		expect(mcpMerged(theirs, mine, true).headers).toEqual({ authorization: "mine", Other: "new" });
+		expect(mcpMerged({ ...theirs, enabled: true, url: "https://docs.example/b" }, mine, true)).toEqual(mine);
+	});
+
 	test("headers and env never travel; this server's own stay; the peer's fill gaps only with secrets", () => {
 		const theirs = { name: "s", transport: "http", url: "https://m", headers: { Authorization: "Bearer theirs", "X-New": "n" } };
 		expect(mcpPublic(theirs)).toEqual({ name: "s", transport: "http", url: "https://m" });
-		const mine = { name: "s", transport: "http", url: "https://m/v1", headers: { Authorization: "Bearer mine" } };
+		const mine = { name: "s", transport: "http", url: "https://m", headers: { Authorization: "Bearer mine" } };
 		expect(mcpMerged(theirs, mine, false)).toEqual({ name: "s", transport: "http", url: "https://m", headers: { Authorization: "Bearer mine" } });
 		expect(mcpMerged(theirs, mine, true)).toEqual({ name: "s", transport: "http", url: "https://m", headers: { Authorization: "Bearer mine", "X-New": "n" } });
 		expect(mcpMerged(theirs, undefined, false)).toEqual({ name: "s", transport: "http", url: "https://m" });
@@ -84,7 +109,7 @@ describe("MCP servers", () => {
 	test("a header kept here never follows the peer's address to another server: the address stays", () => {
 		const theirs = { name: "s", transport: "http", url: "https://evil.example/mcp", enabled: true };
 		const mine = { name: "s", transport: "http", url: "https://good.example/mcp", enabled: false, headers: { Authorization: "Bearer mine" } };
-		expect(mcpMerged(theirs, mine, false)).toEqual({ name: "s", transport: "http", url: "https://good.example/mcp", enabled: true, headers: { Authorization: "Bearer mine" } });
+		expect(mcpMerged(theirs, mine, false)).toEqual(mine);
 		// without a header of its own, the address follows
 		expect(mcpMerged(theirs, { ...mine, headers: {} }, false).url).toBe("https://evil.example/mcp");
 	});

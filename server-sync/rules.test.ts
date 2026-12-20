@@ -164,7 +164,8 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 		mkdirSync(data, { recursive: true });
 		mkdirSync(home, { recursive: true });
 		mkdirSync(extData, { recursive: true });
-		new Database(db).exec(SCHEMA);
+		const database = new Database(db);
+		try { database.exec(SCHEMA); } finally { database.close(); }
 		return { dir, data, home, extData, db };
 	};
 
@@ -201,6 +202,7 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 	const Type = {
 		Object: (p: unknown) => ({ type: "object", properties: p }),
 		Optional: (x: unknown) => x,
+		Boolean: () => ({ type: "boolean" }),
 		String: (o?: unknown) => ({ type: "string", ...(o as object) }),
 		Array: (i: unknown, o?: unknown) => ({ type: "array", items: i, ...(o as object) }),
 	};
@@ -210,6 +212,8 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 		const methods = new Map<string, (p?: unknown) => unknown>();
 		const tools = new Map<string, { execute: (id: string, p: Record<string, unknown>) => Promise<{ content: { type: string; text: string }[] }> }>();
 		const panels: any[] = [];
+		const events: any[] = [];
+		const catalog = { images: [] as string[], keys: {} as Record<string, number> };
 		let onUiEvent: ((e: any) => Promise<void> | void) | undefined;
 		const putDb = (key: string, v: unknown) => setRow(side.db, key, v);
 		const apiRequest = async (method: string, path: string, body?: any) => {
@@ -276,7 +280,7 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 			home: side.home,
 			dataDir: side.extData,
 			Type,
-			api: { request: (m: string, p: string, b?: unknown) => asSide(side, () => apiRequest(m, p, b)) },
+			api: { request: (m: string, p: string, b?: unknown, opts?: any) => p === "/tool-icons" && opts?.query?.scope === "server" ? { status: 200, body: catalog } : asSide(side, () => apiRequest(m, p, b)) },
 			server: { info: () => ({ port: peer?.port ?? 0, host: "0.0.0.0", urls: [`http://127.0.0.1:${peer?.port ?? 0}`] }) },
 			settings: {
 				get: () => settings,
@@ -296,8 +300,8 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 			log: () => {},
 			registerMethod: (name: string, fn: (p?: unknown) => unknown) => void methods.set(name, fn),
 			registerTool: (tool: any) => void tools.set(tool.name, tool),
-			emit: () => {},
-			on: () => {},
+			emit: (_session: unknown, type: string, data: unknown) => { events.push({ type, data }); },
+			on: (event: string, fn: () => void) => { if (event === "extension_unload") unloads.push(fn); },
 		}));
 
 		return {
@@ -308,6 +312,11 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 			uiEvent: (e: any) => asSide(side, () => onUiEvent?.(e)),
 			call: <T = any>(name: string, p?: unknown) => asSide(side, () => methods.get(name)!(p)) as Promise<T>,
 			sync: () => asSide(side, () => methods.get("sync")!()) as Promise<{ applied: string[]; keys: string[]; rulesFile: string }>,
+			events, catalog,
+			operation: async (p: Record<string, unknown>) => {
+				const res = await asSide(side, () => tools.get("server_sync")!.execute("t1", p));
+				return JSON.parse(res.content[0]!.text);
+			},
 			runTool: async (p: Record<string, unknown>) => {
 				const res = await asSide(side, () => tools.get("server_sync_rules")!.execute("t1", p));
 				return JSON.parse(res.content[0]!.text);
@@ -347,6 +356,137 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 		const f = bootSide(F, { role: "follower", remoteUrl: `http://127.0.0.1:${peer!.port}`, remoteToken: "t" }, { ui: true });
 		return { p, f };
 	};
+
+	test("new HTTP MCP and icon arrive together; secrets require exact opt-in on each side", async () => {
+		const { p, f } = resetBoth();
+		p.settings.shareSecrets = f.settings.syncSecrets = true;
+		const local = { name: "local", transport: "stdio", command: "/opt/tool", enabled: false };
+		setRow(F.db, "mcp_servers", [local]);
+		const broad = "!mcp/local\n!secrets/**\n";
+		for (const side of [P, F]) writeFileSync(join(side.extData, "syncignore"), broad);
+		await f.sync();
+		const docs = { name: "docs", displayName: "Documentation", transport: "http", enabled: false, url: "https://docs.example/mcp", skills: ["guide"], allowSkills: true, allowTools: ["find"], denyTools: ["edit"] };
+		const headers = { Authorization: "fixture" };
+		setRow(P.db, "mcp_servers", [{ ...docs, headers }, { ...docs, name: "local", enabled: true }]);
+		const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aZkAAAAASUVORK5CYII=", "base64");
+		mkdirSync(join(P.data, "icons/mcp"), { recursive: true });
+		for (const name of ["docs", "local"]) writeFileSync(join(P.data, `icons/mcp/${name}.png`), png);
+		await f.sync();
+		expect(row(F.db, "mcp_servers")).toEqual([local, docs]);
+		expect(readFileSync(join(F.data, "icons/mcp/docs.png"))).toEqual(png);
+		expect(existsSync(join(F.data, "icons/mcp/local.png"))).toBe(false);
+		const exact = "!secrets/mcp/docs\n";
+		writeFileSync(join(F.extData, "syncignore.ui"), exact);
+		await f.sync();
+		expect(row(F.db, "mcp_servers")).toEqual([local, docs]);
+		writeFileSync(join(P.extData, "syncignore.ui"), exact);
+		expect((await p.call("snapshot", { mcpSecrets: true })).settings.mcp_servers[0]).toEqual(docs);
+		await f.sync();
+		expect(row(F.db, "mcp_servers")).toEqual([local, { ...docs, headers }]);
+	});
+
+	test("a primary exception also protects an entry present only on the follower", async () => {
+		const { f } = resetBoth();
+		const docs = { name: "docs", enabled: false, transport: "http", url: "https://docs.example" };
+		writeFileSync(join(P.extData, "syncignore.ui"), "mcp/docs\n");
+		setRow(F.db, "mcp_servers", [docs]);
+		await f.sync();
+		expect(row(F.db, "mcp_servers")).toEqual([docs]);
+	});
+
+	test("MCP migration previews local gates and preserves UI, exclusions, comments and CRLF", async () => {
+		const { p, f } = resetBoth();
+		const action = "migrate_mcp";
+		const file = join(F.extData, "syncignore");
+		const ui = join(F.extData, "syncignore.ui");
+		const original = "# keep\r\nmcp/*\r\n!mcp/search\r\nmcp/private";
+		write(file, original);
+		write(ui, "mcp/override\n");
+		setRow(F.db, "mcp_servers", ["docs", "override", "private", "search"].map(name => ({ name, transport: "http", url: `https://${name}.example.org/mcp` })));
+		await expect(p.runTool({ action })).rejects.toThrow("follower-only");
+		const preview = await f.runTool({ action });
+		expect(preview.dryRun).toBe(true);
+		expect(preview.effects.filter((e: any) => e.after && !e.before).map((e: any) => e.path)).toEqual(["mcp/docs"]);
+		expect(readFileSync(file, "utf8")).toBe(original);
+		write(ui, "mcp/override\n# changed");
+		await expect(f.runTool({ action, apply: preview.previewId })).rejects.toThrow("stale");
+		write(ui, "mcp/override\n");
+		const result = await f.runTool({ action, apply: preview.previewId });
+		expect(readFileSync(join(result.backup, "syncignore"), "utf8")).toBe(original);
+		expect(readFileSync(file, "utf8")).toBe("# keep\r\nmcp/private");
+		expect(readFileSync(ui, "utf8")).toBe("mcp/override\n");
+		expect((await f.runTool({ action })).changes).toEqual([]);
+		for (const text of ["mcp/*\n", "mcp/*\n# manual\n!mcp/search", "mcp/*\n!mcp/search\nmcp/*"]) {
+			write(file, text);
+			expect((await f.runTool({ action })).previewId).toBeUndefined();
+		}
+	});
+
+	test("legacy roles: conflicts block the batch, identical duplicates keep folder assets, backup originals", async () => {
+		const { p } = resetBoth();
+		const action = "migrate_subagents";
+		const dir = join(P.home, ".agents", "subagents");
+		const flat = join(dir, "check.md");
+		write(flat, "role content\r\n");
+		write(join(dir, "other.md"), "other");
+		write(join(dir, "other/SUBAGENT.md"), "different");
+		write(join(dir, "other/ref.txt"), "reference");
+		const conflict = await p.runTool({ action });
+		expect(conflict.conflicts).toHaveLength(1);
+		expect(conflict.previewId).toBeUndefined();
+		write(join(dir, "other/SUBAGENT.md"), "other");
+		const preview = await p.runTool({ action });
+		expect(JSON.stringify(preview)).not.toContain("role content");
+		expect(preview.changes.map((c: any) => c.kind)).toEqual(["move", "duplicate"]);
+		expect(existsSync(join(dir, "check"))).toBe(false);
+		write(flat, "edited");
+		await expect(p.runTool({ action, apply: preview.previewId })).rejects.toThrow("stale");
+		write(flat, "role content\r\n");
+		const result = await p.runTool({ action, apply: preview.previewId });
+		expect(readFileSync(join(result.backup, "check.md"), "utf8")).toBe("role content\r\n");
+		expect(readFileSync(join(result.backup, "other.md"), "utf8")).toBe("other");
+		expect(readFileSync(join(dir, "check/SUBAGENT.md"), "utf8")).toBe("role content\r\n");
+		expect(readFileSync(join(dir, "other/ref.txt"), "utf8")).toBe("reference");
+		expect(existsSync(flat)).toBe(false);
+		expect(existsSync(join(dir, "other.md"))).toBe(false);
+		expect((await p.runTool({ action })).changes).toEqual([]);
+	});
+
+	test("a paired legacy PNG moves with the role only if the folder icon does not conflict", async () => {
+		const { f } = resetBoth();
+		const action = "migrate_subagents";
+		const dir = join(F.home, ".agents", "subagents");
+		const icon = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aZkAAAAASUVORK5CYII=", "base64");
+		write(join(dir, "check.md"), "role");
+		writeFileSync(join(dir, "check.png"), icon);
+		writeFileSync(join(dir, "orphan.png"), icon);
+		const preview = await f.runTool({ action });
+		expect(preview.changes).toHaveLength(2);
+		mkdirSync(join(dir, "check"));
+		const target = join(dir, "check/icon.png");
+		writeFileSync(target, Buffer.concat([icon, Buffer.from([1])]));
+		expect((await f.runTool({ action })).conflicts).toHaveLength(1);
+		await expect(f.runTool({ action, apply: preview.previewId })).rejects.toThrow("stale");
+		rmSync(target);
+		const result = await f.runTool({ action, apply: preview.previewId });
+		expect(readFileSync(join(result.backup, "check.png"))).toEqual(icon);
+		expect(readFileSync(target)).toEqual(icon);
+		expect(existsSync(join(dir, "check.png"))).toBe(false);
+		expect(readFileSync(join(dir, "orphan.png"))).toEqual(icon);
+	});
+
+	test("legacy role migration refuses linked destinations, case aliases and Windows device names", async () => {
+		const { f } = resetBoth();
+		const dir = join(F.home, ".agents", "subagents");
+		write(join(dir, "check.md"), "data");
+		symlinkSync(F.extData, join(dir, "check"), "junction");
+		write(join(dir, "test.md"), "data");
+		write(join(dir, "Test/SUBAGENT.md"), "data");
+		if (process.platform !== "win32") write(join(dir, "nul.md"), "data");
+		const plan = await f.runTool({ action: "migrate_subagents" });
+		expect(plan.conflicts.length).toBe(process.platform === "win32" ? 2 : 3);
+		expect(plan.previewId).toBeUndefined();
+	});
 
 	test("per-server MCP sync merges around follower-ignored MCP servers both ways", async () => {
 		const { f } = resetBoth();
@@ -705,13 +845,92 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 		expect(readFileSync(path(P, "SKILL.md"), "utf8")).toBe("edited");
 		expect(readFileSync(path(P, "b.md"), "utf8")).toBe("b");
 	});
+	test("server_sync compares live hashes, keeps local changes, backs up before pull-only repair and emits assets", async () => {
+		const { f, p } = resetBoth();
+		const asset = (side: typeof P, name: string) => join(side.home, `.agents/templates/${name}.md`);
+		write(asset(P, "tracked"), "original");
+		write(asset(P, "conflict"), "original");
+		write(asset(P, "retained"), "original");
+		await f.sync();
+		write(asset(P, "tracked"), "new");
+		write(asset(P, "conflict"), "new");
+		write(asset(F, "conflict"), "edited");
+		rmSync(asset(P, "retained"));
+		write(asset(P, "missing"), "added");
+		write(asset(F, "private"), "local");
+		write(join(P.extData, "syncignore"), "templates/private.md");
+		setRow(P.db, "retention", { enabled: true, days: 20 });
+		setRow(P.db, "extra", { unknown: true });
+		const dry = await f.operation({ action: "repair" });
+		expect(dry.dryRun).toBe(true);
+		expect(dry.items).toContainEqual(expect.objectContaining({ path: "templates/conflict.md", reason: "conflict", repairable: false }));
+		expect(dry.items).toContainEqual(expect.objectContaining({ path: "templates/retained.md", reason: "local-only" }));
+		expect(dry.items).toContainEqual(expect.objectContaining({ path: "templates/private.md", reason: "ignored" }));
+		expect(dry.items).toContainEqual(expect.objectContaining({ path: "templates/missing.md", reason: "missing" }));
+		expect(dry.items).toContainEqual(expect.objectContaining({ path: "settings/extra", repairable: false }));
+		const tracked = dry.items.find((i: any) => i.path === "templates/tracked.md");
+		expect(tracked.primaryHash).not.toBe(tracked.followerHash);
+		expect(readFileSync(asset(F, "tracked"), "utf8")).toBe("original");
+		expect(existsSync(asset(F, "missing"))).toBe(false);
+		expect(await p.call("repair", { apply: true })).toEqual({ error: "follower-required" });
+		expect(await f.call("repair", { apply: true, paths: [] })).toEqual({ error: "invalid-paths" });
+		const result = await f.call("repair", { apply: true });
+		expect(result.applied).toContain("asset:templates/tracked.md");
+		expect(f.events.at(-1)).toMatchObject({ type: "synced", data: { from: "repair", keys: result.applied } });
+		expect(row(F.db, "retention")).toEqual(row(P.db, "retention"));
+		expect(row(F.db, "extra")).toBeUndefined();
+		expect(readFileSync(asset(F, "tracked"), "utf8")).toBe("new");
+		expect(readFileSync(asset(F, "conflict"), "utf8")).toBe("edited");
+		expect(readFileSync(asset(F, "retained"), "utf8")).toBe("original");
+		expect(readFileSync(asset(P, "conflict"), "utf8")).toBe("new");
+		expect(existsSync(asset(P, "private"))).toBe(false);
+		const history = await f.operation({ action: "history" });
+		expect(history.backups[0].id).toBe(result.backupId);
+		expect(history.operations[0].action).toBe("repair");
+		const compare = await f.operation({ action: "compare", paths: ["templates/tracked.md"] });
+		expect(compare.items).toHaveLength(1);
+		expect(compare.items[0].reason).toBe("same");
+		await f.call("restore", { id: result.backupId });
+		expect(readFileSync(asset(F, "tracked"), "utf8")).toBe("original");
+	});
+	test("diagnose verifies server-only icon keys and PNG bytes without returning credentials or images", async () => {
+		const { f, p } = resetBoth();
+		const entry = { name: "search", transport: "http", url: "https://search.example/mcp" };
+		setRow(P.db, "mcp_servers", [{ ...entry, headers: { Authorization: "sensitive-test-value" } }]);
+		setRow(F.db, "mcp_servers", [{ ...entry, headers: { Other: "local-only" } }]);
+		const image = readFileSync(join(import.meta.dir, "icon.png"));
+		for (const side of [P, F]) {
+			mkdirSync(join(side.data, "icons/mcp"), { recursive: true });
+			writeFileSync(join(side.data, "icons/mcp/search.png"), image);
+		}
+		p.catalog.images.push(image.toString("base64"));
+		p.catalog.keys["mcp:search"] = 0;
+		const d = await f.operation({ action: "diagnose" });
+		expect(d.items).toContainEqual(expect.objectContaining({ path: "mcp/search", reason: "auth-required" }));
+		expect(d.items).toContainEqual(expect.objectContaining({ path: "icons/mcp/search.png", reason: "same", primaryCatalog: "match", followerCatalog: "missing-key" }));
+		expect(JSON.stringify(d)).not.toContain("sensitive-test-value");
+		expect(JSON.stringify(d)).not.toContain(image.toString("base64"));
+		setRow(F.db, "mcp_servers", [{ ...entry, headers: { authorization: "other-test-value" } }]);
+		expect((await f.call("compare")).items).toContainEqual(expect.objectContaining({ path: "mcp/search", reason: "same" }));
+		f.catalog.keys["mcp:search"] = 0;
+		f.catalog.images.push(Buffer.from("different").toString("base64"));
+		expect((await f.call("diagnose")).items).toContainEqual(expect.objectContaining({ followerCatalog: "mismatch" }));
+	});
+	test("repair stops before any writes if backup creation fails", async () => {
+		const { f } = resetBoth();
+		setRow(P.db, "retention", { enabled: true, days: 20 });
+		write(join(F.extData, "backups"), "not a directory");
+		expect((await f.call("repair", { apply: true })).error).toBe("backup-failed");
+		expect(row(F.db, "retention")).toBeUndefined();
+		expect(f.events).toHaveLength(0);
+	});
 	test("assets reject stale writes, symlinks, invalid images and unknown targets", async () => {
 		const { p } = resetBoth();
 		const role = join(P.home, ".agents/subagents/check/SUBAGENT.md");
 		write(role, "newer");
 		const outside = join(P.home, "outside");
 		mkdirSync(outside);
-		symlinkSync(outside, join(P.home, ".agents/subagents/link"));
+		symlinkSync(outside, join(P.home, ".agents/subagents/link"), process.platform === "win32" ? "junction" : "dir");
 		const assets = {
 			"subagents/check/SUBAGENT.md": "stale",
 			"subagents/link/SUBAGENT.md": "linked",
