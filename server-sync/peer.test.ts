@@ -117,6 +117,46 @@ afterAll(() => {
 });
 
 describe("connecting by address alone", () => {
+	test("network consent is tied to the exact pairing; client extensions cannot reconnect", async () => {
+		const data = ownData();
+		const url = `http://127.0.0.1:${server!.port}`;
+		const pair = { url, token: "hdt_fixture", code: "" };
+		const path = join(data, "peer.json");
+		writeFileSync(path, JSON.stringify(pair));
+		const settings = { role: "follower", remoteUrl: url, peerEnabled: false, paused: true };
+		let change!: () => void;
+		let handle!: (req: unknown) => Promise<string>;
+		const unload: (() => void)[] = [];
+		const methods = new Map<string, (...args: unknown[]) => unknown>();
+		factory({
+			dataDir: data, home: data, log: () => {}, emit: () => {},
+			settings: { get: () => settings, set: (next: object) => Object.assign(settings, next), onChange: (fn: () => void) => { change = fn; } },
+			registerMethod: (name: string, fn: (...args: unknown[]) => unknown) => methods.set(name, fn),
+			registerPeerNetwork: (fn: typeof handle) => { handle = fn; }, localPeer: async () => "ok",
+			on: (event: string, fn: () => void) => { if (event === "extension_unload") unload.push(fn); },
+		});
+		try {
+			settings.peerEnabled = true; change();
+			const saved = JSON.parse(readFileSync(path, "utf8"));
+			expect(saved.peerGrant).toMatch(/^[a-f0-9]{64}$/);
+			for (const caller of [undefined, { role: "device", device: "one" }, { role: "admin", extension: "client" }]) {
+				await expect(methods.get("connect")!({}, null, caller)).rejects.toThrow("administrator");
+			}
+			for (const caller of [undefined, { role: "admin" }, { role: "device", device: "one", extension: "client" }]) {
+				expect(() => methods.get("peerRelay")!({}, null, caller)).toThrow("Paired server");
+			}
+			settings.paused = false;
+			const request = { action: "servers", server: "", sender: "dev" };
+			for (const replacement of [{ token: "hdt_changed" }, { url: "http://invalid.example" }, { peerGrant: undefined }]) {
+				writeFileSync(path, JSON.stringify({ ...saved, ...replacement }));
+				await expect(handle(request)).rejects.toThrow("Pair this follower");
+			}
+			writeFileSync(path, JSON.stringify(saved));
+			settings.paused = true; settings.peerEnabled = false; change();
+			expect(JSON.parse(readFileSync(path, "utf8")).peerGrant).toBeUndefined();
+		} finally { for (const stop of unload) stop(); }
+	});
+
 	test("a follower takes the peer's token and pulls its settings", async () => {
 		seed(followerDb, {});
 		// The primary's code packs its address and token; the follower unpacks it without calling the peer.

@@ -1235,12 +1235,12 @@ export default (pi: any) => {
 	 * (the status line or any checkbox) and the follower went back to redeeming a code already used.
 	 */
 	const peerFile = () => join(typeof pi.dataDir === "string" && pi.dataDir ? pi.dataDir : join(dataDir(), "extension-data", SELF_ID), "peer.json");
-	type Peer = { url: string; token: string; code: string };
+	type Peer = { url: string; token: string; code: string; peerGrant?: string };
 	const readPeer = (): Peer | null => {
 		try {
 			const v: unknown = JSON.parse(readFileSync(peerFile(), "utf8"));
 			if (!plain(v) || typeof v.url !== "string" || typeof v.token !== "string" || !v.token) return null;
-			return { url: v.url, token: v.token, code: typeof v.code === "string" ? v.code : "" };
+			return { url: v.url, token: v.token, code: typeof v.code === "string" ? v.code : "", peerGrant: typeof v.peerGrant === "string" ? v.peerGrant : undefined };
 		} catch {
 			return null;
 		}
@@ -3192,7 +3192,7 @@ export default (pi: any) => {
 	 * A token typed in by hand is used as-is, so a peer too old for codes still works.
 	 */
 	pi.registerMethod("connect", async (params: unknown, _ctx: unknown, caller?: { role: string; extension?: string }) => {
-		if (caller && (caller.role !== "admin" || caller.extension)) throw new Error("Only an administrator can change the primary");
+		if (caller ? caller.role !== "admin" || caller.extension !== undefined : network || settings().peerEnabled === true) throw new Error("Only an administrator can change the primary");
 		const input = (params ?? {}) as { url?: unknown; token?: unknown; code?: unknown };
 		const url = String(input.url ?? "").trim().replace(/\/+$/, "");
 		if (!url) throw new Error("a peer address is required");
@@ -3202,7 +3202,7 @@ export default (pi: any) => {
 		const token = typed || (given ? await redeemPeerCode(url, given) : "");
 		if (!token) throw new Error("a peer address and its code are required");
 		writePeer({ url, token, code: given && !typed ? codeDigest(given) : "" });
-		pi.settings.set({ ...withoutToken(settings()), peerEnabled: false, role: "follower", remoteUrl: url });
+		pi.settings.set({ ...withoutToken(settings()), peerEnabled: false, peerRead: false, peerCreate: false, role: "follower", remoteUrl: url });
 		const applied = await pull();
 		return { applied, ...status() };
 	});
@@ -4655,7 +4655,7 @@ export default (pi: any) => {
 			rejected = null;
 			lastError = null;
 			writePeer({ url, token, code: codeDigest(pasted) });
-			pi.settings.set({ ...withoutToken(settings()), peerEnabled: false, remoteUrl: url, shareCode: "" });
+			pi.settings.set({ ...withoutToken(settings()), peerEnabled: false, peerRead: false, peerCreate: false, remoteUrl: url, shareCode: "" });
 			arm();
 			log(`redeemed the peer's code at ${url}`);
 			// Pull now: the page should say "connected" right after the save, not one interval later.
@@ -4794,7 +4794,7 @@ export default (pi: any) => {
 				previewRowsCache = null;
 				editingRules = false;
 				rulesPreviewCache = null;
-				pi.settings.set({ ...withoutToken(settings()), peerEnabled: false, remoteUrl: "", shareCode: "" });
+				pi.settings.set({ ...withoutToken(settings()), peerEnabled: false, peerRead: false, peerCreate: false, remoteUrl: "", shareCode: "" });
 				arm(true);
 				showStatus();
 			} else if (e.id === "resume-sync") {
@@ -4895,6 +4895,16 @@ export default (pi: any) => {
 		clearInterval(tick);
 		clearTimeout(bootTick);
 	});
+	// Keep consent with the private pairing, never in a snapshot or in editable manifest fields.
+	// Re-pairing (even at the same URL) writes a fresh record without this grant.
+	const peerIdentity = (pair: Peer) => codeDigest(JSON.stringify([pair.url, pair.token]));
+	let granted = readPeer()?.peerGrant;
+	const authorizedPair = () => {
+		const pair = readPeer();
+		if (!pair || !granted || pair.peerGrant !== granted || peerIdentity(pair) !== granted ||
+			!pair.token.startsWith("hdt_") || pair.url !== peerUrl()) throw new Error("Pair this follower and enable peer access first");
+		return pair;
+	};
 	let armPeers: (() => void) | undefined;
 	if (typeof pi.registerPeerNetwork === "function" && typeof pi.localPeer === "function") {
 		const peers = createPeerNetwork({
@@ -4907,15 +4917,17 @@ export default (pi: any) => {
 			},
 			remote: async params => {
 				// Never fall back to a legacy admin token, follow redirects or send to an edited address.
-				const pair = readPeer();
-				if (!pair || !pair.token.startsWith("hdt_") || pair.url !== peerUrl()) throw new Error("Pair this follower first");
+				const pair = authorizedPair();
 				try {
 					const res = await fetch(`${pair.url}/server-extensions/server-sync/methods/peerRelay`, {
 						method: "POST", redirect: "error", signal: AbortSignal.timeout(15_000),
 						headers: { authorization: `Bearer ${pair.token}`, "content-type": "application/json" },
 						body: JSON.stringify(params),
 					});
-					if (res.ok) return (await res.json() as { result: unknown }).result;
+					if (res.ok) {
+						const { result } = await res.json() as { result: unknown };
+						if (authorizedPair().peerGrant === pair.peerGrant) return result;
+					}
 				} catch { /* do not expose the address, credentials or remote errors */ }
 				throw new Error("Peer relay unavailable or request denied; check pairing and permissions");
 			},
@@ -4943,7 +4955,16 @@ export default (pi: any) => {
 		return JSON.stringify([role(), s.paused, s.remoteUrl, s.peerEnabled, s.peerPrimary, s.peerAllowlist, s.peerRead, s.peerCreate]);
 	};
 	let lastPolicy = peerPolicy();
+	let optedIn = settings().peerEnabled === true;
 	pi.settings.onChange(() => {
+		const enabled = settings().peerEnabled === true;
+		if (network && enabled !== optedIn) {
+			optedIn = enabled;
+			const pair = readPeer();
+			granted = enabled && role() === "follower" && pair && pair.url === peerUrl() && pair.token.startsWith("hdt_")
+				? peerIdentity(pair) : undefined;
+			if (pair && pair.peerGrant !== granted) writePeer({ ...pair, peerGrant: granted });
+		}
 		const policy = peerPolicy();
 		if (policy !== lastPolicy) { lastPolicy = policy; network?.reset(); armPeers?.(); }
 		refresh();
