@@ -385,6 +385,95 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 		expect(row(F.db, "mcp_servers")).toEqual([local, { ...docs, headers }]);
 	});
 
+	test("scoped MCP patterns require both switches on both peers and bind new names on the next tick", async () => {
+		const { p, f } = resetBoth();
+		const entry = { name: "docs", transport: "http", enabled: true, url: "https://docs.example/mcp", skills: ["guide"], allowSkills: true };
+		const headers = { Authorization: "primary-fixture" };
+		const pattern = "!secrets/mcp/**\n";
+		for (const side of [P, F]) write(join(side.extData, "syncignore.ui"), pattern);
+		p.settings.shareSecrets = f.settings.syncSecrets = true;
+		setRow(P.db, "mcp_servers", [{ ...entry, headers }]);
+		const read = () => row(F.db, "mcp_servers");
+		await f.sync();
+		expect(read()).toEqual([entry]);
+		for (const [primary, follower, share, sync] of [[false, false, true, true], [true, false, true, true], [false, true, true, true], [true, true, false, true], [true, true, true, false]]) {
+			p.settings.allowMcpSecretPatterns = primary;
+			f.settings.allowMcpSecretPatterns = follower;
+			p.settings.shareSecrets = share;
+			f.settings.syncSecrets = sync;
+			await f.sync();
+			expect(read()).toEqual([entry]);
+		}
+		f.settings.syncSecrets = true;
+		for (const params of [{ mcpSecrets: ["docs"] }, { mcpSecretBindings: { docs: "wrong-url" } }, { mcpSecretBindings: true }]) {
+			expect((await p.call("snapshot", params)).settings.mcp_servers).toEqual([entry]);
+		}
+		for (const side of [P, F]) {
+			for (const last of ["!secrets/**", "!**", "secrets/mcp/docs", "mcp/docs"]) {
+				write(join(side.extData, "syncignore.ui"), pattern + last);
+				await f.sync();
+				expect(read()).toEqual([entry]);
+			}
+			write(join(side.extData, "syncignore.ui"), pattern);
+		}
+		const next = { ...entry, name: "other", url: "https://other.example/mcp" };
+		setRow(P.db, "mcp_servers", [{ ...entry, headers }, { ...next, headers }]);
+		await f.sync();
+		expect(read()).toEqual([{ ...entry, headers }, next]);
+		await f.sync();
+		expect(read()).toEqual([{ ...entry, headers }, { ...next, headers }]);
+		const inspection = await f.runTool({ action: "test", content: "!secrets/mcp/d?c*", scope: "client", paths: ["secrets/mcp/docs", "secrets/mcp/other"] });
+		expect(inspection.gates.allowMcpSecretPatterns).toBe(true);
+		expect(inspection.tested.map((x: any) => x.synced)).toEqual([true, false]);
+		expect(JSON.stringify(inspection)).not.toContain("primary-fixture");
+	});
+
+	test("incomplete MCP policy cannot silently drop a trailing veto", async () => {
+		const { p, f } = resetBoth();
+		p.settings.shareSecrets = f.settings.syncSecrets = true;
+		p.settings.allowMcpSecretPatterns = f.settings.allowMcpSecretPatterns = true;
+		const docs = { name: "docs", enabled: false, transport: "http", url: "https://docs.example/mcp" };
+		setRow(P.db, "mcp_servers", [{ ...docs, headers: { Authorization: "primary" } }]);
+		setRow(F.db, "mcp_servers", [docs]);
+		for (const side of [P, F]) write(join(side.extData, "syncignore"), "!secrets/mcp/**\n");
+		const ui = join(P.extData, "syncignore.ui");
+		mkdirSync(ui);
+		await f.sync();
+		expect(row(F.db, "mcp_servers")).toEqual([docs]);
+		rmSync(ui, { recursive: true });
+		write(ui, "skills/demo\n".repeat(498) + "secrets/mcp/docs\n");
+		const report = await p.runTool({ action: "inspect" });
+		expect(report.warnings.at(-1).message.en).toContain("MCP credential sharing blocked");
+		expect(report.items.find((x: any) => x.path === "secrets/mcp/docs").synced).toBe(false);
+		await f.sync();
+		expect(row(F.db, "mcp_servers")).toEqual([docs]);
+	});
+
+	test("MCP patterns preserve local credentials, reject address changes and never import follower secrets", async () => {
+		const { p, f } = resetBoth();
+		p.settings.shareSecrets = f.settings.syncSecrets = true;
+		p.settings.allowMcpSecretPatterns = f.settings.allowMcpSecretPatterns = true;
+		for (const side of [P, F]) write(join(side.extData, "syncignore.ui"), "!secrets/mcp/d*\n");
+		const docs = { name: "docs", transport: "http", enabled: false, url: "https://docs.example/mcp" };
+		const primary = { ...docs, headers: { Authorization: "primary", Missing: "fill" } };
+		const follower = { ...docs, headers: { authorization: "mine" } };
+		const other = { ...follower, url: "https://docs.example/other" };
+		setRow(P.db, "mcp_servers", [primary]);
+		setRow(F.db, "mcp_servers", [other]);
+		await f.sync();
+		expect(row(F.db, "mcp_servers")).toEqual([other]);
+		setRow(F.db, "mcp_servers", [follower]);
+		await f.sync();
+		expect(row(F.db, "mcp_servers")).toEqual([{ ...docs, headers: { authorization: "mine", Missing: "fill" } }]);
+		for (const payload of [{ mcp: { upserted: { docs: other } } }, { settings: { mcp_servers: [other] } }, { mcp: { deleted: ["docs"] } }]) {
+			await p.call("push", payload);
+			expect(row(P.db, "mcp_servers")).toEqual([primary]);
+		}
+		const pushed = { ...other, name: "demo" };
+		await p.call("push", { mcp: { upserted: { demo: pushed } } });
+		expect(row(P.db, "mcp_servers")[1]).toEqual({ ...docs, name: "demo", url: other.url });
+	});
+
 	test("a primary exception also protects an entry present only on the follower", async () => {
 		const { f } = resetBoth();
 		const docs = { name: "docs", enabled: false, transport: "http", url: "https://docs.example" };
