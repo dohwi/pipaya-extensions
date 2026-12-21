@@ -25,7 +25,14 @@ Automatic discovery waits for a successful regular snapshot request and then a p
 
 The primary relays the text in memory, not end-to-end encrypted. Use HTTPS or a trusted private network. The pairing credential is used only for authentication, never forwarded to another follower. No settings, keys or files are attached to peer requests. Messages, session metadata and transcripts can themselves contain secrets: do not send them or enable reads for untrusted peers. The primary authenticates a paired, eligible **device** that recently polled, not a human, a session or the state of the remote software. Each trusted extension enforces its own local opt-in. A device credential holder can impersonate that server and its session names.
 
-Only one extension can own the peer bridge at a time. A conflict leaves normal sync running; turn the peer feature off and on again after resolving it or restoring access. Followers poll immediately on startup and then about every 1.5 seconds. They cannot send requests, even discovery, before the first successful poll. A silent follower disappears after 10 seconds. The primary queues at most 8 calls per destination and accepts 32 concurrent calls; queued requests time out after 12 seconds and are never automatically redelivered. A timeout does not prove a message was not delivered. Check before retrying. Pause sync or disable the feature to stop participating. In manual mode remove a mapping to withdraw access, or revoke the paired device to stop both sync and peer access. Pairing again requires a fresh ID and opt-in.
+Only one extension can own the peer bridge at a time. A conflict leaves normal sync running; turn the peer feature off and on again after resolving it. Followers poll immediately on startup and then about every 1.5 seconds. They cannot send requests, even discovery, before the first successful poll. A silent follower disappears after 10 seconds. The primary queues at most 8 calls per destination and accepts 32 concurrent calls; queued requests time out after 12 seconds and are never automatically redelivered. A timeout does not prove a message was not delivered. Check before retrying. Pause sync or disable the feature to stop participating. In manual mode remove a mapping to withdraw access, or revoke the paired device to stop both sync and peer access. Pairing again requires a fresh ID and opt-in.
+
+**If sync works but no peers appear**, check `server_sync(action="status")` on each server. `peer.registered` means the local bridge is active, not that another server is online. The primary reports `recentPolls` (last 10 seconds) and, in automatic mode, `recentPulls` (unexpired discovery records). These counts are not authorization checks. `peer.state` explains what to check:
+
+- `waiting-for-sync`: the primary needs a fresh regular pull from this device, then a poll. `polled` means the last poll succeeded; older primaries may also return an empty poll before discovery.
+- `denied` or `auth-required`: the follower stopped polling after a policy refusal or HTTP 401/403. With both extensions updated, a later successful sync resumes polling only if the primary explicitly allows that same pairing. Disallowed devices stay disconnected. Recovery never resends a message. With an older primary, re-enable the feature after restoring access.
+- `pairing-required` or `consent-required`: use the primary’s pairing code, not a legacy admin token. After verifying the pairing, turn the feature off and on to approve that exact address and device credential. Sync alone cannot grant consent. For `grant-write-failed`, check write access to the extension data folder first.
+- `invalid-policy`, `empty-allowlist`, `bridge-conflict` or `unsupported`: check the primary policy, competing bridge providers or server version. `device-check-failed` means the primary could not verify devices. `relay-unavailable` means polling failed and will retry.
 
 ### 서버 간 세션 연결
 
@@ -39,6 +46,13 @@ Only one extension can own the peer bridge at a time. A conflict leaves normal s
 기준 서버와 참여할 팔로워에서 각각 **서버 간 세션 연결**을 켜면 `peer(action="servers")`로 상대를 찾고 `@맥북/review` 같은 주소로 메시지를 보낼 수 있습니다. 대화 읽기와 세션 만들기는 받는 서버에서 별도로 허용해야 합니다. 설정은 다른 서버에 복사되지 않습니다.
 
 원격 목록에는 세션 이름과 작업 상태만 표시되며 제목과 경로는 포함되지 않습니다. 허용한 서버는 메시지를 보내 에이전트를 실행할 수 있습니다. 기준 서버는 최근 폴링한 허용 기기의 인증 정보만 확인합니다. 상대 프로그램의 상태나 개별 세션의 신원은 확인하지 못하며, 각 서버의 확장이 자체적으로 참여 설정을 적용합니다. 기준 서버가 메시지와 응답을 중계하므로 신뢰할 수 있는 서버끼리만 연결하고 민감한 내용은 보내지 마세요. 동기화를 일시 중지하거나 연결 기능을 끄면 참여가 중단됩니다. 접근을 차단하려면 허용 목록에서 지우거나 기기 연결을 취소하세요.
+
+**동기화는 되는데 상대 서버가 보이지 않으면** 양쪽에서 `server_sync(action="status")`의 `peer`를 확인하세요. `registered`는 이 서버의 연결 기능이 활성화됐다는 뜻이며 다른 서버가 온라인이라는 뜻은 아닙니다. 기준 서버의 `recentPolls`는 최근 10초 안에 폴링한 기기 수, 자동 방식의 `recentPulls`는 아직 유효한 동기화 기록 수입니다. 이 숫자만으로 접근 권한을 판단할 수는 없습니다. `peer.state`에 따라 다음 항목을 확인하세요.
+
+- `waiting-for-sync`: 기준 서버에서 이 기기의 다음 정상 동기화와 그 이후 폴링을 기다립니다. `polled`는 마지막 폴링이 성공했다는 뜻입니다. 이전 버전의 기준 서버는 동기화 전에도 빈 응답을 보낼 수 있습니다.
+- `denied` 또는 `auth-required`: 기준 서버가 접근을 거부했거나 HTTP 401/403으로 응답해 폴링을 중단했습니다. 양쪽 확장이 최신 버전이면 이후 같은 기기의 동기화가 성공하고 기준 서버가 참여를 허용할 때만 폴링을 재개합니다. 복구되어도 메시지를 다시 보내지 않습니다. 이전 버전의 기준 서버라면 접근 권한을 복구한 뒤 연결 기능을 다시 켜세요.
+- `pairing-required` 또는 `consent-required`: 관리자 토큰 대신 기준 서버의 연결 코드로 페어링해야 합니다. 연결 상대를 확인한 뒤 기능을 껐다 켜면 해당 주소와 기기 인증 정보에 한해 참여를 승인합니다. 동기화만으로는 승인되지 않습니다. `grant-write-failed`라면 먼저 확장 데이터 폴더의 쓰기 권한을 확인하세요.
+- `invalid-policy`, `empty-allowlist`, `bridge-conflict`, `unsupported`: 기준 서버의 정책, 다른 확장의 연결 기능 사용 여부, 서버 버전을 확인하세요. `device-check-failed`는 기준 서버가 기기를 확인하지 못한 상태이고 `relay-unavailable`은 폴링에 실패해 재시도하는 상태입니다.
 
 ## What it syncs
 
@@ -361,11 +375,11 @@ Use it on the follower for a live comparison; the primary cannot initiate a conn
 - `history` — recent operations since load and retained backup summaries (not their contents).
 
 
-- `snapshot` — the primary's side: `{ keys, settings, ignoredMcp?, extensions?, environment?, push }`.
+- `snapshot` — the primary's side: `{ keys, settings, ignoredMcp?, extensions?, environment?, push, peerReady? }`. `peerReady: true` tells the authenticated follower it can try polling; it is not a credential.
 - `code` — the primary's side: `{ url, code }`, a fresh pairing code for this server.
 - `connect` — the follower's side: `{ url, code }` (or `{ url, token }`) connects and pulls once, returning the status.
 - `sync` — one pull now (follower only): `{ applied, ...status }`.
-- `status` — `{ role, url, intervalSeconds, keys, syncExtensions, rulesFile, lastSyncAt, lastApplied, lastError, status }`, so the health of a sync can be checked without reading the log.
+- `status` — `{ role, url, intervalSeconds, keys, syncExtensions, rulesFile, lastSyncAt, lastApplied, lastError, status, peer }`, so the health of sync and peer discovery can be checked separately.
 - `rules` — `{ content?, paths? }` inspects `syncignore` (or dry-runs `content`) against discovered items on this server, returning `{ file, exists, role, content, warnings, gates, items, syncedCount, ignoredCount, tested? }`.
 - `setRules` — `{ content }` saves `extension-data/server-sync/syncignore` and returns the updated inspection.
 - `backups` — `{ backups: { id, at, reason, summary }[] }`, newest first.

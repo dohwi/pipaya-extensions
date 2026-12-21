@@ -333,6 +333,8 @@ interface DatabaseLike {
 
 /** What a primary serves: the rows it mirrors and the keys they cover. */
 interface Snapshot {
+	/** A hint to resume polling, never a credential. Present only for an eligible device's regular pull. */
+	peerReady?: true;
 	diagnostics?: {
 		role: "primary" | "follower";
 		excluded: Record<string, "ignored" | "local-only">;
@@ -396,8 +398,12 @@ const FOLDER_LIMITS = { files: 200, bytes: 2 * 1024 * 1024, file: 512 * 1024 };
 /** An extension's own runtime files: never part of its code (settings travel with 확장 설정, the rest is per server). */
 const EXTENSION_RUNTIME = new Set(["settings.json", "settings.at"]);
 
+type PeerState = "off" | "paused" | "unsupported" | "invalid-policy" | "empty-allowlist" | "bridge-conflict" |
+	"pairing-required" | "consent-required" | "grant-write-failed" | "denied" | "auth-required" | "relay-unavailable" |
+	"waiting-for-sync" | "polling" | "polled" | "listening" | "device-check-failed";
 interface Status {
 	role: "primary" | "follower";
+	peer: { state: PeerState; registered: boolean; recentPulls?: number; recentPolls?: number };
 	/** The peer address in effect (follower only). */
 	url: string;
 	/** Seconds between pulls, as configured (minimum 15). */
@@ -2630,6 +2636,8 @@ export default (pi: any) => {
 		return { type: "stack", id: "status", gap: "small", children };
 	};
 
+	// Keep this separate from sync health. Never include addresses, device IDs, grants or relay errors.
+	let peerStatus = (): Status["peer"] => ({ state: settings().peerEnabled === true ? "unsupported" : "off", registered: false });
 	const status = (): Status => {
 		const rules = activeRules();
 		return {
@@ -2643,6 +2651,7 @@ export default (pi: any) => {
 			lastSyncAt,
 			lastApplied,
 			lastError,
+			peer: peerStatus(),
 			status: statusText(),
 			...(role() === "primary" ? { followers: followerList().map((f) => ({ name: f.name, url: f.url, lastSyncAt: f.lastAt })) } : {}),
 		};
@@ -2759,14 +2768,15 @@ export default (pi: any) => {
 		return snap;
 	};
 	type PeerCaller = { role: string; device: string | null; extension?: string };
-	let syncedPeer: ((device: string, from: FollowerInfo) => void) | undefined;
+	let syncedPeer: ((device: string, from: FollowerInfo) => boolean) | undefined;
+	let recoverPeers: ((url: string, token: string) => void) | undefined;
 	pi.registerMethod("snapshot", async (params: unknown, _ctx: unknown, caller?: PeerCaller) => {
 		// Only a normal pull, not inspection or a code fetch. Never carry consent across a bridge reset.
 		const record = syncedPeer;
 		const from = record && caller?.role === "device" && caller.device && caller.extension === undefined &&
 			plain(params) && Array.isArray(params.offer) && !params.diagnostics && !params.codeOf ? followerFrom(params.from) : null;
 		const result = await snapshot(params);
-		if (from && caller?.device && record === syncedPeer) record?.(caller.device, from);
+		if (from && caller?.device && record === syncedPeer && record?.(caller.device, from)) result.peerReady = true;
 		return result;
 	});
 
@@ -3302,6 +3312,7 @@ export default (pi: any) => {
 	 */
 	const syncNow = async (): Promise<string[]> => {
 		const { url, token } = cfg();
+		const recover = recoverPeers; // a pull started before a denial or a policy change cannot re-arm the bridge
 		if (!url || !token) throw new Error("set the peer server URL and its admin token first");
 		const rules = activeRules();
 		// what this server marks secret now is recorded before anything from the peer can replace the manifests;
@@ -3369,7 +3380,7 @@ export default (pi: any) => {
 		});
 		if (res.status === 401 || res.status === 403) throw new Error(`the peer refused the token (${res.status})`);
 		if (!res.ok) throw new Error(`the peer answered ${res.status}`);
-		const body = (await res.json()) as { result?: { keys?: unknown; settings?: unknown; ignoredMcp?: unknown; extensions?: unknown; environment?: unknown; push?: unknown } };
+		const body = (await res.json()) as { result?: { keys?: unknown; settings?: unknown; ignoredMcp?: unknown; extensions?: unknown; environment?: unknown; push?: unknown; peerReady?: unknown } };
 		const peer = body.result?.settings;
 		if (!peer || typeof peer !== "object" || Array.isArray(peer)) throw new Error("the peer returned no settings");
 		const allAllowed = allowedKeys(mirrorKeys(body.result?.keys, keys()), rules);
@@ -3759,6 +3770,7 @@ export default (pi: any) => {
 			}
 			changed.push(...copied);
 		}
+		if (recover && recover === recoverPeers && !res.redirected && body.result?.peerReady === true) recover(url, token);
 		return changed;
 	};
 
@@ -4785,7 +4797,7 @@ export default (pi: any) => {
 		operations.unshift({ at: Date.now(), action, result, count });
 		operations.length = Math.min(operations.length, 40);
 	};
-	const safeStatus = () => ({ role: role(), paused: isPaused(), busy, lastSyncAt, lastApplied, failures,
+	const safeStatus = () => ({ role: role(), paused: isPaused(), busy, lastSyncAt, lastApplied, failures, peer: peerStatus(),
 		lastError: !lastError ? null : /refused the token/.test(lastError) ? "auth-required" : "sync-failed",
 		...(role() === "primary" ? { followers: followerList().map(f => ({ name: f.name, lastSyncAt: f.lastAt, silent: followerSilent(f) })) }
 			: { configured: !!cfg().url && !!cfg().token, intervalSeconds: cfg().interval }) });
@@ -4986,7 +4998,7 @@ export default (pi: any) => {
 		const T = pi.Type;
 		pi.registerTool({
 			name: "server_sync", label: "Server Sync", executionMode: "sequential",
-			description: "Server Sync status and history. On a follower, compare live public hashes, diagnose MCP icon registration, or repair from the Primary (preview by default; apply:true only when requested, backs up, skips conflicts, never pushes or deletes). sync runs the normal bidirectional sync including deletions. Use server_sync_rules for policy.",
+			description: "Server Sync status (including peer bridge state) and history. On a follower, compare live public hashes, diagnose MCP icon registration, or repair from the Primary (preview by default; apply:true only when requested, backs up, skips conflicts, never pushes or deletes). sync runs the normal bidirectional sync including deletions. Use server_sync_rules for policy.",
 			parameters: T.Object({
 				action: T.String({ description: "status | compare | diagnose | repair | sync | history" }),
 				paths: T.Optional(T.Array(T.String(), { description: "Exact canonical paths for compare, diagnose or repair; omit for all." })),
@@ -5428,7 +5440,7 @@ export default (pi: any) => {
 	});
 	// Keep consent with the private pairing, never in a snapshot or in editable manifest fields.
 	// Re-pairing (even at the same URL) writes a fresh record without this grant.
-	const peerIdentity = (pair: Peer) => codeDigest(JSON.stringify([pair.url, pair.token]));
+	const peerIdentity = (pair: Pick<Peer, "url" | "token">) => codeDigest(JSON.stringify([pair.url, pair.token]));
 	let granted = readPeer()?.peerGrant;
 	const authorizedPair = () => {
 		const pair = readPeer();
@@ -5437,21 +5449,47 @@ export default (pi: any) => {
 		return pair;
 	};
 	let armPeers: (() => void) | undefined;
+	let grantWriteFailed = false;
 	if (typeof pi.registerPeerNetwork === "function" && typeof pi.localPeer === "function") {
 		let release: (() => void) | undefined;
 		let interval: ReturnType<typeof setInterval> | undefined;
 		let registration = 0;
+		let state: PeerState = "off";
 		const checkPair = () => {
 			try { return authorizedPair(); }
-			catch (err) { stopPeers?.(); throw err; }
+			catch (err) {
+				stopPeers?.();
+				const pair = readPeer();
+				state = pair?.token.startsWith("hdt_") && pair.url === peerUrl() ? "consent-required" : "pairing-required";
+				throw err;
+			}
+		};
+		// Stop immediately on denial. Only a *later* regular sync with the same consented
+		// pairing and an explicit eligibility hint may start a new bridge. Never retry a call.
+		const suspend = (reason: "denied" | "auth-required", pair: Peer) => {
+			stopPeers?.();
+			state = reason;
+			const grant = pair.peerGrant;
+			recoverPeers = (url, token) => {
+				if (gone || release || role() !== "follower" || isPaused() || settings().peerEnabled !== true ||
+					!grant || grant !== granted || peerIdentity({ url, token }) !== grant) return;
+				armPeers?.(); // validates the current on-disk grant again before registering or polling
+			};
 		};
 		const peers = createPeerNetwork({
 			config: () => ({ ...settings(), role: role(), peerEnabled: !!release && !gone && !isPaused() && settings().peerEnabled === true }),
 			local: request => pi.localPeer(request),
 			devices: async () => {
-				const res = await own("GET", "/devices/tokens");
-				if (!res.ok || !Array.isArray(res.body?.tokens)) throw new Error("Cannot verify peer devices");
-				return res.body.tokens.map((t: { id: string }) => t.id);
+				const current = registration;
+				try {
+					const res = await own("GET", "/devices/tokens");
+					if (res.ok && Array.isArray(res.body?.tokens) && res.body.tokens.every((t: unknown) => plain(t) && typeof t.id === "string")) {
+						if (current === registration) state = "listening";
+						return res.body.tokens.map((t: { id: string }) => t.id);
+					}
+				} catch { /* never return local API errors to the caller */ }
+				if (current === registration) state = "device-check-failed";
+				throw new Error("Cannot verify peer devices");
 			},
 			remote: async params => {
 				// Never fall back to a legacy admin token, follow redirects or send to an edited address.
@@ -5463,11 +5501,11 @@ export default (pi: any) => {
 						headers: { authorization: `Bearer ${pair.token}`, "content-type": "application/json" },
 						body: JSON.stringify(params),
 					});
-					if (current === registration && (res.status === 401 || res.status === 403)) stopPeers?.();
+					if (current === registration && (res.status === 401 || res.status === 403)) suspend("auth-required", pair);
 					if (res.ok) {
 						const { result } = await res.json() as { result: unknown };
 						if (current === registration && checkPair().peerGrant === pair.peerGrant) {
-							if (plain(result) && result.denied === true) stopPeers?.();
+							if (plain(result) && result.denied === true) suspend("denied", pair);
 							else return result;
 						}
 					}
@@ -5475,9 +5513,13 @@ export default (pi: any) => {
 				throw new Error("Peer relay unavailable or request denied; check pairing and permissions");
 			},
 		});
+		peerStatus = () => ({ state: grantWriteFailed ? "grant-write-failed" : state, registered: !!release,
+			...(release && role() === "primary" ? peers.activity() : {}) });
 		stopPeers = () => {
 			registration++;
+			state = "off";
 			syncedPeer = undefined;
+			recoverPeers = undefined;
 			clearInterval(interval);
 			interval = undefined;
 			const drop = release;
@@ -5494,27 +5536,43 @@ export default (pi: any) => {
 		});
 		armPeers = () => {
 			stopPeers?.();
-			if (gone || settings().peerEnabled !== true || isPaused()) return;
-			try {
-				if (role() === "follower") authorizedPair();
-				else {
+			if (gone || grantWriteFailed || settings().peerEnabled !== true) return;
+			if (isPaused()) { state = "paused"; return; }
+			if (role() === "follower") {
+				try { checkPair(); } catch { return; }
+			} else {
+				try {
 					const directory = peerDirectory({ ...settings(), role: role() });
-					if (!directory.auto && !directory.names.size) return;
-				}
-				const current = registration;
+					if (!directory.auto && !directory.names.size) { state = "empty-allowlist"; return; }
+				} catch { state = "invalid-policy"; return; }
+			}
+			const current = registration;
+			try {
 				const drop = pi.registerPeerNetwork((request: PeerRequest) => {
 					if (!release || current !== registration) return Promise.reject(new Error("Peer network inactive"));
 					return peers.handle(request);
 				});
 				if (typeof drop !== "function") throw new Error("Missing peer release");
 				release = drop;
-				if (role() === "primary" && settings().peerAuto === true) syncedPeer = (id, from) => peers.synced(id, from);
 			} catch {
-				log("Peer network inactive: check pairing, aliases and whether another extension owns the bridge");
+				state = "bridge-conflict";
+				log("Peer network inactive: could not register the peer bridge");
 				return;
 			}
-			if (role() !== "follower") return;
-			const poll = () => { void peers.poll().catch(() => { /* retry next tick, never replay a message */ }); };
+			if (role() === "primary") {
+				state = "listening";
+				syncedPeer = (id, from) => peers.synced(id, from);
+				return;
+			}
+			state = "polling";
+			const poll = () => {
+				if (current !== registration) return;
+				void peers.poll().then(result => {
+					if (current === registration && result) state = result;
+				}, () => {
+					if (current === registration) state = "relay-unavailable";
+				});
+			};
 			interval = setInterval(poll, 1500);
 			interval.unref?.();
 			poll();
@@ -5532,10 +5590,18 @@ export default (pi: any) => {
 		const enabled = settings().peerEnabled === true;
 		if (stopPeers && enabled !== optedIn) {
 			optedIn = enabled;
+			grantWriteFailed = false;
 			const pair = readPeer();
 			granted = enabled && role() === "follower" && pair && pair.url === peerUrl() && pair.token.startsWith("hdt_")
 				? peerIdentity(pair) : undefined;
-			if (pair && pair.peerGrant !== granted) writePeer({ ...pair, peerGrant: granted });
+			if (pair && pair.peerGrant !== granted) {
+				try { writePeer({ ...pair, peerGrant: granted }); }
+				catch {
+					granted = undefined;
+					grantWriteFailed = true;
+					log("Peer network inactive: could not save pairing consent");
+				}
+			}
 		}
 		const policy = peerPolicy();
 		if (policy !== lastPolicy) { lastPolicy = policy; armPeers?.(); }
@@ -5686,19 +5752,30 @@ export function createPeerNetwork(io: {
 		}
 		return dir;
 	}
-	function synced(id: string, from: FollowerInfo) {
+	function activity() {
+		const now = Date.now();
+		const auto = io.config().peerAuto === true;
+		const fresh = (id: string) => (pulls.get(id)?.until ?? 0) > now;
+		return {
+			...(auto ? { recentPulls: [...pulls.keys()].filter(fresh).length } : {}),
+			recentPolls: [...online].filter(([id, until]) => until > now && (!auto || fresh(id))).length,
+		};
+	}
+	function synced(id: string, from: FollowerInfo): boolean {
 		const cfg = io.config();
-		if (cfg.role !== "primary" || cfg.peerEnabled !== true || cfg.peerAuto !== true) return;
+		if (cfg.role !== "primary" || cfg.peerEnabled !== true) return false;
 		const dir = directory(cfg);
-		if (!pulls.has(id) && pulls.size >= 64) return;
+		if (!dir.auto) return dir.names.has(id);
+		if (!pulls.has(id) && pulls.size >= 64) return false;
 		// The reported name is cosmetic. Bind every address to the authenticated device, never from.id.
 		const label = from.name.replace(/^Server Sync · /, "").replace(/ \(.*\)$/, "");
 		const base = Array.from(label.replace(/[^\p{L}\p{N}_-]+/gu, "-").replace(/^-+|-+$/g, "")).slice(0, 17).join("") || "sync";
 		const suffix = createHash("sha256").update(id).digest("hex").slice(0, 12);
 		const alias = pulls.get(id)?.alias ?? `${base}-${suffix}`;
 		const key = alias.toLowerCase();
-		if (key === dir.primary.toLowerCase() || (dir.ids.has(key) && dir.ids.get(key) !== id)) return;
+		if (key === dir.primary.toLowerCase() || (dir.ids.has(key) && dir.ids.get(key) !== id)) return false;
 		pulls.set(id, { alias, until: Date.now() + Math.min(600, Math.max(180, from.interval * 3)) * 1000 });
+		return true;
 	}
 	function enabled(epoch: number, role: PeerConfig["role"]) {
 		const cfg = io.config();
@@ -5761,7 +5838,7 @@ export function createPeerNetwork(io: {
 		const id = caller?.deviceId;
 		const { names, auto } = directory(cfg);
 		// A follower starts polling before its first pull. Do not permanently disarm it while waiting.
-		if (auto && id && !names.has(id) && plain(params) && params.op === "poll") return {};
+		if (auto && id && !names.has(id) && plain(params) && params.op === "poll") return { waitingForSync: true };
 		if (!id || !names.has(id) || !plain(params)) throw new Error("Peer device not allowed");
 		if (params.op === "request") return dispatch(params.request, id, epoch);
 		if (params.op === "reply" && typeof params.id === "string") {
@@ -5791,7 +5868,7 @@ export function createPeerNetwork(io: {
 		}
 		return {};
 	}
-	async function poll() {
+	async function poll(): Promise<"waiting-for-sync" | "polled" | undefined> {
 		if (polling === generation) return;
 		const epoch = generation;
 		enabled(epoch, "follower");
@@ -5799,11 +5876,15 @@ export function createPeerNetwork(io: {
 		try {
 			const job = await io.remote({ op: "poll" });
 			const cfg = enabled(epoch, "follower");
-			if (!plain(job) || typeof job.id !== "string" || !/^[0-9a-f]{32}$/.test(job.id)) return;
+			if (!plain(job)) throw new Error("Invalid poll response");
+			if (job.waitingForSync === true) return "waiting-for-sync";
+			if (!Object.keys(job).length) return "polled";
+			if (typeof job.id !== "string" || !/^[0-9a-f]{32}$/.test(job.id)) throw new Error("Invalid peer job");
 			let result: string | undefined;
 			try { result = await deliver(peerRequest(job.request), cfg); } catch { /* never forward exceptions */ }
 			enabled(epoch, "follower");
 			await io.remote({ op: "reply", id: job.id, ...(result === undefined ? { failed: true } : { result }) });
+			return "polled";
 		} finally { if (polling === epoch) polling = undefined; }
 	}
 	async function handle(raw: PeerRequest) {
@@ -5815,5 +5896,5 @@ export function createPeerNetwork(io: {
 		enabled(epoch, role);
 		return peerText(result);
 	}
-	return { handle, relay, poll, reset, synced };
+	return { handle, relay, poll, reset, synced, activity };
 }
