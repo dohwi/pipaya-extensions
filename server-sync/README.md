@@ -141,7 +141,7 @@ app never clobber hand-edited server rules (and server file edits never wipe cli
 | `agents-md` | `~/.agents/AGENTS.md` (`AGENTS.md` also works) |
 | `providers/<id>` | Custom model providers (`custom_providers`) |
 | `agent-extensions/<name>` | `~/.agents/extensions` files and folders (requires **직접 만든 확장도 복사**) |
-| `secrets/mcp/<name>` | Off by default. To fill missing credentials from the primary, enable both secret switches and add the literal `!secrets/mcp/docs` (replace `docs` with the MCP name) as the last matching rule on **both** servers. Wildcards and older peers do not opt in. Local values win. |
+| `secrets/mcp/<name>` | Off by default. To fill missing credentials from the primary, enable both secret switches and add the literal `!secrets/mcp/docs` (replace `docs` with the MCP name) as the last matching rule on **both** servers. For scoped wildcards, see Secrets below. Local values win. |
 | `secrets/providers/<id>` | Model API keys (requires both secret switches) |
 | `secrets/extensions/<id>[/<key>]` | Extension secret settings (requires both secret switches) |
 
@@ -164,7 +164,7 @@ settings/default_workdir
 - **Pair only servers you trust.** The first sync can replace global instructions, skills, roles and provider settings. Review both rule files before pairing. To keep a whole category local, add e.g. `subagents/**` or `skills/**`.
 - **Security switches stay in the form** and can never be bypassed by `!` rules:
   - **직접 만든 확장도 복사** (`syncLocalExtensions`, follower, off by default): copying unreviewed extension code and `~/.agents/extensions`.
-  - **API 키·토큰도 가져오기** (`syncSecrets`, follower, off) + **비밀값 내보내기 허용** (`shareSecrets`, primary, off): model API keys and extension secrets.
+  - **API 키·토큰도 가져오기** (`syncSecrets`, follower, off) + **비밀값 내보내기 허용** (`shareSecrets`, primary, off): model API keys, extension secrets and separately authorized MCP credentials.
   - `NEVER_SYNCED` (see "What it syncs"), rows keyed with `:`, and `server-sync` itself are always excluded.
 - **Backwards compatibility**: servers upgraded from pre-0.19 with legacy box settings (`syncApp`, `syncMcpServers`, `syncExtensions`, `syncAgent`, `syncProviders`) keep working seamlessly until `syncignore` is saved, at which point `syncignore` becomes the sole source of truth and obsolete keys are removed.
 
@@ -200,7 +200,19 @@ Tokens and keys are not copied by default. Both rule files must allow the specif
 - the **primary** turns on 비밀값 내보내기 허용 (otherwise it sends none, whatever the follower asks);
 - the **follower** turns on API 키·토큰도 가져오기.
 
-Then it carries the model API keys (credentials of type `api_key`, set on the follower through its own
+**HTTP MCP credentials (0.24.0).** Leave `secrets/**` excluded. Append `!secrets/mcp/docs` on both servers for one exact name, or turn on **MCP 비밀값 패턴 허용 (Allow MCP credential patterns)** (`allowMcpSecretPatterns`, off by default) on **both** servers in addition to the switches above and append rules such as:
+
+```gitignore
+!secrets/mcp/**
+secrets/mcp/private-*
+mcp/local-*
+```
+
+The first line also covers future servers. Narrow it to `!secrets/mcp/team-?` or `!secrets/mcp/team-*` as needed. The last matching rule on each server wins, including UI overrides. A broad `!secrets/**` never authorizes MCP credentials (but can enable other secrets). Excluding `mcp/<name>` also blocks its credentials. `server_sync_rules inspect` shows local eligibility, not peer consent. Unreadable rule files, parse warnings and exceeding the combined rule limit block MCP credential sharing until fixed. For a stale search-only allowlist, preview `migrate_mcp` before deciding whether to apply it; upgrades do not clear custom rules.
+
+Pattern requests bind concrete local names to fingerprints of their exact public URLs. New entries normally receive public settings first and missing credentials on the next sync. A name-only request from an older follower can only receive explicitly named secrets. Headers and environment values never push back, rotate or delete through this feature. Disabling sharing stops future transfers; it does not erase previous copies. **Trust every paired device**: a client can construct its own request, including a URL fingerprint. This protocol checks agreement between sync instances, not the integrity of remote software. Use HTTPS or a trusted private network.
+
+For other allowed paths, sync carries the model API keys (credentials of type `api_key`, set on the follower through its own
 `PUT /providers/:id/credential`) and the secret-looking keys of each extension's settings file (`token`, `secret`,
 `password`, `apiKey`, …). **A value this server already has is never replaced**, so a key typed here wins. A login
 (`oauth`) is tied to the server it was made on and is never copied, nor is the voice-input key.

@@ -1103,13 +1103,21 @@ export function matchSyncPath(rules: readonly SyncRule[], path: string): { ignor
 	return { ignored, matchedBy };
 }
 
-/** Only a literal, winning !secrets/mcp/<name> opts in. Broad secret rules and legacy booleans never do. */
+/** Only the winning rule can authorize a credential, never a parent or cross-namespace glob. */
+function mcpSecretRule(rules: readonly SyncRule[], name: string, patterns: boolean): boolean {
+	if (!/^[a-zA-Z0-9_-]{1,32}$/.test(name) || matchSyncPath(rules, `mcp/${name}`).ignored) return false;
+	const path = `secrets/mcp/${name}`;
+	const rule = matchSyncPath(rules, path).matchedBy;
+	return !!rule?.negate && (rule.pattern === path || (patterns && /^secrets\/mcp\/[a-zA-Z0-9_*?-]+$/.test(rule.pattern)));
+}
+
+/** Literal requests remain compatible with peers that know nothing about pattern consent. */
 export function mcpSecretNames(rules: readonly SyncRule[], enabled: boolean): Set<string> {
 	const names = new Set<string>();
 	if (!enabled) return names;
 	for (const rule of rules) {
 		const name = /^secrets\/mcp\/([a-zA-Z0-9_-]{1,32})$/.exec(rule.pattern)?.[1];
-		if (name && rule.negate && matchSyncPath(rules, rule.pattern).matchedBy === rule && !matchSyncPath(rules, `mcp/${name}`).ignored) names.add(name);
+		if (name && rule.negate && mcpSecretRule(rules, name, false)) names.add(name);
 	}
 	return names;
 }
@@ -1480,7 +1488,7 @@ export default (pi: any) => {
 			pi.settings.set(cleaned);
 		}
 	};
-	const readServerRulesText = (): string => {
+	const readServerRulesText = (onError?: () => void): string => {
 		const file = rulesFile();
 		const s = settings();
 		if (existsSync(file)) {
@@ -1490,14 +1498,14 @@ export default (pi: any) => {
 				// install policy into a new follower; leave edited server/UI files alone.
 				if (text === defaultRulesText("primary") || text === defaultRulesText("follower")) return defaultRulesText(role(), s);
 				return text;
-			} catch { /* unreadable: fall back to defaults */ }
+			} catch { onError?.(); }
 		}
 		return defaultRulesText(role(), s);
 	};
-	const readClientRulesText = (): string => {
+	const readClientRulesText = (onError?: () => void): string => {
 		const file = clientRulesFile();
 		if (existsSync(file)) {
-			try { return readFileSync(file, "utf8"); } catch { /* unreadable */ }
+			try { return readFileSync(file, "utf8"); } catch { onError?.(); }
 		}
 		return "";
 	};
@@ -1532,7 +1540,7 @@ export default (pi: any) => {
 		if (hasRulesFile()) {
 			// Only upgrade byte-identical generated 0.21 templates. Preserve every custom rule,
 			// including old defaults with UI overrides or explicitly enabled security switches.
-			if (hasClientRulesFile() || s.syncSecrets || s.shareSecrets || s.syncLocalExtensions || LEGACY_SCOPE_KEYS.some(k => k in s)) return;
+			if (hasClientRulesFile() || s.syncSecrets || s.shareSecrets || s.allowMcpSecretPatterns || s.syncLocalExtensions || LEGACY_SCOPE_KEYS.some(k => k in s)) return;
 			const digest = createHash("sha256").update(readText(rulesFile()) ?? "").digest("hex");
 			if (digest !== "e0580b6f2c89adb83319e07b7bfc1fe0f3cca9ff3b7e9c084890ea280a90456c" &&
 				digest !== "de941cda294a9bfb87ca1dd8847a2839ec6d9990fe50e58675519624b63bb3c1") return;
@@ -1545,19 +1553,27 @@ export default (pi: any) => {
 		}
 	};
 	const builtinRules = parseSyncRules(BUILTIN_RULES).rules;
-	const activeParsedRules = (overrideText?: string): ParsedSyncRules => {
-		if (overrideText !== undefined) {
-			const o = parseSyncRules(overrideText);
-			return { rules: [...builtinRules, ...o.rules].slice(0, MAX_RULES_COUNT), warnings: o.warnings };
+	// A skipped tail may contain a veto. Never authorize MCP credentials from partial policy.
+	const policy = (override?: { content?: string; scope?: RuleSource }) => {
+		let unreadable = false;
+		const failed = () => { unreadable = true; };
+		const serverContent = override?.content !== undefined && override.scope !== "client" ? override.content : readServerRulesText(failed);
+		const clientContent = override?.content !== undefined && override.scope === "client" ? override.content : readClientRulesText(failed);
+		const server = parseSyncRules(serverContent);
+		const client = parseSyncRules(clientContent);
+		const all = [...builtinRules, ...server.rules, ...client.rules];
+		const warnings = [...server.warnings, ...client.warnings];
+		const rules = all.slice(0, MAX_RULES_COUNT);
+		if (unreadable || warnings.length || all.length > MAX_RULES_COUNT) {
+			rules.push(...parseSyncRules("secrets/mcp/**").rules);
+			warnings.push({ line: 0, raw: "", message: {
+				ko: "규칙 읽기 오류, 경고 또는 개수 초과로 MCP 인증 정보 공유를 차단했습니다.",
+				en: "MCP credential sharing blocked because of unreadable rules, warnings or too many combined rules.",
+			} });
 		}
-		const s = parseSyncRules(readServerRulesText());
-		const c = parseSyncRules(readClientRulesText());
-		return {
-			rules: [...builtinRules, ...s.rules, ...c.rules].slice(0, MAX_RULES_COUNT),
-			warnings: [...s.warnings, ...c.warnings],
-		};
+		return { rules, warnings, serverContent, clientContent, server, client };
 	};
-	const activeRules = (): SyncRule[] => activeParsedRules().rules;
+	const activeRules = (): SyncRule[] => policy().rules;
 	const isIgnoredPath = (rules: readonly SyncRule[], path: string): boolean => matchSyncPath(rules, path).ignored;
 	/** Whether a `!pattern` names this path last: the owner asked for it to travel even if it looks machine-bound. */
 	const explicitlyIncluded = (rules: readonly SyncRule[], path: string): boolean => {
@@ -1632,6 +1648,7 @@ export default (pi: any) => {
 		list.filter((k) => (k === "mcp_servers" ? mayIncludeNamespace(rules, "mcp") : !isIgnoredPath(rules, `settings/${k}`)));
 	/** Pull secrets too (a model API key, an extension's own token): security gate, off by default, primary must allow it. */
 	const wantSecrets = () => settings().syncSecrets === true;
+	const allowMcpSecretPatterns = () => settings().allowMcpSecretPatterns === true;
 	/** Copy unreviewed extension code & `~/.agents/extensions`: security gate, off by default. */
 	const wantLocalExtensions = () => settings().syncLocalExtensions === true;
 	/** Whether extension settings may sync on this follower. */
@@ -2166,7 +2183,7 @@ export default (pi: any) => {
 		warnings: SyncRuleWarning[];
 		serverWarnings: SyncRuleWarning[];
 		clientWarnings: SyncRuleWarning[];
-		gates: { syncLocalExtensions: boolean; syncSecrets: boolean; shareSecrets: boolean };
+		gates: { syncLocalExtensions: boolean; syncSecrets: boolean; shareSecrets: boolean; allowMcpSecretPatterns: boolean };
 		items: DiscoveredSyncItem[];
 		syncedCount: number;
 		ignoredCount: number;
@@ -2511,7 +2528,7 @@ export default (pi: any) => {
 						};
 					}),
 					emptyText: { ko: "연결된 팔로워가 없습니다. 기기 탭 → [연결 링크 복사]로 연결하세요.", en: "No followers yet. Connect via Devices → [Copy connection link]." } },
-					...(secretsOn ? [{ type: "alert", id: "secrets-on", tone: "warning", text: { ko: "비밀값 내보내기가 켜져 있습니다. 팔로워가 요청하면 모델 API 키와 확장 토큰을 건네줍니다.", en: "Sharing secrets is on. Followers that ask receive model API keys and extension tokens." } }] : []),
+					...(secretsOn ? [{ type: "alert", id: "secrets-on", tone: "warning", text: { ko: "비밀값 내보내기가 켜져 있습니다. 요청한 기기에 규칙에서 허용한 모델 API 키, 확장 토큰, MCP 인증 정보를 건네줍니다.", en: "Sharing secrets is on. Requesting devices can receive permitted model API keys, extension tokens and MCP credentials." } }] : []),
 					...(primaryActions.length ? [{ type: "stack", id: "actions", direction: "horizontal", gap: "small", children: primaryActions }] : []),
 					...rulesListNodes(rules, editingRules || confirming, ruleActions),
 					...rulesCard,
@@ -2645,7 +2662,10 @@ export default (pi: any) => {
 		let ignoredMcp: string[] | undefined;
 		if ("mcp_servers" in rawSettings) {
 			// MCP header and environment values travel only when both sides turned secrets on (like model API keys).
-			const allowed = mcpSecretNames(rules, role() === "primary" && settings().shareSecrets === true);
+			const exporting = role() === "primary" && settings().shareSecrets === true && plain(params) && !params.diagnostics;
+			// Never interpret an old name-only request as consent to pattern sharing. Only compare
+			// bindings against our own portable entries; never take an address from the requester.
+			const bindings = exporting && allowMcpSecretPatterns() && plain(params.mcpSecretBindings) ? params.mcpSecretBindings : null;
 			const requested = new Set(plain(params) && Array.isArray(params.mcpSecrets) ? params.mcpSecrets : []);
 			const allMcp = mcpMap(rawSettings.mcp_servers);
 			const kept: Record<string, Record<string, unknown>> = Object.create(null);
@@ -2658,7 +2678,10 @@ export default (pi: any) => {
 						.filter(([, value]) => typeof value === "string" && value.trim())
 						.map(([key]) => itemHash([field, field === "headers" ? key.toLowerCase() : key])));
 				}
-				kept[name] = allowed.has(name) && requested.has(name) ? mcpWithSecrets(entry) : mcpPublic(entry);
+				const bound = bindings && Object.hasOwn(bindings, name) && bindings[name] === itemHash(entry.url);
+				const share = exporting && ((requested.has(name) && mcpSecretRule(rules, name, false)) ||
+					(bound && mcpSecretRule(rules, name, true)));
+				kept[name] = share ? mcpWithSecrets(entry) : mcpPublic(entry);
 			}
 			rawSettings.mcp_servers = mcpArray(rawSettings.mcp_servers, kept);
 			if (hidden.length) ignoredMcp = hidden;
@@ -3292,12 +3315,19 @@ export default (pi: any) => {
 		const parts: Part[] = [];
 		const base = readBase(url);
 		const mcpSecrets = mcpSecretNames(rules, wantSecrets() && mayIncludeNamespace(rules, "mcp"));
+		const mcpSecretBindings = new Map<string, string>();
 		const offeredMcp: string[] = [];
 		if (mayIncludeNamespace(rules, "mcp")) {
 			const local = mcpMap(withDb(conn => readSettings(conn, ["mcp_servers"])).mcp_servers);
 			for (const [name, entry] of Object.entries(local)) {
 				if (mcpStays(rules, name, entry)) mcpSecrets.delete(name);
-				else offeredMcp.push(name);
+				else {
+					offeredMcp.push(name);
+					// A new name first arrives as public metadata. Negotiate only concrete names next tick.
+					if (wantSecrets() && allowMcpSecretPatterns() && mcpSecretRule(rules, name, true)) {
+						mcpSecretBindings.set(name, itemHash(entry.url));
+					}
+				}
 			}
 		}
 		let offeredAssets: Record<string, unknown> = {};
@@ -3325,6 +3355,7 @@ export default (pi: any) => {
 				...(withExtensions ? { extensions: true, ...(wantSecrets() && mayIncludeNamespace(rules, "secrets/extensions") ? { secrets: true } : {}) } : {}),
 				// MCP header/environment values: only with the secrets switch here (and the primary's 비밀값 내보내기)
 				...(mcpSecrets.size ? { mcpSecrets: [...mcpSecrets] } : {}),
+				...(mcpSecretBindings.size ? { mcpSecretBindings: Object.fromEntries(mcpSecretBindings) } : {}),
 				...(parts.length ? { parts } : {}),
 				// the rows this server holds, so one the primary lacks is mirrored too (it goes up); key names only
 				offer: allowedKeys(keys(), rules),
@@ -3477,13 +3508,16 @@ export default (pi: any) => {
 
 		if (mcpPlan) {
 			const keptMcp: string[] = [];
+			const acceptsSecrets = (name: string, current: Record<string, unknown> | undefined) => wantSecrets() &&
+				(mcpSecrets.has(name) || (allowMcpSecretPatterns() && !!current && !localMcp(current) &&
+					current.url === peerMcp[name]?.url && mcpSecretBindings.get(name) === itemHash(current.url)));
 			if (mcpPlan.pull.length) {
 				const curRaw = withDb((conn) => readSettings(conn, ["mcp_servers"])).mcp_servers;
 				const nextMap = mcpMap(curRaw);
 				for (const name of mcpPlan.pull) {
 					// header and environment values: this server's own stay; one it lacks comes only with secrets on both sides
 					if (localMcp(nextMap[name])) { keptMcp.push(name); continue; }
-					if (Object.hasOwn(peerMcp, name)) nextMap[name] = mcpMerged(peerMcp[name]!, nextMap[name], wantSecrets() && mcpSecrets.has(name));
+					if (Object.hasOwn(peerMcp, name)) nextMap[name] = mcpMerged(peerMcp[name]!, nextMap[name], acceptsSecrets(name, nextMap[name]));
 					// removed on the primary, but it holds a header or env value of this server's own: it stays here, as
 					// this server's own from now on (a secret that never left this machine is in no backup)
 					else if (mcpHasSecret(nextMap[name])) { keptMcp.push(name); }
@@ -3506,7 +3540,7 @@ export default (pi: any) => {
 				const cur = mcpMap(curRaw);
 				let filledAny = false;
 				for (const [name, theirs] of Object.entries(peerMcp)) {
-					if (!(name in cur) || mcpPlan.pull.includes(name) || !mcpSecrets.has(name)) continue;
+					if (!(name in cur) || mcpPlan.pull.includes(name) || !acceptsSecrets(name, cur[name])) continue;
 					// only for the same server as the primary's (compared before any merge), and only the secret fields
 					if (theirs.url !== cur[name]!.url || localMcp(cur[name])) continue;
 					const next = mcpMerged(theirs, cur[name], true);
@@ -4333,15 +4367,9 @@ export default (pi: any) => {
 		override?: { content?: string; scope?: RuleSource },
 		testPaths?: readonly string[],
 	): Promise<RulesInspection & { tested?: DiscoveredSyncItem[] }> => {
-		const scope = override?.scope;
-		const serverContent = override?.content !== undefined && scope !== "client" ? override.content : readServerRulesText();
-		const clientContent = override?.content !== undefined && scope === "client" ? override.content : readClientRulesText();
-		const sParsed = parseSyncRules(serverContent);
-		const cParsed = parseSyncRules(clientContent);
+		const { rules, warnings, serverContent, clientContent, server: sParsed, client: cParsed } = policy(override);
 		const serverRules = sParsed.rules;
 		const clientRules = cParsed.rules;
-		const rules = [...builtinRules, ...serverRules, ...clientRules].slice(0, MAX_RULES_COUNT);
-		const warnings = [...sParsed.warnings, ...cParsed.warnings];
 		const content = combineRulesText(serverContent, clientContent);
 		/** Why each item stays on this machine whatever the files say (a secret, a local address or folder), by path. */
 		const local = new Map<string, string>();
@@ -4349,15 +4377,15 @@ export default (pi: any) => {
 			secret: "built-in: holds a secret", "secret-url": "built-in: address with a credential", loopback: "built-in: address on this machine",
 			"home-path": "built-in: folder on this machine", stdio: "built-in: program started on this machine", never: "built-in: this server's own state",
 		};
-		const credentialNames = mcpSecretNames(rules, role() === "primary" ? settings().shareSecrets === true : wantSecrets());
-		const bySecretRule = (path: string) => credentialNames.has(path.slice("secrets/mcp/".length)) && !local.has(path.slice("secrets/".length));
+		const credentialsOn = role() === "primary" ? settings().shareSecrets === true : wantSecrets();
+		const bySecretRule = (path: string) => credentialsOn && mcpSecretRule(rules, path.slice("secrets/mcp/".length), allowMcpSecretPatterns()) && !local.has(path.slice("secrets/".length));
 		const evalPath = (path: string): { ignored: boolean; matchedBy: string | null; source: RuleSource | null } => {
 			const cMatch = clientRules.length ? matchSyncPath(clientRules, path) : { ignored: false, matchedBy: null };
 			const sMatch = matchSyncPath(serverRules, path);
 			const bMatch = matchSyncPath(builtinRules, path);
 			const why = local.get(path);
 			if (path.startsWith("secrets/mcp/") && !bySecretRule(path)) {
-				return { ignored: true, matchedBy: "built-in: requires a portable MCP, exact opt-in and secrets switch", source: "builtin" };
+				return { ignored: true, matchedBy: "built-in: requires a portable MCP, secrets switch and literal opt-in or enabled MCP pattern", source: "builtin" };
 			}
 			const byFile = cMatch.matchedBy ? { ...cMatch, src: "client" as const } : sMatch.matchedBy ? { ...sMatch, src: "server" as const } : null;
 			// a secret or this server's own state stays whatever a file says; a local address or folder unless `!path` names it
@@ -4496,6 +4524,7 @@ export default (pi: any) => {
 				syncLocalExtensions: wantLocalExtensions(),
 				syncSecrets: wantSecrets(),
 				shareSecrets: settings().shareSecrets === true,
+				allowMcpSecretPatterns: allowMcpSecretPatterns(),
 			},
 			items,
 			syncedCount,
@@ -4974,8 +5003,8 @@ export default (pi: any) => {
 				"Both sides evaluate independently and rule files are never synced: an item syncs only when allowed by BOTH the primary and the follower (excluded on either side = not synced). Exclude on the primary to hide an item from all followers; exclude on a follower to keep it local to that machine only (!pattern on a follower cannot override a primary exclusion).",
 				"On each server, `extension-data/server-sync/syncignore` (scope='server', default for agent edits) runs first and `syncignore.ui` (scope='client', edited from the app UI) applies on top; last matching rule wins and !pattern re-includes.",
 				"Workflow: 1) Call action='inspect' first to see this server's role, exact file paths, active rules, security gates, and every discovered item's canonical path and synced status. 2) Edit with scope='server' by default (action='add'/'remove' with `patterns` for incremental edits, action='set' with full `content`, action='reset' for defaults, or action='test' to dry-run).",
-				"Namespaces: settings/<key>, mcp/<name>, extensions/<id>[/{install,settings,client,code}], skills/<name>[/<file>], subagents/<name>[/<file>], templates/<name>, icons/{mcp,tools,client,server}/<name>.png, client/{favModels,favSkills}, agents-md, providers/<id>[/icons], agent-extensions/<name>, secrets/providers/<id>, secrets/extensions/<id>[/<key>], secrets/mcp/<name> (literal !secrets/mcp/<name> on both sides plus both secret switches).",
-				"Security switches (syncLocalExtensions, syncSecrets, shareSecrets) and NEVER_SYNCED keys cannot be bypassed by ! rules.",
+				"Namespaces: settings/<key>, mcp/<name>, extensions/<id>[/{install,settings,client,code}], skills/<name>[/<file>], subagents/<name>[/<file>], templates/<name>, icons/{mcp,tools,client,server}/<name>.png, client/{favModels,favSkills}, agents-md, providers/<id>[/icons], agent-extensions/<name>, secrets/providers/<id>, secrets/extensions/<id>[/<key>], secrets/mcp/<name> (both secret switches + winning literal !secrets/mcp/<name> on each side; scoped !secrets/mcp/** or name globs additionally require allowMcpSecretPatterns on BOTH sides and matching URLs; never !secrets/**).",
+				"Security switches (syncLocalExtensions, syncSecrets, shareSecrets, allowMcpSecretPatterns) and NEVER_SYNCED keys cannot be bypassed by ! rules.",
 			].join(" "),
 			parameters: T.Object({
 				action: T.Optional(T.String({ description: "inspect (call first to see role, paths, rules, and discovered items) | test (dry-run content/paths) | add (append patterns) | remove (delete matching pattern lines) | set (replace full file content) | reset (server defaults or empty client). migrate_mcp (follower server search-only pair) | migrate_subagents (flat roles and byte-identical duplicates). Migrations preview by default. Default: inspect" })),

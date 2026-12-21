@@ -75,7 +75,7 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		expect((await api(P, "PUT", "/system-model", { model: { provider: "echo", model: ECHO.id } })).status).toBe(200);
 		// a remote server travels; one at this machine's own address (127.0.0.1) stays on the primary
 		expect((await api(P, "PUT", "/mcp", { servers: [
-			{ name: "remote", enabled: false, transport: "http", url: "http://mcp.invalid/mcp", headers: { Authorization: "Bearer primary-only" } },
+			{ name: "remote", enabled: false, transport: "http", url: "http://mcp.invalid/mcp", skills: ["guide"], allowSkills: true, headers: { Authorization: "Bearer primary-only" } },
 			{ name: "loop", enabled: false, transport: "http", url: "http://127.0.0.1:9/mcp" },
 		] })).status).toBe(200);
 		const toggleable = (await api(P, "GET", "/configuration")).json.tools.toggleable as string[];
@@ -107,6 +107,7 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		const fm = (await api(F, "GET", "/mcp")).json.servers;
 		expect(fm.map((s: any) => s.name)).toEqual(["remote"]);
 		// the header did not come along (the API masks values: only whether one is there shows)
+		expect(fm[0]).toMatchObject({ skills: ["guide"], allowSkills: true });
 		expect(fm[0].headers ?? {}).toEqual({});
 		const fdb = new Database(join(root, "follower", "data", "pipaya.db"), { readonly: true });
 		const raw = (fdb.query("SELECT data FROM settings WHERE key = 'mcp_servers'").get() as { data: string }).data;
@@ -331,4 +332,21 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		expect(received).toContain(`[from @primary/${primary.name}, another session via peer network;`);
 		expect(received).toContain("hello across servers");
 	}, 30_000);
+
+	test("scoped MCP credentials fill on real routes without exposing them through diagnostics", async () => {
+		const method = (s: Server, name: string, body: object) => api(s, "POST", `/server-extensions/server-sync/methods/${name}`, body);
+		for (const s of [P, F]) {
+			const settings = { allowMcpSecretPatterns: true, [s === P ? "shareSecrets" : "syncSecrets"]: true };
+			expect((await api(s, "PUT", "/extensions/server-sync/settings", { settings, keys: Object.keys(settings) })).status).toBe(200);
+			expect((await method(s, "setRules", { scope: "client", content: "!secrets/mcp/**" })).status).toBe(200);
+		}
+		await sync();
+		const servers = (await api(F, "GET", "/mcp")).json.servers;
+		expect(servers.map((s: any) => s.name)).toEqual(["remote"]);
+		expect(Object.keys(servers[0].headers)).toEqual(["Authorization"]);
+		const report = (await method(F, "diagnose", { paths: ["mcp/remote"] })).json.result;
+		expect(report.items[0].reason).toBe("same");
+		expect(JSON.stringify(report)).not.toContain("primary-only");
+		expect(await sync()).not.toContain("mcp_servers");
+	});
 });
