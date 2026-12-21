@@ -150,17 +150,25 @@ describe("connecting by address alone", () => {
 			on: (event: string, fn: () => void) => { if (event === "extension_unload") unload.push(fn); },
 		});
 		const poll = () => methods.get("peerRelay")!({ op: "poll" }, null, { role: "device", device: "one" });
+		const status = () => (methods.get("status")!() as { peer: object }).peer;
+		const pull = methods.get("snapshot")!;
+		const caller = { role: "device", device: "one" };
+		const params = { offer: [], from: { id: "0123456789abcdef", name: "laptop" } };
 		try {
 			expect(poll).toThrow("inactive");
 			settings.peerEnabled = true; change();
 			expect(registrations).toBe(0);
+			expect(status()).toEqual({ state: "empty-allowlist", registered: false });
 			settings.peerAllowlist = "laptop=one"; change();
 			expect(registrations).toBe(1);
+			expect(status()).toEqual({ state: "bridge-conflict", registered: false });
 			expect(poll).toThrow("inactive");
 			expect(methods.has("sync")).toBe(true);
 			conflict = false;
 			settings.peerEnabled = false; change();
 			settings.peerEnabled = true; change();
+			expect(await pull(params, null, caller)).toHaveProperty("peerReady", true);
+			expect(await pull(params, null, { ...caller, device: "two" })).not.toHaveProperty("peerReady");
 			expect(await poll()).toEqual({});
 			const stale = handle;
 			settings.interval = 90; change();
@@ -175,24 +183,26 @@ describe("connecting by address alone", () => {
 			expect([registrations, releases]).toEqual([3, 2]);
 			settings.peerEnabled = true; settings.peerAuto = true; change();
 			expect(poll).toThrow("inactive"); // cannot mix policies
+			expect(status()).toEqual({ state: "invalid-policy", registered: false });
 			settings.peerAllowlist = ""; change();
-			const pull = methods.get("snapshot")!;
-			const caller = { role: "device", device: "one" };
-			const params = { offer: [], from: { id: "0123456789abcdef", name: "laptop" } };
 			const list = () => handle({ action: "servers", sender: "dev", server: "" });
-			for (const other of [undefined, { ...caller, role: "admin" }, { ...caller, extension: "other" }, { ...caller, device: "two" }]) {
-				await pull(params, null, other);
+			for (const other of [undefined, { ...caller, role: "admin" }, { ...caller, extension: "other" }]) {
+				expect(await pull(params, null, other)).not.toHaveProperty("peerReady");
 			}
-			await pull({ ...params, diagnostics: true }, null, caller);
-			await pull({ from: params.from }, null, caller);
-			await poll(); expect(await list()).toContain("No other");
-			await pull(params, null, caller);
+			for (const input of [{ ...params, diagnostics: true }, { ...params, codeOf: ["helper"] }, { from: params.from }]) {
+				expect(await pull(input, null, caller)).not.toHaveProperty("peerReady");
+			}
+			expect(status()).toEqual({ state: "listening", registered: true, recentPulls: 0, recentPolls: 0 });
+			await pull(params, null, { ...caller, device: "two" });
+			expect(await poll()).toEqual({ waitingForSync: true }); expect(await list()).toContain("No other");
+			expect(await pull(params, null, caller)).toHaveProperty("peerReady", true);
 			expect(await list()).toContain("No other");
 			await poll(); expect(await list()).toMatch(/^laptop-/);
+			expect(status()).toEqual({ state: "listening", registered: true, recentPulls: 2, recentPolls: 1 });
 			const pending = pull(params, null, caller);
 			settings.paused = true; change();
 			expect(poll).toThrow("inactive");
-			settings.paused = false; change(); await pending;
+			settings.paused = false; change(); expect(await pending).not.toHaveProperty("peerReady");
 			await poll(); expect(await list()).toContain("No other");
 		} finally { for (const stop of unload) stop(); }
 		expect(releases).toBe(4);
@@ -229,13 +239,105 @@ describe("connecting by address alone", () => {
 		}
 	});
 
+	test("only a new eligible pull recovers a denied bridge; uncertain sends are never replayed", async () => {
+		for (const denial of [401, 403, "denied"] as const) {
+			const data = ownData();
+			const db = join(data, "sync.db");
+			seed(db, {});
+			process.env.PIPAYA_DB = db;
+			process.env.PIPAYA_DATA_DIR = data;
+			let ready = true, redirect = false;
+			const calls: string[] = [];
+			let onPull: (() => Promise<void>) | undefined;
+			const remote = Bun.serve({
+				port: 0,
+				async fetch(req) {
+					if (req.headers.get("authorization") !== "Bearer hdt_fixture") return new Response(null, { status: 401 });
+					if (redirect && req.url.endsWith("/snapshot")) return Response.redirect(`${req.url}?redirected`, 307);
+					if (new URL(req.url).pathname.endsWith("/snapshot")) {
+						await onPull?.();
+						return Response.json({ result: { keys: [], settings: {}, peerReady: ready } });
+					}
+					const { op } = await req.json() as { op: string };
+					calls.push(op);
+					if (op === "poll") return Response.json({ result: {} });
+					return denial === "denied" ? Response.json({ result: { denied: true } }) : new Response("private diagnostic", { status: denial });
+				},
+			});
+			const url = `http://127.0.0.1:${remote.port}`;
+			const token = "hdt_fixture";
+			const path = join(data, "peer.json");
+			const peerGrant = createHash("sha256").update(JSON.stringify([url, token])).digest("hex");
+			writeFileSync(path, JSON.stringify({ url, token, peerGrant }));
+			const settings = { role: "follower", remoteUrl: url, peerEnabled: true, syncExtensions: false, paused: false };
+			const unload: (() => void)[] = [];
+			const methods = new Map<string, (...args: unknown[]) => any>();
+			const bridges: ((req: unknown) => Promise<string>)[] = [];
+			let change!: () => void;
+			let releases = 0;
+			const state = () => methods.get("status")!().peer;
+			const sync = () => methods.get("sync")!();
+			const send = { action: "send", server: "hub", sender: "dev", name: "build", message: "once" };
+			try {
+				factory({
+					dataDir: data, home: data, log: () => {}, emit: () => {},
+					settings: { get: () => settings, set: (next: object) => Object.assign(settings, next), onChange: (fn: () => void) => { change = fn; } },
+					registerMethod: (name: string, fn: (...args: unknown[]) => unknown) => methods.set(name, fn),
+					registerPeerNetwork: (fn: typeof bridges[number]) => { bridges.push(fn); return () => { releases++; }; },
+					localPeer: async () => "ok",
+					on: (event: string, fn: () => void) => { if (event === "extension_unload") unload.push(fn); },
+				});
+				const polled = async () => {
+					for (let i = 0; i < 100 && state().state !== "polled"; i++) await Bun.sleep(5);
+					expect(state()).toEqual({ state: "polled", registered: true });
+				};
+				await polled();
+				const stale = bridges[0]!;
+				// A pull begun before the denial cannot revive a disconnected generation.
+				onPull = async () => { await expect(stale(send)).rejects.toThrow("unavailable or request denied"); };
+				await sync();
+				onPull = undefined;
+				expect(releases).toBe(1);
+				const blocked = { state: denial === "denied" ? "denied" : "auth-required", registered: false };
+				expect(state()).toEqual(blocked);
+				ready = false;
+				await sync(); // a successful sync alone is not approval
+				expect(state()).toEqual(blocked);
+				expect(bridges).toHaveLength(1);
+				ready = true;
+				redirect = true;
+				await sync();
+				expect(state()).toEqual(blocked);
+				redirect = false;
+				await sync();
+				await polled();
+				expect(bridges).toHaveLength(2);
+				await expect(stale(send)).rejects.toThrow("inactive");
+				expect(calls).toEqual(["poll", "request", "poll"]);
+				onPull = async () => {
+					if (denial === 401) { settings.paused = true; change(); }
+					else if (denial === 403) { settings.peerEnabled = false; change(); }
+					else writeFileSync(path, JSON.stringify({ url, token: "hdt_changed", peerGrant })); // re-paired during pull
+				};
+				await expect(bridges[1]!(send)).rejects.toThrow();
+				await sync();
+				expect(state()).toEqual({ state: denial === 401 ? "paused" : denial === 403 ? "off" : "consent-required", registered: false });
+				expect(bridges).toHaveLength(2);
+				expect(calls).toEqual(["poll", "request", "poll", "request"]);
+			} finally {
+				for (const stop of unload) stop();
+				remote.stop(true);
+			}
+		}
+	});
+
 	test("network consent is tied to the exact pairing; client extensions cannot reconnect", async () => {
 		const data = ownData();
 		const url = `http://127.0.0.1:${server!.port}`;
 		const pair = { url, token: "hdt_fixture", code: "" };
 		const path = join(data, "peer.json");
 		writeFileSync(path, JSON.stringify(pair));
-		const settings = { role: "follower", remoteUrl: url, peerEnabled: false, paused: true };
+		const settings = { role: "follower", remoteUrl: url, peerEnabled: true, paused: false };
 		let change!: () => void;
 		let handle!: (req: unknown) => Promise<string>;
 		const unload: (() => void)[] = [];
@@ -248,6 +350,13 @@ describe("connecting by address alone", () => {
 			on: (event: string, fn: () => void) => { if (event === "extension_unload") unload.push(fn); },
 		});
 		try {
+			// A setting already on at startup, even with a healthy device pairing, is not consent.
+			const status = () => (methods.get("status")!() as { peer: object }).peer;
+			change();
+			expect(status()).toEqual({ state: "consent-required", registered: false });
+			expect(handle).toBeUndefined();
+			expect(JSON.parse(readFileSync(path, "utf8")).peerGrant).toBeUndefined();
+			settings.peerEnabled = false; settings.paused = true; change();
 			settings.peerEnabled = true; change();
 			const saved = JSON.parse(readFileSync(path, "utf8"));
 			expect(saved.peerGrant).toMatch(/^[a-f0-9]{64}$/);

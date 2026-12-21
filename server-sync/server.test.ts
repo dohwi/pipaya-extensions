@@ -297,9 +297,23 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 			const settings = { peerEnabled: true, ...extra };
 			expect((await api(s, "PUT", "/extensions/server-sync/settings", { settings, keys: Object.keys(settings) })).status).toBe(200);
 		};
-		await enable(P, { peerAuto: true });
+		const state = async (s: Server) => (await api(s, "POST", "/server-extensions/server-sync/methods/status", {})).json.result.peer;
+		const waitForState = async (s: Server, stateName: string) => {
+			for (let i = 0; i < 50; i++) {
+				if ((await state(s))?.state === stateName) return;
+				await Bun.sleep(100);
+			}
+			expect((await state(s))?.state).toBe(stateName);
+		};
+		// A follower can be enabled before the primary finishes switching from manual to auto.
+		await enable(P, { peerAllowlist: "other=unrelated" });
 		await enable(F, { followerName: "laptop" });
+		await waitForState(F, "denied");
 		await sync();
+		expect(await state(F)).toMatchObject({ registered: false, state: "denied" });
+		await enable(P, { peerAuto: true, peerAllowlist: "" });
+		await sync(); // fresh device-authorized snapshot, no follower restart or settings toggle
+		await waitForState(F, "polled");
 		const session = async (s: Server) => {
 			const cwd = join(root, s === P ? "primary" : "follower", "work");
 			const { id } = (await api(s, "POST", "/sessions", { cwd, provider: "echo", model: ECHO.id })).json;
@@ -327,6 +341,13 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		}
 		expect(alias).toMatch(/^laptop-[a-f0-9]{12}$/);
 		expect(await follower.peer({ action: "servers" })).toBe("primary");
+		// Replacing the primary registration loses all leases. Polls alone cannot restore them.
+		expect((await api(P, "POST", "/server-extensions/reload", {})).status).toBe(200);
+		await waitForState(F, "waiting-for-sync");
+		expect(await primary.peer({ action: "servers" })).toContain("No other");
+		await sync();
+		await waitForState(F, "polled");
+		expect(await primary.peer({ action: "servers" })).toBe(alias);
 		await primary.peer({ action: "send", to: `${alias}/${follower.name}`, message: "hello across servers" });
 		const received = JSON.stringify(await follower.messages());
 		expect(received).toContain(`[from @primary/${primary.name}, another session via peer network;`);
