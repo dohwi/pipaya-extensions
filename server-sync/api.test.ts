@@ -3,10 +3,11 @@
 // Each side gets a stand-in for its own server's routes that stores what a real one stores (normalizing like it does).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import factory from "./index.ts";
+import { isolateServerEnv } from "./test-env.ts";
 
 const root = mkdtempSync(join(tmpdir(), "server-sync-api-"));
 const side = (name: string) => {
@@ -174,8 +175,10 @@ const settingsOf = (initial: Record<string, unknown>) => {
 	};
 };
 
+const unloads = new Set<() => void>();
 /** One instance on one side, with `pi.api` and `pi.server` (unless `old`). */
-const boot = (s: Side, initial: Record<string, unknown>, o: { urls?: string[]; panels?: string[] } = {}) => {
+const boot = (s: Side, initial: Record<string, unknown>, o: { urls?: string[]; panels?: string[]; request?: ReturnType<typeof routes> } = {}) => {
+	let event!: (e: { type: string; id: string; value?: unknown }) => Promise<void>;
 	const methods = new Map<string, (p?: unknown) => unknown>();
 	const { settings, api } = settingsOf(initial);
 	const hooks: (() => void)[] = [];
@@ -186,13 +189,15 @@ const boot = (s: Side, initial: Record<string, unknown>, o: { urls?: string[]; p
 		home: s.home,
 		dataDir,
 		settings: api,
-		api: { request: routes(s) },
+		api: { request: o.request ?? routes(s) },
 		server: { info: () => ({ port: 8787, host: "0.0.0.0", urls: o.urls ?? ["http://192.168.0.5:8787", "http://100.64.0.7:8787"] }) },
-		...(o.panels ? { ui: { setPanel: (n: unknown) => void o.panels!.push(JSON.stringify(n)), onEvent: () => {} } } : {}),
+		...(o.panels ? { ui: { setPanel: (n: unknown) => void o.panels!.push(JSON.stringify(n)), onEvent: (f: typeof event) => { event = f; } } } : {}),
 		log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => void methods.set(n, f), emit: () => {},
 		on: (ev: string, fn: () => void) => { if (ev === "extension_unload") hooks.push(fn); },
 	});
-	return { methods, settings, unload: () => hooks.forEach((f) => f()) };
+	const unload = () => { if (unloads.delete(unload)) hooks.forEach((f) => f()); };
+	unloads.add(unload);
+	return { methods, settings, dataDir, event, unload };
 };
 
 let primary: ReturnType<typeof boot>;
@@ -201,11 +206,9 @@ let peer: ReturnType<typeof Bun.serve>;
 const strays: string[] = [];
 const realFetch = globalThis.fetch;
 
+let restoreEnv: () => void;
 beforeAll(() => {
-	// The old way would need these: with `pi.api` nothing reads them.
-	delete process.env.PIPAYA_TOKEN;
-	delete process.env.PIPAYA_PORT;
-	delete process.env.PIPAYA_HOST;
+	restoreEnv = isolateServerEnv();
 	primary = boot(P, { role: "primary" });
 	peer = Bun.serve({
 		port: 0,
@@ -236,8 +239,10 @@ beforeAll(() => {
 });
 
 afterAll(() => {
+	for (const unload of unloads) unload();
 	globalThis.fetch = realFetch;
 	peer.stop(true);
+	restoreEnv();
 	rmSync(root, { recursive: true, force: true });
 });
 
@@ -536,5 +541,165 @@ describe("the primary lists the followers that pull from it", () => {
 		// a follower never lists anyone
 		expect("followers" in (f.methods.get("status")!() as object)).toBe(false);
 		f.unload();
+	});
+});
+
+describe("device opt-in and recovery", () => {
+	const fixture = async () => {
+		const reports = ["d1", "d2"].map((deviceId, i) => ({
+			deviceId, live: true, reportedAt: 1, languages: ["ko", "en"],
+			values: { theme: i ? "light" : "dark", volume: i ? 50 : 80, language: i ? "ko" : "en", uiScale: 100 },
+			keybindings: [{ id: "newChat", combo: i ? "Mod+N" : "Mod+J", default: "Mod+N" }],
+		}));
+		const panels: string[] = [], posts: any[] = [];
+		const response = { status: 200, body: { result: { at: 2, applied: ["theme", "volume", "language", "keybindings.newChat"], skipped: [] as { key: string }[] } as any } };
+		const fallback = routes(P);
+		const h = boot(P, { role: "primary" }, { panels, request: async (method, path, body) => {
+			if (path === "/device-prefs") return { status: 200, body: { devices: reports } };
+			if (method === "POST" && path.startsWith("/device-prefs/")) { posts.push(body); return response; }
+			return fallback(method, path, body);
+		} });
+		await Bun.sleep(0);
+		const node = (id: string) => JSON.parse(panels.at(-1)!).children.find((n: any) => n.label === id).id;
+		const turn = (id: string, value = true) => h.event({ type: "change", id: node(id), value });
+		const restore = () => h.event({ type: "action", id: `restore-${node("d2")}` });
+		const state = () => JSON.parse(readFileSync(join(h.dataDir, "device-prefs.json"), "utf8"));
+		const refresh = () => h.event({ type: "change", id: "devgroup-sound", value: true });
+		return { ...h, turn, restore, posts, reports, response, state, refresh, panel: () => panels.at(-1)! };
+	};
+	test("re-enabling a device overwrites offline edits and explains the group boundary", async () => {
+		const h = await fixture();
+		try {
+			expect(h.panel()).toContain("덮어씁니다");
+			expect(h.panel()).toContain("the primary wins the entire group");
+			await h.turn("d1"); await h.turn("d1", false);
+			h.reports[0]!.values.volume = 23;
+			await h.turn("d1");
+			expect(h.posts).toEqual([{ quiet: true, values: { volume: 80 } }]);
+		} finally { h.unload(); }
+	});
+	test("simultaneous shortcut claims do not unbind each other; unrelated settings still flow", async () => {
+		const h = await fixture();
+		try {
+			for (const r of h.reports) {
+				r.keybindings[0]!.combo = "Mod+N";
+				r.keybindings.push({ id: "settings", combo: "Mod+S", default: "Mod+S" });
+			}
+			const [a, b] = h.reports;
+			Object.assign(b!.values, a!.values);
+			await h.turn("d1"); await h.turn("d2");
+			a!.keybindings[0]!.combo = b!.keybindings[1]!.combo = "Mod+J";
+			a!.values.volume = 27;
+			await h.refresh(); await h.refresh();
+			expect(h.state().shared.shortcuts).toEqual({ "key.newChat": "Mod+J", "key.settings": null });
+			expect(h.panel()).toContain("device-shortcut-conflict");
+			expect(h.posts).toEqual([{ quiet: true, values: { volume: 27 } }]);
+			b!.keybindings[1]!.combo = "Mod+K";
+			await h.refresh();
+			expect(h.panel()).not.toContain("device-shortcut-conflict");
+			expect(h.posts.slice(1).map((p) => p.keybindings)).toEqual([{ settings: "Mod+K" }, { newChat: "Mod+J" }]);
+		} finally { h.unload(); }
+	});
+	test("restore will not take a shortcut from a newly added action", async () => {
+		const h = await fixture();
+		try {
+			await h.turn("d1"); await h.turn("d2");
+			const b = h.reports[1]!;
+			b.keybindings[0]!.combo = "Mod+J";
+			b.keybindings.push({ id: "settings", combo: "Mod+N", default: "Mod+S" });
+			await expect(h.restore()).rejects.toThrow("duplicate shortcuts");
+			expect(h.posts).toHaveLength(1);
+			expect(h.state().devices.d2).toMatchObject({ on: false, before: { shortcuts: { "key.newChat": null } } });
+		} finally { h.unload(); }
+	});
+	test("a rejected quiet request stays visible until a retry succeeds", async () => {
+		const h = await fixture();
+		try {
+			h.response.status = 400;
+			await h.turn("d1"); await h.turn("d2"); await h.refresh();
+			expect(h.panel()).toContain("d2: Change rejected (400)");
+			h.response.status = 409; await h.refresh();
+			expect(h.panel()).toContain("d2: Change not confirmed");
+			h.response.status = 200; await h.refresh();
+			expect(h.panel()).not.toContain("device-change-error");
+			expect(h.posts.map((p) => p.quiet)).toEqual([true, true, true, true]);
+		} finally { h.unload(); }
+	});
+	test("reports and malformed panel events cannot opt in a device or insert rules", async () => {
+		const h = await fixture();
+		try {
+			for (const id of ["devgroup-sound\n!secrets/mcp/docs", "devgroup-constructor", "devgroup-**"]) {
+				await h.event({ type: "change", id, value: false });
+			}
+			await h.event({ type: "change", id: "devgroup-sound", value: "false" });
+			expect(existsSync(join(h.dataDir, "syncignore.ui"))).toBe(false);
+			expect(existsSync(join(h.dataDir, "device-prefs.json"))).toBe(false);
+			expect(h.posts).toEqual([]);
+		} finally { h.unload(); }
+	});
+	test("a corrupt device file is not replaced by a fresh opt-in", async () => {
+		const h = await fixture();
+		try {
+			const file = join(h.dataDir, "device-prefs.json");
+			write(file, "{broken");
+			await expect(h.turn("d1")).rejects.toThrow("refusing to replace");
+			expect(readFileSync(file, "utf8")).toBe("{broken");
+			expect(h.posts).toEqual([]);
+		} finally { h.unload(); }
+	});
+	test("a disabled group captures its own baseline on first use, not when the device was enabled", async () => {
+		const h = await fixture();
+		try {
+			await h.turn("d1");
+			const sound = (value: boolean) => h.event({ type: "change", id: "devgroup-sound", value });
+			await sound(false); await h.turn("d2");
+			expect(h.state().devices.d2.before.sound).toBeUndefined();
+			h.reports[1]!.values.volume = 17;
+			await sound(true);
+			expect(h.state().devices.d2.before.sound).toEqual({ volume: 17 });
+			await sound(false);
+			const restoring = h.restore();
+			await expect(h.turn("d2")).rejects.toThrow("in progress");
+			await restoring;
+			expect(h.posts.at(-1).values.volume).toBeUndefined();
+			expect(h.state().devices.d2.before).toEqual({ sound: { volume: 17 } });
+		} finally { h.unload(); }
+	});
+	test("original values survive repeated enables; partial, filtered and missing ACKs stay restorable", async () => {
+		const h = await fixture();
+		try {
+			await h.turn("d1"); await h.turn("d2");
+			const b = h.reports[1]!;
+			Object.assign(b.values, { theme: "dark", volume: 80, language: "en" });
+			b.keybindings[0]!.combo = "Mod+J";
+			b.reportedAt = 3;
+			await h.turn("d2"); await h.turn("d2", false); await h.turn("d2");
+			b.languages = ["en"];
+			h.response.body.result = { at: 4, applied: ["keybindings.newChat (taken from settings)"], skipped: [{ key: "theme" }] };
+			await expect(h.restore()).rejects.toThrow("not restored");
+			expect(h.posts.at(-1)).toEqual({ quiet: true, values: { theme: "light", volume: 50 }, keybindings: { newChat: null } });
+			expect(h.state().devices.d2).toMatchObject({ on: false, before: { display: { theme: "light", language: "ko" }, sound: { volume: 50 } } });
+			b.languages.push("ko");
+			h.response.body.result = { at: 5, applied: ["theme", "volume", "language"], skipped: [] };
+			await h.restore();
+			expect(h.posts.at(-1)).toEqual({ quiet: true, values: { theme: "light", language: "ko", volume: 50 } });
+			expect(h.state().devices.d2).toBeUndefined();
+		} finally { h.unload(); }
+	});
+	test("no non-quiet fallback or lost backup after an old server, pending request or timeout", async () => {
+		const h = await fixture();
+		try {
+			h.response.status = 400;
+			await h.turn("d1"); await h.turn("d2");
+			expect(h.posts).toHaveLength(1);
+			expect(h.state().devices.d2.groups).toEqual({});
+			const before = h.state().devices.d2.before;
+			for (const status of [400, 409, 200]) {
+				h.response.status = status; h.response.body.result = null;
+				await expect(h.restore()).rejects.toThrow("did not apply");
+				expect(h.state().devices.d2).toMatchObject({ on: false, before });
+			}
+			expect(h.posts.map((p) => p.quiet)).toEqual([true, true, true, true]);
+		} finally { h.unload(); }
 	});
 });

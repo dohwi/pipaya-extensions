@@ -5,9 +5,13 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import factory, { decide, followerFrom, followerSilent } from "./index.ts";
+import { isolateServerEnv } from "./test-env.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "server-sync-"));
 const file = join(dir, "pipaya.db");
+const restoreEnv = isolateServerEnv();
+const unloads: (() => void)[] = [];
+const on = (event: string, fn: () => void) => { if (event === "extension_unload") unloads.push(fn); };
 process.env.PIPAYA_DB = file;
 process.env.PIPAYA_DATA_DIR = dir;
 process.env.PIPAYA_TOKEN = "admin-token-for-tests";
@@ -48,7 +52,11 @@ const boot = (settings: Record<string, unknown>): Harness => {
 	return { methods, events, unload: () => { for (const fn of hooks.get("extension_unload") ?? []) fn(); } };
 };
 
-afterAll(() => rmSync(dir, { recursive: true, force: true }));
+afterAll(() => {
+	while (unloads.length) unloads.pop()!();
+	restoreEnv();
+	rmSync(dir, { recursive: true, force: true });
+});
 
 describe("snapshot", () => {
 	beforeEach(() => seed({
@@ -67,6 +75,15 @@ describe("snapshot", () => {
 			voice_input: { enabled: true, baseUrl: "https://stt.example" },
 		});
 		h.unload();
+	});
+
+	test("an instance never opens a different suite's database after an environment change", async () => {
+		const h = boot({ role: "primary" });
+		try {
+			process.env.PIPAYA_DB = join(dir, "other-server.db");
+			const snap = await h.methods.get("snapshot")!() as { keys: string[] };
+			expect(snap.keys).toContain("default_model");
+		} finally { process.env.PIPAYA_DB = file; h.unload(); }
 	});
 
 	test("a settings/<key> rule hides that row; a never-synced key stays hidden even with !", async () => {
@@ -135,7 +152,7 @@ describe("the status line (status method; older apps have no page)", () => {
 				set: (next: Record<string, unknown>) => { for (const k of Object.keys(settings)) delete settings[k]; Object.assign(settings, next); return settings; },
 				onChange: () => () => {},
 			},
-			log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => void methods.set(n, f), emit: () => {}, on: () => {},
+			log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => void methods.set(n, f), emit: () => {}, on,
 		});
 		return methods;
 	};
@@ -219,7 +236,7 @@ describe("the pull timer", () => {
 					set: (next: Record<string, unknown>) => { for (const k of Object.keys(settings)) delete settings[k]; Object.assign(settings, next); onChange?.(); return settings; },
 					onChange: (fn: () => void) => { onChange = fn; return () => {}; },
 				},
-				log: () => {}, registerMethod: () => {}, emit: () => {}, on: () => {},
+				log: () => {}, registerMethod: () => {}, emit: () => {}, on,
 			});
 			expect(pulls.length).toBe(1);
 			// The status line rewriting itself, a checkbox saved: same peer, same interval.
@@ -350,7 +367,7 @@ describe("the primary's page says whether secrets can leave", () => {
 				dataDir: mkdtempSync(join(dir, "pri-")),
 				settings: { get: () => ({ role: "primary", ...extra }), set: () => ({}), onChange: () => () => {} },
 				ui: { setPanel: (n: unknown) => void panels.push(JSON.stringify(n)), onEvent: () => {} },
-				log: () => {}, registerMethod: () => {}, emit: () => {}, on: () => {},
+				log: () => {}, registerMethod: () => {}, emit: () => {}, on,
 			});
 			return panels.at(-1)!;
 		};
@@ -463,7 +480,7 @@ describe("the page after a pull", () => {
 				dataDir: mkdtempSync(join(dir, "after-")),
 				settings: { get: () => settings, set: (n: Record<string, unknown>) => { Object.assign(settings, n); return settings; }, onChange: () => () => {} },
 				ui: { setPanel: (n: unknown) => void panels.push(JSON.stringify(n)), onEvent: () => {} },
-				log: () => {}, registerMethod: () => {}, emit: () => {}, on: () => {},
+				log: () => {}, registerMethod: () => {}, emit: () => {}, on,
 			});
 		} finally {
 			globalThis.setTimeout = realSet;

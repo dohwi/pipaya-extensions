@@ -370,4 +370,96 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		expect(JSON.stringify(report)).not.toContain("primary-only");
 		expect(await sync()).not.toContain("mcp_servers");
 	});
+
+	// ---- app settings of devices ----
+	const device = (s: Server, id: string, values: Record<string, unknown>, combo = "Mod+N") => {
+		const state = { values: { uiScale: 100, ...values } as Record<string, unknown>, combo, stop: false };
+		let beat = 0;
+		const heartbeat = async () => {
+			beat = Date.now();
+			await api(s, "PUT", `/notifications/devices/${id}`, { platform: "web", focused: false, enabled: false, visibleSessionIds: [], name: id });
+		};
+		const report = async () => {
+			await heartbeat();
+			const r = await api(s, "PUT", `/device-prefs/${id}`, { values: state.values, languages: ["system", "ko", "en"], keybindings: [{ id: "newChat", combo: state.combo, default: "Mod+N" }, { id: "stop", combo: "Escape", default: "Escape", fixed: true }] });
+			expect(r.status).toBe(200);
+		};
+		const loop = (async () => {
+			while (!state.stop) {
+				if (beat && Date.now() - beat > 10_000) await heartbeat(); // as the app does while it is open
+				for (const p of (await api(s, "GET", `/device-prefs/${id}/changes`)).json.pending) {
+					Object.assign(state.values, p.values ?? {});
+					if (p.keybindings && "newChat" in p.keybindings) state.combo = p.keybindings.newChat ?? "Mod+N";
+					expect(p.quiet).toBe(true);
+					const applied = [...Object.keys(p.values ?? {}), ...Object.keys(p.keybindings ?? {}).map((k) => `keybindings.${k}`)];
+					await api(s, "POST", `/device-prefs/${id}/changes/${p.id}/ack`, { applied, skipped: [] });
+					await report();
+				}
+				await Bun.sleep(20);
+			}
+		})();
+		return { state, report, end: () => { state.stop = true; return loop; } };
+	};
+	const press = (s: Server, event: unknown) => api(s, "POST", "/server-extensions/server-sync/panel/event", { event });
+	const boxOf = async (s: Server, label: string) => {
+		for (let i = 0; i < 100; i++) {
+			const ext = (await api(s, "GET", "/server-extensions")).json.extensions.find((e: any) => e.name === "server-sync");
+			const hit = ext.panel.children.find((n: any) => n.type === "checkbox" && JSON.stringify(n.label).includes(label));
+			if (hit) return hit;
+			await Bun.sleep(50);
+		}
+		throw new Error(`no checkbox for ${label}`);
+	};
+	const until = async (what: string, ok: () => boolean) => {
+		for (let i = 0; i < 200; i++) { if (ok()) return; await Bun.sleep(50); }
+		throw new Error(`timed out: ${what}`);
+	};
+
+	test("devices turned on share app settings, on one server and across both", async () => {
+		const a = device(P, "dev-a", { theme: "dark", volume: 50 }, "Mod+J");
+		const b = device(P, "dev-b", { theme: "light", volume: 100, uiScale: 150 });
+		const c = device(F, "dev-c", { theme: "system", volume: 100 });
+		const off = device(P, "dev-off", { theme: "light", volume: 10 });
+		try {
+			for (const d of [a, b, c, off]) await d.report();
+			const turn = async (s: Server, label: string, value: boolean) => expect((await press(s, { type: "change", id: (await boxOf(s, label)).id, value })).status).toBe(200);
+			await turn(P, "dev-a", true);
+			await turn(P, "dev-b", true);
+			await until("b takes a's settings", () => b.state.values.theme === "dark" && b.state.combo === "Mod+J");
+			expect(b.state.values).toMatchObject({ volume: 50, uiScale: 150 }); // zoom stays with the device
+			expect(a.state.values.theme).toBe("dark");
+			await turn(P, "dev-b", true); // a duplicate click must not replace the backup
+
+			// different fields of one group edited on two devices both survive; a shortcut reset travels
+			a.state.values.theme = "light"; a.state.combo = "Mod+N"; await a.report();
+			await until("b follows a", () => b.state.values.theme === "light" && b.state.combo === "Mod+N");
+			b.state.values.volume = 70; await b.report();
+			await until("a follows b", () => a.state.values.volume === 70);
+
+			// across servers, both ways
+			await sync();
+			await turn(F, "dev-c", true);
+			await until("c takes the shared copy", () => c.state.values.theme === "light" && c.state.values.volume === 70);
+			c.state.values.theme = "dark"; await c.report();
+			await Bun.sleep(300);
+			await sync();
+			await until("a follows c", () => a.state.values.theme === "dark" && b.state.values.theme === "dark");
+			expect(await sync()).toEqual([]);
+
+			// a group turned off stays with each device; the device never turned on was never touched
+			await turn(P, "알림음", false);
+			a.state.values.volume = 5; await a.report();
+			await Bun.sleep(300);
+			expect(b.state.values.volume).toBe(70);
+			expect(off.state.values).toEqual({ uiScale: 100, theme: "light", volume: 10 });
+
+			// Restore only enabled groups. The current value of volume is local now.
+			b.state.values.volume = 15; await b.report();
+			expect((await press(P, { type: "action", id: `restore-${(await boxOf(P, "dev-b")).id}` })).status).toBe(200);
+			await until("b restored", () => b.state.values.theme === "light" && b.state.values.volume === 15);
+			await Bun.sleep(300);
+			expect(a.state.values.theme).toBe("dark");
+			expect((await boxOf(P, "dev-b")).checked).toBe(false);
+		} finally { await Promise.all([a, b, c, off].map((d) => d.end())); }
+	}, 60_000);
 });

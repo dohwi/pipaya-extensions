@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import factory from "./index.ts";
+import { isolateServerEnv } from "./test-env.ts";
 
 const root = mkdtempSync(join(tmpdir(), "server-sync-env-"));
 const side = (name: string) => {
@@ -64,7 +65,9 @@ let primarySelf: ReturnType<typeof Bun.serve>;
 const calls: { method: string; path: string; body: unknown }[] = [];
 const realFetch = globalThis.fetch;
 
+let restoreEnv: () => void;
 beforeAll(() => {
+	restoreEnv = isolateServerEnv();
 	primary = boot(P, { role: "primary" });
 	peer = Bun.serve({
 		port: 0,
@@ -149,6 +152,7 @@ afterAll(() => {
 	peer.stop(true);
 	self.stop(true);
 	primarySelf.stop(true);
+	restoreEnv();
 	rmSync(root, { recursive: true, force: true });
 });
 

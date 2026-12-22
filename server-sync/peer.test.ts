@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import factory, { pairingLink } from "./index.ts";
+import { isolateServerEnv } from "./test-env.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "server-sync-peer-"));
 const primaryDb = join(dir, "primary.db");
@@ -64,7 +65,9 @@ let server: ReturnType<typeof Bun.serve> | undefined;
 let redeemCalls = 0;
 let peerPolls = 0;
 
+let restoreEnv: () => void;
 beforeAll(() => {
+	restoreEnv = isolateServerEnv();
 	seed(primaryDb, { default_model: { provider: "p", model: "m" }, skills: { global: { guard: true } }, device_id: "no" });
 	// The primary's own extension instance answers over HTTP.
 	process.env.PIPAYA_DB = primaryDb;
@@ -123,6 +126,7 @@ beforeAll(() => {
 afterAll(() => {
 	while (unloads.length) unloads.pop()!();
 	server?.stop(true);
+	restoreEnv();
 	rmSync(dir, { recursive: true, force: true });
 });
 

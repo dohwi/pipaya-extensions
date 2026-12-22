@@ -3,7 +3,8 @@ import { Database } from "bun:sqlite";
 import { existsSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import factory, { defaultRulesText, matchSyncPath, mayIncludeNamespace, parseSyncRules } from "./index.ts";
+import factory, { defaultRulesText, matchSyncPath, mayIncludeNamespace, mergeDevice, parseSyncRules, validDeviceFields } from "./index.ts";
+import { isolateServerEnv } from "./test-env.ts";
 
 describe("gitignore-style sync rules engine", () => {
 	test("parses comments, blank lines, CRLF, escapes, negation and last-rule-wins", () => {
@@ -324,7 +325,9 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 		};
 	};
 
+	let restoreEnv: () => void;
 	beforeAll(() => {
+		restoreEnv = isolateServerEnv();
 		peer = Bun.serve({
 			port: 0,
 			hostname: "127.0.0.1",
@@ -344,6 +347,7 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 	afterAll(() => {
 		unloadAll();
 		peer?.stop(true);
+		restoreEnv();
 		rmSync(root, { recursive: true, force: true });
 	});
 
@@ -1035,5 +1039,26 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 		expect(readFileSync(role, "utf8")).toBe("newer");
 		expect(existsSync(join(outside, "SUBAGENT.md"))).toBe(false);
 		expect(existsSync(join(P.data, "icons/tools/bash.png"))).toBe(false);
+	});
+});
+
+describe("device settings merge", () => {
+	const old = { base: { theme: "dark", volume: 50 }, shown: { theme: "dark", volume: 50 } };
+	test("a new device only fills what is missing", () => {
+		expect(mergeDevice({ theme: "dark" }, { theme: "light", volume: 50 }, undefined)).toEqual({ edits: { volume: 50 }, apply: { theme: "dark" } });
+	});
+	test("each side's own change survives; on a clash the shared copy wins", () => {
+		expect(mergeDevice({ theme: "light", volume: 50 }, { theme: "dark", volume: 70 }, old)).toEqual({ edits: { volume: 70 }, apply: { theme: "light" } });
+		expect(mergeDevice({ theme: "light", volume: 50 }, { theme: "system", volume: 50 }, old)).toEqual({ edits: {}, apply: { theme: "light" } });
+	});
+	test("a value the device could not take is neither sent back nor sent again", () => {
+		expect(mergeDevice({ language: "ja" }, { language: "ko" }, { base: { language: "ja" }, shown: { language: "ko" } })).toEqual({ edits: {}, apply: {} });
+	});
+	test("only known fields of a group are accepted from a peer", () => {
+		expect(validDeviceFields("display", { theme: "dark" })).toBe(true);
+		expect(validDeviceFields("display", { uiScale: 150 })).toBe(false);
+		expect(validDeviceFields("shortcuts", { "key.newChat": null, "key.settings": "Mod+K" })).toBe(true);
+		expect(validDeviceFields("sound", { "key.newChat": null })).toBe(false);
+		expect(validDeviceFields("display", null)).toBe(false);
 	});
 });
