@@ -684,6 +684,64 @@ const safePath = (path: string) => typeof path === "string" && path.length <= 30
 // Asset ids are logical syncignore paths, never absolute paths supplied by a peer.
 const raster = /\.(png|webp|jpe?g|gif)$/i;
 const favorite = (id: string) => id === "client/favModels" || id === "client/favSkills";
+
+/**
+ * App settings each device keeps (theme, shortcuts, ...), by group. Zoom, terminal look and the new-chat connection
+ * depend on the device and are never here. A group is one sync item, `device/<group>`; inside it every field (every
+ * shortcut too, as `key.<action>`) is merged on its own.
+ */
+export const DEVICE_GROUPS: Record<string, readonly string[]> = {
+	shortcuts: ["nativeInputKeys"],
+	voice: ["voiceKeyInInputs", "voiceDuckMedia", "voiceDuckLevel"],
+	display: ["theme", "language", "reducedMotion", "seasonal", "expandWork", "footer", "limitStrip"],
+	sound: ["sound", "volume", "limitAlert"],
+	input: ["sendKey", "runningEnter", "cliRunningEnter", "holdToQueue", "mentionClick", "graphClick", "noticeClick", "mentionHover"],
+};
+type Fields = Record<string, unknown>;
+const KEY_FIELD = /^key\.[a-zA-Z][a-zA-Z0-9]{0,39}$/;
+const deviceGroup = (id: string): string | undefined => {
+	const g = id.startsWith("device/") ? id.slice(7) : "";
+	return Object.hasOwn(DEVICE_GROUPS, g) ? g : undefined;
+};
+export const validDeviceFields = (group: string, v: unknown): v is Fields =>
+	plain(v) && JSON.stringify(v).length <= 16_000 && Object.entries(v).every(([k, x]) =>
+		group === "shortcuts" && KEY_FIELD.test(k) ? x === null || (typeof x === "string" && x.length <= 80)
+			: !!DEVICE_GROUPS[group]?.includes(k) && (k === "footer" ? plain(x) : ["string", "number", "boolean"].includes(typeof x)));
+/** Items kept behind a route or in this extension's own file, not as files under `~/.agents`. */
+const storedItem = (id: string) => favorite(id) || deviceGroup(id) !== undefined;
+
+/** One group of what a device reported. A shortcut left at its default is `null`, so a reset travels too. */
+export function deviceFields(group: string, report: { values?: unknown; keybindings?: unknown }): Fields {
+	const values = plain(report.values) ? report.values : {};
+	const out: Fields = {};
+	for (const k of DEVICE_GROUPS[group] ?? []) if (values[k] !== undefined) out[k] = values[k];
+	if (group === "shortcuts") for (const k of Array.isArray(report.keybindings) ? report.keybindings : []) {
+		if (plain(k) && typeof k.id === "string" && typeof k.combo === "string" && !k.fixed) out[`key.${k.id}`] = k.combo === k.default ? null : k.combo;
+	}
+	return out;
+}
+
+/**
+ * The shared copy a device last took (`base`) and what the device itself holds since (`shown`; a field missing there is
+ * learned from its next report). Reports up to `after` are from before the last change was applied.
+ */
+export interface DeviceBase { base: Fields; shown: Fields; after?: number }
+
+/**
+ * Field by field: changed only on the device = `edits` (go to the shared copy), changed in the shared copy (or on both)
+ * = `apply`. A field the two hold differently without a change on either side (a language this device lacks) is left alone.
+ */
+export function mergeDevice(shared: Fields, cur: Fields, old: DeviceBase | undefined): { edits: Fields; apply: Fields } {
+	const edits: Fields = {}, apply: Fields = {};
+	const same = (a: unknown, b: unknown) => stable(a) === stable(b);
+	for (const [k, v] of Object.entries(cur)) {
+		if (!Object.hasOwn(shared, k)) edits[k] = v;
+		else if (same(v, shared[k])) continue;
+		else if (!old || !Object.hasOwn(old.base, k) || !same(shared[k], old.base[k])) apply[k] = shared[k];
+		else if (Object.hasOwn(old.shown, k) && !same(v, old.shown[k])) edits[k] = v;
+	}
+	return { edits, apply };
+}
 const validFavorites = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 2000 && v.every(x => typeof x === "string" && x.length <= 512 && !machineBound(x)) && JSON.stringify(v).length <= 100000;
 const imageOK = (b: Buffer, path: string, icon: boolean): boolean => {
 	if (b.length > (icon ? 65536 : FOLDER_LIMITS.file) || b.length < 12) return false;
@@ -917,7 +975,7 @@ const providerHash = (row: Record<string, unknown> | undefined) => itemHash(row 
 
 /** Known top-level namespaces in `syncignore` (used only for typo warnings; unknown ones still compile). */
 export const SYNC_NAMESPACES = new Set([
-	"icons", "templates", "client", "settings", "mcp", "extensions", "skills", "subagents", "agents-md", "providers", "agent-extensions", "secrets",
+	"icons", "templates", "client", "device", "settings", "mcp", "extensions", "skills", "subagents", "agents-md", "providers", "agent-extensions", "secrets",
 ]);
 const MAX_RULES_BYTES = 64 * 1024;
 const MAX_RULES_COUNT = 500;
@@ -1172,6 +1230,7 @@ const RULES_HEADER = [
 	"#   templates/<name>           global prompt template",
 	"#   icons/{mcp,tools,client,server}/<name>.png",
 	"#   client/{favModels,favSkills}",
+	"#   device/{shortcuts,voice,display,sound,input}  app settings of the devices turned on in the page",
 	"#   agents-md                  ~/.agents/AGENTS.md",
 	"#   providers/<id>[/icons]     custom model providers and their logos",
 	"#   agent-extensions/<name>    ~/.agents/extensions (requires local extensions switch)",
@@ -2045,6 +2104,11 @@ export default (pi: any) => {
 		try { pi.ui.setPanel(panel()); } catch (e) { log(`panel: ${e instanceof Error ? e.message : String(e)}`); }
 	};
 
+	const DEVICE_LABEL: Record<string, Text> = {
+		shortcuts: { ko: "단축키", en: "Shortcuts" }, voice: { ko: "음성 입력 동작", en: "Voice input behavior" },
+		display: { ko: "화면·언어·푸터", en: "Display, language, footer" }, sound: { ko: "알림음·한도 알림", en: "Sound and limit alerts" },
+		input: { ko: "입력·클릭 동작", en: "Input and clicks" },
+	};
 	/** What each mirrored key is, for the "recently pulled" list. */
 	const KEY_LABEL: Record<string, Text> = {
 		default_model: { ko: "기본 모델", en: "Default model" }, system_model: { ko: "시스템 모델", en: "System model" },
@@ -2066,6 +2130,8 @@ export default (pi: any) => {
 		if (kind === "srv") return { ko: `확장 설치: ${rest}`, en: `Extension installed: ${rest}` };
 		if (kind === "client") return { ko: "앱 확장 목록·켜기 상태", en: "App extension list and on/off" };
 		if (kind === "skill") return { ko: `스킬 파일: ${rest}`, en: `Skill files: ${rest}` };
+		const group = kind === "asset" ? deviceGroup(rest) : undefined;
+		if (group) return { ko: `기기 설정: ${DEVICE_LABEL[group]!.ko}`, en: `Device settings: ${DEVICE_LABEL[group]!.en}` };
 		if (kind === "asset") return { ko: rest, en: rest };
 		if (kind === "helper") return { ko: `도우미 역할: ${rest}`, en: `Helper role: ${rest}` };
 
@@ -2212,6 +2278,7 @@ export default (pi: any) => {
 		{ ns: "icons", label: { ko: "아이콘", en: "Icons" } },
 		{ ns: "templates", label: { ko: "프롬프트 템플릿", en: "Prompt templates" } },
 		{ ns: "client", label: { ko: "즐겨찾기", en: "Favorites" } },
+		{ ns: "device", label: { ko: "기기 설정", en: "Device settings" } },
 		{ ns: "skills", label: { ko: "스킬", en: "Skills" } },
 		{ ns: "subagents", label: { ko: "도우미 역할", en: "Helper roles" } },
 		{ ns: "agents-md", label: { ko: "전역 AGENTS.md", en: "Global AGENTS.md" } },
@@ -2226,6 +2293,7 @@ export default (pi: any) => {
 		const ns = slash < 0 ? path : path.slice(0, slash);
 		const rest = slash < 0 ? path : path.slice(slash + 1);
 		if (ns === "settings") return KEY_LABEL[rest]?.[lang] ?? rest;
+		if (ns === "device") return DEVICE_LABEL[rest]?.[lang] ?? rest;
 		return rest;
 	};
 
@@ -2536,6 +2604,7 @@ export default (pi: any) => {
 					emptyText: { ko: "연결된 팔로워가 없습니다. 기기 탭 → [연결 링크 복사]로 연결하세요.", en: "No followers yet. Connect via Devices → [Copy connection link]." } },
 					...(secretsOn ? [{ type: "alert", id: "secrets-on", tone: "warning", text: { ko: "비밀값 내보내기가 켜져 있습니다. 요청한 기기에 규칙에서 허용한 모델 API 키, 확장 토큰, MCP 인증 정보를 건네줍니다.", en: "Sharing secrets is on. Requesting devices can receive permitted model API keys, extension tokens and MCP credentials." } }] : []),
 					...(primaryActions.length ? [{ type: "stack", id: "actions", direction: "horizontal", gap: "small", children: primaryActions }] : []),
+					...devicesCard(),
 					...rulesListNodes(rules, editingRules || confirming, ruleActions),
 					...rulesCard,
 					...restoreCard,
@@ -2598,6 +2667,7 @@ export default (pi: any) => {
 				{ type: "button", id: "disconnect", variant: "secondary", disabled: pulling, label: { ko: "연결 해제", en: "Disconnect" } },
 			] });
 		}
+		children.push(...devicesCard());
 		children.push(...rulesListNodes(rules, editingRules || confirming, ruleActions));
 		children.push(...rulesCard);
 		children.push(...restoreCard);
@@ -2744,7 +2814,7 @@ export default (pi: any) => {
 			const allowed = assetPolicy(rules);
 			snap.environment.missingAssets = params.offerAssets.slice(0, 2000).filter((id): id is string => {
 				if (typeof id !== "string" || id.length > 300 || !allowed(id) || Object.hasOwn(snap.environment!.assets!, id)) return false;
-				if (favorite(id)) return true;
+				if (storedItem(id)) return true;
 				const file = assetFile(agentsHome(), id);
 				return !!file && !existsSync(file.path);
 			});
@@ -2929,13 +2999,206 @@ export default (pi: any) => {
 
 	pi.registerMethod("status", () => status());
 
+	/**
+	 * App settings of the devices turned on here. The app reports what each device has (`/device-prefs`) and applies what
+	 * is asked of it; the shared copy lives in this extension's folder and travels to the other server as `device/<group>`.
+	 */
+	type DeviceEntry = { on: boolean; name: string; groups: Record<string, DeviceBase>; before?: Record<string, Fields> };
+	type DevicesFile = { shared: Record<string, Fields>; devices: Record<string, DeviceEntry> };
+	type DeviceReport = { deviceId: string; reportedAt: number; live: boolean; values: Fields; keybindings: unknown[]; languages?: string[] };
+	const devicesFile = () => join(dirname(peerFile()), "device-prefs.json");
+	const readDevices = (): DevicesFile => {
+		try {
+			const v: unknown = JSON.parse(readFileSync(devicesFile(), "utf8"));
+			if (plain(v) && plain(v.shared) && plain(v.devices)) return v as unknown as DevicesFile;
+		} catch { /* none yet */ }
+		return { shared: {}, devices: {} };
+	};
+	const writeDevices = (d: DevicesFile) => writeTextFile(devicesFile(), JSON.stringify(d));
+	const deviceNode = (id: string) => `dev-${codeDigest(id).slice(0, 12)}`;
+	let reports: DeviceReport[] = [];
+	let deviceNames: Record<string, string> = {};
+	const loadReports = async () => {
+		const res = await own("GET", "/device-prefs");
+		reports = res.ok && plain(res.body) && Array.isArray(res.body.devices) ? res.body.devices as DeviceReport[] : [];
+		if (!reports.length) return;
+		const known = await own("GET", "/notifications/devices");
+		if (known.ok && plain(known.body) && Array.isArray(known.body.devices)) {
+			deviceNames = Object.fromEntries(known.body.devices.filter(plain).map((n) => {
+				const label = String(n.name ?? ""), os = String(n.os ?? "");
+				return [String(n.id), label.includes(os) ? label : [label, os].filter(Boolean).join(" · ")];
+			}));
+		}
+	};
+	/** Ask a device to take `fields`. "later": it did not answer, try again; "refused": the server or the device will not have it. */
+	const sendToDevice = async (r: DeviceReport, fields: Fields): Promise<{ at: number; skipped: string[] } | "later" | "refused"> => {
+		const values: Fields = {}, keybindings: Record<string, string | null> = {};
+		for (const [k, v] of Object.entries(fields)) {
+			if (k.startsWith("key.")) keybindings[k.slice(4)] = v as string | null;
+			else if (k !== "language" || v === "system" || !r.languages || r.languages.includes(v as string)) values[k] = v;
+		}
+		const change = { ...(Object.keys(values).length ? { values } : {}), ...(Object.keys(keybindings).length ? { keybindings } : {}) };
+		if (!Object.keys(change).length) return "refused";
+		const path = `/device-prefs/${encodeURIComponent(r.deviceId)}/changes?wait=10`;
+		let res = await own("POST", path, { ...change, quiet: true });
+		if (res.status === 400) res = await own("POST", path, change); // an app without `quiet`
+		if (res.status === 400) return "refused";
+		const result = res.ok && plain(res.body) && plain(res.body.result) ? res.body.result : null;
+		if (typeof result?.at !== "number") return "later";
+		const skipped = (Array.isArray(result.skipped) ? result.skipped : []).filter(plain).map((x) => String(x.key).replace(/^keybindings\./, "key."));
+		return { at: result.at, skipped: [...skipped, ...Object.keys(fields).filter((k) => !k.startsWith("key.") && !(k in values))] };
+	};
+	const syncDevicesOnce = async () => {
+		await loadReports();
+		if (gone || isPaused()) return;
+		const rules = activeRules();
+		const groups = Object.keys(DEVICE_GROUPS).filter((g) => !isIgnoredPath(rules, `device/${g}`));
+		const live = () => reports.filter((r) => r.live && readDevices().devices[r.deviceId]?.on);
+		const stale = (old: DeviceBase, r: DeviceReport) => r.reportedAt <= (old.after ?? 0);
+		// Every device's own edits first, so what is sent out below is the newest shared copy.
+		const d = readDevices();
+		const was = stable(d);
+		for (const r of live()) for (const g of groups) {
+			const entry = d.devices[r.deviceId]!, cur = deviceFields(g, r);
+			const old = entry.groups[g];
+			if (old && stale(old, r)) continue;
+			if (old) old.shown = { ...cur, ...old.shown };
+			const { edits } = mergeDevice(d.shared[g] ?? {}, cur, old);
+			if (!Object.keys(edits).length) continue;
+			d.shared[g] = { ...d.shared[g], ...edits };
+			if (old) { Object.assign(old.base, edits); Object.assign(old.shown, edits); }
+		}
+		if (stable(d) !== was) writeDevices(d);
+		await Promise.all(live().map(async (r) => {
+			const start = readDevices();
+			const todo: { g: string; cur: Fields; shared: Fields; apply: Fields }[] = [];
+			for (const g of groups) {
+				const old = start.devices[r.deviceId]!.groups[g], shared = start.shared[g];
+				if (!shared || (old && stale(old, r))) continue;
+				const cur = deviceFields(g, r);
+				todo.push({ g, cur, shared, apply: mergeDevice(shared, cur, old).apply });
+			}
+			const all: Fields = Object.assign({}, ...todo.map((t) => t.apply));
+			const sent = Object.keys(all).length ? await sendToDevice(r, all) : null;
+			if (gone || sent === "later") return;
+			// Read again: another device or a pull may have written while this one was applying.
+			const now = readDevices(), entry = now.devices[r.deviceId];
+			if (!entry?.on) return;
+			const before = stable(entry);
+			for (const t of todo) {
+				const next: DeviceBase = { base: t.shared, shown: { ...t.cur } };
+				if (sent && sent !== "refused" && Object.keys(t.apply).length) {
+					next.after = sent.at;
+					for (const [k, v] of Object.entries(t.apply)) {
+						if (sent.skipped.includes(k)) continue;
+						// The app may tidy the footer's item lists: take its own version from the next report.
+						if (k === "footer") delete next.shown[k];
+						else next.shown[k] = v;
+					}
+				}
+				entry.groups[t.g] = next;
+			}
+			if (stable(entry) !== before) writeDevices(now);
+		}));
+	};
+	let devicesRun: Promise<void> | null = null, devicesAgain = false;
+	/** One run at a time; a call during a run makes one more after it. */
+	const syncDevices = (): Promise<void> => {
+		if (!hasApi || gone) return Promise.resolve();
+		if (devicesRun) { devicesAgain = true; return devicesRun; }
+		devicesRun = (async () => {
+			do {
+				devicesAgain = false;
+				try { await syncDevicesOnce(); } catch (e) { if (!gone) log(`device settings: ${e instanceof Error ? e.message : String(e)}`); }
+			} while (devicesAgain && !gone);
+		})().finally(() => { devicesRun = null; showStatus(); });
+		return devicesRun;
+	};
+	/** Turn a device on or off. It takes the shared copy when there is one; the first device fills it. Off keeps its values. */
+	const setDevice = async (id: string, on: boolean) => {
+		await loadReports();
+		const d = readDevices(), r = reports.find((x) => x.deviceId === id), old = d.devices[id];
+		if (!r && !old) throw new Error("unknown device");
+		const before = on && r ? Object.fromEntries(Object.keys(DEVICE_GROUPS).map((g) => [g, deviceFields(g, r)])) : old?.before;
+		d.devices[id] = { on, name: deviceNames[id] || old?.name || id.slice(0, 8), groups: {}, ...(before ? { before } : {}) };
+		writeDevices(d);
+		await syncDevices();
+	};
+	/** Turn a device off and give it back what it had when it was turned on. */
+	const restoreDevice = async (id: string) => {
+		await loadReports();
+		const d = readDevices(), entry = d.devices[id], r = reports.find((x) => x.deviceId === id && x.live);
+		if (!entry?.before) throw new Error("nothing to restore");
+		if (!r) throw new Error("open pipaya on that device first");
+		if (entry.on) { entry.on = false; entry.groups = {}; writeDevices(d); }
+		const res = await sendToDevice(r, Object.assign({}, ...Object.values(entry.before)));
+		if (typeof res === "string") throw new Error("the device did not apply its previous settings");
+		const now = readDevices();
+		delete now.devices[id];
+		writeDevices(now);
+		showStatus();
+	};
+	const devicesCard = (): unknown[] => {
+		if (!hasApi) return [];
+		const { devices } = readDevices();
+		// Devices with the app open now, and those already turned on or restorable.
+		const ids = [...new Set([...Object.keys(devices), ...reports.filter((r) => r.live).map((r) => r.deviceId)])].slice(0, 20);
+		const rules = activeRules();
+		const plainName = (id: string) => deviceNames[id] || devices[id]?.name || id.slice(0, 8);
+		// Two browsers of one kind have the same name: tell them apart by the start of their id.
+		const name = (id: string) => ids.some((x) => x !== id && plainName(x) === plainName(id)) ? `${plainName(id)} (${id.slice(0, 4)})` : plainName(id);
+		const anyOn = ids.some((id) => devices[id]?.on);
+		return [
+			{ type: "divider", id: "devices-sep" },
+			{ type: "text", id: "devices-title", size: "body", text: { ko: "기기 설정 동기화", en: "Device settings sync" } },
+			{ type: "text", id: "devices-hint", size: "small", tone: "neutral", text: ids.length
+				? { ko: "켠 기기끼리 단축키, 테마 같은 앱 설정을 맞춥니다. 처음 켠 기기의 설정이 기준이 되고, 다음 기기는 그 값을 받습니다.", en: "Devices turned on share app settings such as shortcuts and theme. The first one supplies them; the next ones take them." }
+				: { ko: "이 서버에 앱을 연 기기가 여기에 표시됩니다.", en: "Devices that open the app on this server appear here." } },
+			...ids.map((id) => ({ type: "checkbox", id: deviceNode(id), label: name(id), checked: devices[id]?.on === true })),
+			...(anyOn ? [
+				{ type: "text", id: "devices-groups", size: "small", tone: "neutral", text: { ko: "맞출 항목", en: "What to share" } },
+				...Object.keys(DEVICE_GROUPS).map((g) => ({ type: "checkbox", id: `devgroup-${g}`, label: DEVICE_LABEL[g], checked: !isIgnoredPath(rules, `device/${g}`) })),
+			] : []),
+			...ids.filter((id) => devices[id]?.before && reports.some((r) => r.deviceId === id && r.live)).map((id) => ({
+				type: "button", id: `restore-${deviceNode(id)}`, variant: "secondary",
+				label: { ko: `${name(id)}: 끄고 이전 설정 복원`, en: `${name(id)}: turn off and restore` },
+			})),
+		];
+	};
+	/** The page's checkboxes and restore buttons. Returns whether the event was one of them. */
+	const onDeviceEvent = async (e: { type: string; id: string; value?: unknown }): Promise<boolean> => {
+		const find = (node: string) => [...reports.map((r) => r.deviceId), ...Object.keys(readDevices().devices)].find((id) => deviceNode(id) === node);
+		if (e.type === "change" && e.id.startsWith("dev-")) {
+			const id = find(e.id);
+			if (id) await setDevice(id, e.value === true);
+			return true;
+		}
+		if (e.type === "change" && e.id.startsWith("devgroup-")) {
+			// The rules stay the one place that says what syncs: a box is a line in the page's own rules file.
+			const path = `device/${e.id.slice(9)}`;
+			const lines = readClientRulesText().split("\n").filter((l) => ![path, `!${path}`].includes(l.trim()));
+			const text = (extra: string[]) => [...lines, ...extra].join("\n").trim();
+			const on = e.value === true;
+			await saveRulesContent(text([]), "client");
+			if (isIgnoredPath(activeRules(), path) === on) await saveRulesContent(text([on ? `!${path}` : path]), "client");
+			await syncDevices();
+			return true;
+		}
+		if (e.type === "action" && e.id.startsWith("restore-dev-")) {
+			const id = find(e.id.slice(8));
+			if (id) await restoreDevice(id);
+			return true;
+		}
+		return false;
+	};
+
 	const agentsHome = () => (typeof pi.home === "string" && pi.home ? pi.home : homedir());
 	// Recheck paths on both sides, including the owning server/extension and machine-local MCPs.
 	const assetPolicy = (rules: readonly SyncRule[]) => {
 		const servers = mcpMap(withDb(conn => readSettings(conn, ["mcp_servers"])).mcp_servers);
 		return (id: string) => {
 			if (isIgnoredPath(rules, id)) return false;
-			if (favorite(id)) return true;
+			if (storedItem(id)) return true;
 			const owner = assetOwner(id);
 			if (owner && isIgnoredPath(rules, owner)) return false;
 			if (owner?.startsWith("mcp/")) {
@@ -2948,7 +3211,7 @@ export default (pi: any) => {
 	const fitsAssets = (items: Record<string, unknown>) => {
 		let size = 0, count = 0;
 		for (const [id, value] of Object.entries(items)) {
-			if (value === null || favorite(id)) continue;
+			if (value === null || storedItem(id)) continue;
 			if (typeof value !== "string") return false;
 			size += Buffer.byteLength(value, raster.test(id) ? "base64" : "utf8");
 			if (++count > 1000 || size > 8 * 1024 * 1024) return false;
@@ -2976,12 +3239,15 @@ export default (pi: any) => {
 			const v = await clientSetting(key);
 			if (validFavorites(v)) items[`client/${key}`] = v;
 		}
+		for (const [g, v] of Object.entries(readDevices().shared)) if (allowed(`device/${g}`)) items[`device/${g}`] = v;
 		return items;
 	};
 	const applyAssets = async (entries: Record<string, unknown>, rules: readonly SyncRule[], before: Record<string, unknown>) => {
 		const allowed = assetPolicy(rules), changed: string[] = [];
 		const valid = Object.entries(entries).filter(([id, value]) => {
 			if (id.length > 300 || !allowed(id) || itemHash(value) === itemHash(before[id])) return false;
+			const group = deviceGroup(id);
+			if (group) return validDeviceFields(group, value); // never removed by a peer
 			if (value === null) return true;
 			if (favorite(id)) return validFavorites(value);
 			const file = assetFile(agentsHome(), id);
@@ -2992,7 +3258,14 @@ export default (pi: any) => {
 			return changed;
 		}
 		for (const [id, value] of valid) {
-			if (favorite(id)) {
+			const group = deviceGroup(id);
+			if (group) {
+				const d = readDevices();
+				if (itemHash(d.shared[group]) !== itemHash(before[id])) continue;
+				d.shared[group] = value as Fields;
+				writeDevices(d);
+				void syncDevices();
+			} else if (favorite(id)) {
 				if (itemHash(await clientSetting(id.slice(7))) !== itemHash(before[id])) continue;
 				const res = await own("PUT", `/client-settings/${id.slice(7)}`, { value: value ?? [] });
 				if (!res.ok) throw new Error(`could not sync ${id} (${res.status})`);
@@ -3417,7 +3690,7 @@ export default (pi: any) => {
 				const hf = f[id] ?? "";
 				// a row or MCP server never seen while enabled (just re-included) starts by pulling
 				const fresh = deletes && base.seen.includes(kind) && !(id in known) && (hp !== "" || hf === "");
-				const trackedAsset = kind === "asset" && (!!hp !== !!hf) && !!items[id] && items[id] !== "local" && !favorite(id);
+				const trackedAsset = kind === "asset" && (!!hp !== !!hf) && !!items[id] && items[id] !== "local" && !storedItem(id);
 				const d = decide(hp, hf, items[id], { first: first || fresh, deletes: deletes || trackedAsset });
 				if (d === "pull") out.pull.push(id);
 				else if (d === "push" && twoWay) out.push.push(id);
@@ -3631,7 +3904,7 @@ export default (pi: any) => {
 			const allowed = assetPolicy(rules);
 			const eligible = (id: string) => {
 				if (id.length > 300 || !allowed(id)) return false;
-				if (favorite(id) || Object.hasOwn(offeredAssets, id)) return true;
+				if (storedItem(id) || Object.hasOwn(offeredAssets, id)) return true;
 				const f = assetFile(home, id);
 				return !!f && !existsSync(f.path);
 			};
@@ -4495,7 +4768,7 @@ export default (pi: any) => {
 		for (const file of Object.keys(readFiles(join(home, ".agents", "subagents"), /\.md$/)).sort()) {
 			pushItem(`subagents/${file.replace(/\.md$/i, "")}`);
 		}
-		for (const id of [...assetIds(home), "client/favModels", "client/favSkills"]) {
+		for (const id of [...assetIds(home), "client/favModels", "client/favSkills", ...Object.keys(readDevices().shared).map((g) => `device/${g}`)]) {
 			const owner = assetOwner(id);
 			if (owner && evalPath(owner).ignored) {
 				const m = evalPath(owner);
@@ -4861,7 +5134,7 @@ export default (pi: any) => {
 				if (p.kind === "ext" && (undeclared(declared, p.id) || !EXTENSION_ID.test(p.id))) repairable = false;
 				if (p.kind === "asset") {
 					const target = assetFile(agentsHome(), path);
-					if (!allowed(path) || (!favorite(path) && (!target || !assetBytes(target, p.value) || (!f && existsSync(target.path))))) repairable = false;
+					if (!allowed(path) || (!storedItem(path) && (!target || !assetBytes(target, p.value) || (!f && existsSync(target.path))))) repairable = false;
 				}
 				if (p.kind === "rows" && (!hasApi || !fitsHere(p.id, p.value) || !await rowRequest(p.id, p.value))) repairable = false;
 				if (p.kind === "mcp" && (!hasApi || !plain(p.value) || localMcp(p.value))) repairable = false;
@@ -5015,7 +5288,7 @@ export default (pi: any) => {
 				"Both sides evaluate independently and rule files are never synced: an item syncs only when allowed by BOTH the primary and the follower (excluded on either side = not synced). Exclude on the primary to hide an item from all followers; exclude on a follower to keep it local to that machine only (!pattern on a follower cannot override a primary exclusion).",
 				"On each server, `extension-data/server-sync/syncignore` (scope='server', default for agent edits) runs first and `syncignore.ui` (scope='client', edited from the app UI) applies on top; last matching rule wins and !pattern re-includes.",
 				"Workflow: 1) Call action='inspect' first to see this server's role, exact file paths, active rules, security gates, and every discovered item's canonical path and synced status. 2) Edit with scope='server' by default (action='add'/'remove' with `patterns` for incremental edits, action='set' with full `content`, action='reset' for defaults, or action='test' to dry-run).",
-				"Namespaces: settings/<key>, mcp/<name>, extensions/<id>[/{install,settings,client,code}], skills/<name>[/<file>], subagents/<name>[/<file>], templates/<name>, icons/{mcp,tools,client,server}/<name>.png, client/{favModels,favSkills}, agents-md, providers/<id>[/icons], agent-extensions/<name>, secrets/providers/<id>, secrets/extensions/<id>[/<key>], secrets/mcp/<name> (both secret switches + winning literal !secrets/mcp/<name> on each side; scoped !secrets/mcp/** or name globs additionally require allowMcpSecretPatterns on BOTH sides and matching URLs; never !secrets/**).",
+				"Namespaces: settings/<key>, mcp/<name>, extensions/<id>[/{install,settings,client,code}], skills/<name>[/<file>], subagents/<name>[/<file>], templates/<name>, icons/{mcp,tools,client,server}/<name>.png, client/{favModels,favSkills}, device/{shortcuts,voice,display,sound,input}, agents-md, providers/<id>[/icons], agent-extensions/<name>, secrets/providers/<id>, secrets/extensions/<id>[/<key>], secrets/mcp/<name> (both secret switches + winning literal !secrets/mcp/<name> on each side; scoped !secrets/mcp/** or name globs additionally require allowMcpSecretPatterns on BOTH sides and matching URLs; never !secrets/**).",
 				"Security switches (syncLocalExtensions, syncSecrets, shareSecrets, allowMcpSecretPatterns) and NEVER_SYNCED keys cannot be bypassed by ! rules.",
 			].join(" "),
 			parameters: T.Object({
@@ -5273,6 +5546,7 @@ export default (pi: any) => {
 	/** What the page's buttons and fields do. */
 	if (hasPanel && typeof pi.ui.onEvent === "function") {
 		pi.ui.onEvent(async (e: { type: string; id: string; value?: unknown; values?: Record<string, unknown> }) => {
+			if (await onDeviceEvent(e)) return;
 			if (e.type === "change") {
 				if (e.id === "backup-select" && typeof e.value === "string") {
 					selectedBackupId = e.value;
@@ -5430,7 +5704,10 @@ export default (pi: any) => {
 	void refreshInspection();
 	arm();
 	// "3분 전" and "42초 후" go stale between pulls.
-	const tick = setInterval(() => { showStatus(); void refreshInspection(); }, 30_000);
+	const tick = setInterval(() => { showStatus(); void refreshInspection(); void syncDevices(); }, 30_000);
+	// An app that announces reports is followed at once; an older one is caught by the tick above.
+	if (hasApi && typeof pi.subscribe === "function") pi.subscribe(() => void syncDevices(), { types: ["device_prefs_reported"] });
+	void syncDevices();
 	(tick as unknown as { unref?: () => void }).unref?.();
 	const bootTick = setTimeout(() => { if (!gone) { showStatus(); void refreshInspection(); } }, 1500);
 	(bootTick as unknown as { unref?: () => void }).unref?.();

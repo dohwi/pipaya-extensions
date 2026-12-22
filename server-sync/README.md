@@ -71,6 +71,21 @@ Voice input keys stay in each server's `credentials`, pinned to the address they
 
 Extra keys can still be added in the settings form (`keys`, comma separated) to mirror a row neither side holds yet.
 
+## Device settings
+
+The app keeps theme, language, shortcuts, sounds and input behavior on each device. On the extension's page, under
+**기기 설정 동기화**, turn on the devices that should share them. The first device supplies the values; the next ones take
+them. After that an edit on any of them reaches the others, field by field, and travels to the other server as
+`device/<group>`. If the same field changed in two places, the shared copy wins.
+
+- Every device starts off. Zoom, terminal look and the new-chat connection are never shared.
+- **맞출 항목** turns a group on or off by writing its rule to `syncignore.ui`.
+- **끄고 이전 설정 복원** turns a device off and gives it back what it had when it was turned on (the app must be open there).
+- The shared copy, the devices and their previous values are in `extension-data/server-sync/device-prefs.json`.
+- It reads `GET /device-prefs` and `GET /notifications/devices`, and sends changes with
+  `POST /device-prefs/:deviceId/changes`. An app without the `device_prefs_reported` event is checked every 30 seconds
+  and shows its usual notice when a change is applied. Needs `pi.api` (app 0.9.4+).
+
 ## What stays on one machine (0.21.0+)
 
 Nothing bound to one machine is sent, overwritten, or deleted by default. "Bound" means: a secret, a loopback address
@@ -151,6 +166,7 @@ app never clobber hand-edited server rules (and server file edits never wipe cli
 | `templates/<name>` | Global prompt templates (`templates/<name>.md` also works) |
 | `icons/{tools,mcp,server,client}/<name>.png` | Tool and extension logos; excluding the MCP or extension excludes its icon too |
 | `client/favModels`, `client/favSkills` | Model and skill favorites; not the sidebar or folders |
+| `device/{shortcuts,voice,display,sound,input}` | App settings of the devices turned on in the page (see [Device settings](#device-settings)) |
 | `providers/<id>/icons` | Provider and model logos, including referenced uploads |
 | `agents-md` | `~/.agents/AGENTS.md` (`AGENTS.md` also works) |
 | `providers/<id>` | Custom model providers (`custom_providers`) |
