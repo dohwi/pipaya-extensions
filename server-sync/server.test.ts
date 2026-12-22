@@ -390,7 +390,9 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 				for (const p of (await api(s, "GET", `/device-prefs/${id}/changes`)).json.pending) {
 					Object.assign(state.values, p.values ?? {});
 					if (p.keybindings && "newChat" in p.keybindings) state.combo = p.keybindings.newChat ?? "Mod+N";
-					await api(s, "POST", `/device-prefs/${id}/changes/${p.id}/ack`, { applied: ["x"], skipped: [] });
+					expect(p.quiet).toBe(true);
+					const applied = [...Object.keys(p.values ?? {}), ...Object.keys(p.keybindings ?? {}).map((k) => `keybindings.${k}`)];
+					await api(s, "POST", `/device-prefs/${id}/changes/${p.id}/ack`, { applied, skipped: [] });
 					await report();
 				}
 				await Bun.sleep(20);
@@ -426,6 +428,7 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 			await until("b takes a's settings", () => b.state.values.theme === "dark" && b.state.combo === "Mod+J");
 			expect(b.state.values).toMatchObject({ volume: 50, uiScale: 150 }); // zoom stays with the device
 			expect(a.state.values.theme).toBe("dark");
+			await turn(P, "dev-b", true); // a duplicate click must not replace the backup
 
 			// different fields of one group edited on two devices both survive; a shortcut reset travels
 			a.state.values.theme = "light"; a.state.combo = "Mod+N"; await a.report();
@@ -450,9 +453,10 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 			expect(b.state.values.volume).toBe(70);
 			expect(off.state.values).toEqual({ uiScale: 100, theme: "light", volume: 10 });
 
-			// restore gives b back what it had, and leaves the others alone
+			// Restore only enabled groups. The current value of volume is local now.
+			b.state.values.volume = 15; await b.report();
 			expect((await press(P, { type: "action", id: `restore-${(await boxOf(P, "dev-b")).id}` })).status).toBe(200);
-			await until("b restored", () => b.state.values.theme === "light" && b.state.values.volume === 100);
+			await until("b restored", () => b.state.values.theme === "light" && b.state.values.volume === 15);
 			await Bun.sleep(300);
 			expect(a.state.values.theme).toBe("dark");
 			expect((await boxOf(P, "dev-b")).checked).toBe(false);

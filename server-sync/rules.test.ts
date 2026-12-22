@@ -4,6 +4,7 @@ import { existsSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import factory, { defaultRulesText, matchSyncPath, mayIncludeNamespace, mergeDevice, parseSyncRules, validDeviceFields } from "./index.ts";
+import { isolateServerEnv } from "./test-env.ts";
 
 describe("gitignore-style sync rules engine", () => {
 	test("parses comments, blank lines, CRLF, escapes, negation and last-rule-wins", () => {
@@ -324,7 +325,9 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 		};
 	};
 
+	let restoreEnv: () => void;
 	beforeAll(() => {
+		restoreEnv = isolateServerEnv();
 		peer = Bun.serve({
 			port: 0,
 			hostname: "127.0.0.1",
@@ -344,6 +347,7 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 	afterAll(() => {
 		unloadAll();
 		peer?.stop(true);
+		restoreEnv();
 		rmSync(root, { recursive: true, force: true });
 	});
 

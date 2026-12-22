@@ -688,7 +688,7 @@ const favorite = (id: string) => id === "client/favModels" || id === "client/fav
 /**
  * App settings each device keeps (theme, shortcuts, ...), by group. Zoom, terminal look and the new-chat connection
  * depend on the device and are never here. A group is one sync item, `device/<group>`; inside it every field (every
- * shortcut too, as `key.<action>`) is merged on its own.
+ * shortcut too, as `key.<action>`) is merged on its own locally. Across servers the primary wins the whole group.
  */
 export const DEVICE_GROUPS: Record<string, readonly string[]> = {
 	shortcuts: ["nativeInputKeys"],
@@ -704,7 +704,7 @@ const deviceGroup = (id: string): string | undefined => {
 	return Object.hasOwn(DEVICE_GROUPS, g) ? g : undefined;
 };
 export const validDeviceFields = (group: string, v: unknown): v is Fields =>
-	plain(v) && JSON.stringify(v).length <= 16_000 && Object.entries(v).every(([k, x]) =>
+	Object.hasOwn(DEVICE_GROUPS, group) && plain(v) && JSON.stringify(v).length <= 16_000 && Object.entries(v).every(([k, x]) =>
 		group === "shortcuts" && KEY_FIELD.test(k) ? x === null || (typeof x === "string" && x.length <= 80)
 			: !!DEVICE_GROUPS[group]?.includes(k) && (k === "footer" ? plain(x) : ["string", "number", "boolean"].includes(typeof x)));
 /** Items kept behind a route or in this extension's own file, not as files under `~/.agents`. */
@@ -719,6 +719,21 @@ export function deviceFields(group: string, report: { values?: unknown; keybindi
 		if (plain(k) && typeof k.id === "string" && typeof k.combo === "string" && !k.fixed) out[`key.${k.id}`] = k.combo === k.default ? null : k.combo;
 	}
 	return out;
+}
+
+/** Applying a combo unbinds its previous owner. Check the final layout, including defaults and fixed actions,
+ * before merging independent edits or sending a partial change. A deliberate swap is still valid. */
+function shortcutConflict(report: { keybindings: unknown[] }, fields: Fields): boolean {
+	const combos = new Set<string>();
+	for (const k of Array.isArray(report.keybindings) ? report.keybindings : []) {
+		if (!plain(k) || typeof k.id !== "string") continue;
+		const key = `key.${k.id}`;
+		const combo = !k.fixed && Object.hasOwn(fields, key) ? fields[key] ?? k.default : k.combo;
+		if (!combo || typeof combo !== "string") continue;
+		if (combos.has(combo)) return true;
+		combos.add(combo);
+	}
+	return false;
 }
 
 /**
@@ -1538,12 +1553,12 @@ export default (pi: any) => {
 	const clientRulesFile = () => join(dirname(peerFile()), "syncignore.ui");
 	const hasRulesFile = () => existsSync(rulesFile());
 	const hasClientRulesFile = () => existsSync(clientRulesFile());
-	const writeTextFile = (file: string, text: string) => {
+	const writeTextFile = (file: string, text: string, mode = 0o644) => {
 		mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
 		const normalized = text.endsWith("\n") || !text ? text : `${text}\n`;
 		const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
-		writeFileSync(tmp, normalized, { mode: 0o644 });
-		chmodSync(tmp, 0o644);
+		writeFileSync(tmp, normalized, { mode });
+		chmodSync(tmp, mode);
 		renameSync(tmp, file);
 	};
 	const cleanLegacyScopeKeys = () => {
@@ -1727,10 +1742,10 @@ export default (pi: any) => {
 	 * the main server's `PRAGMA wal_checkpoint(TRUNCATE)` from shrinking `pipaya.db-wal`.
 	 * Read-only calls open with `{ readonly: true, create: false }` so they never create an empty `pipaya.db` file.
 	 */
-	const resolveDbPath = (): string =>
-		process.env.PIPAYA_DB ?? join(process.env.PIPAYA_DATA_DIR ?? join(homedir(), ".pipaya"), "pipaya.db");
+	// Bind this instance to its own server, even when an async callback outlives a process.env switch.
+	const dbPath = process.env.PIPAYA_DB ?? join(dataDir(), "pipaya.db");
 	const withDb = <T>(fn: (conn: Database) => T, opts: { readonly?: boolean } = {}): T => {
-		const path = resolveDbPath();
+		const path = dbPath;
 		const readonly = opts.readonly ?? true;
 		const conn = readonly
 			? new Database(path, { readonly: true, create: false })
@@ -3004,23 +3019,34 @@ export default (pi: any) => {
 	 * is asked of it; the shared copy lives in this extension's folder and travels to the other server as `device/<group>`.
 	 */
 	type DeviceEntry = { on: boolean; name: string; groups: Record<string, DeviceBase>; before?: Record<string, Fields> };
-	type DevicesFile = { shared: Record<string, Fields>; devices: Record<string, DeviceEntry> };
+	type DevicesFile = { shared: Record<string, Fields>; devices: Record<string, DeviceEntry>; unreadable?: boolean };
 	type DeviceReport = { deviceId: string; reportedAt: number; live: boolean; values: Fields; keybindings: unknown[]; languages?: string[] };
 	const devicesFile = () => join(dirname(peerFile()), "device-prefs.json");
 	const readDevices = (): DevicesFile => {
 		try {
 			const v: unknown = JSON.parse(readFileSync(devicesFile(), "utf8"));
 			if (plain(v) && plain(v.shared) && plain(v.devices)) return v as unknown as DevicesFile;
-		} catch { /* none yet */ }
-		return { shared: {}, devices: {} };
+		} catch (e) {
+			if ((e as NodeJS.ErrnoException).code === "ENOENT") return { shared: {}, devices: {} };
+		}
+		// A corrupt or temporarily unreadable backup is not a fresh installation. Keep other sync items available.
+		return { shared: {}, devices: {}, unreadable: true };
 	};
-	const writeDevices = (d: DevicesFile) => writeTextFile(devicesFile(), JSON.stringify(d));
+	const writeDevices = (d: DevicesFile) => {
+		if (d.unreadable) throw new Error("cannot read device-prefs.json; refusing to replace device backups");
+		writeTextFile(devicesFile(), JSON.stringify(d), 0o600);
+	};
 	const deviceNode = (id: string) => `dev-${codeDigest(id).slice(0, 12)}`;
 	let reports: DeviceReport[] = [];
 	let deviceNames: Record<string, string> = {};
+	const deviceFailures = new Map<string, number>();
+	let shortcutConflicts = new Set<string>();
+	let reportFailed = false;
 	const loadReports = async () => {
 		const res = await own("GET", "/device-prefs");
-		reports = res.ok && plain(res.body) && Array.isArray(res.body.devices) ? res.body.devices as DeviceReport[] : [];
+		const devices = res.ok && plain(res.body) && Array.isArray(res.body.devices) ? res.body.devices : null;
+		reportFailed = !devices && res.status !== 404;
+		reports = (devices ?? []).filter((r: DeviceReport) => typeof r?.deviceId === "string" && !Object.hasOwn(Object.prototype, r.deviceId));
 		if (!reports.length) return;
 		const known = await own("GET", "/notifications/devices");
 		if (known.ok && plain(known.body) && Array.isArray(known.body.devices)) {
@@ -3030,7 +3056,11 @@ export default (pi: any) => {
 			}));
 		}
 	};
-	/** Ask a device to take `fields`. "later": it did not answer, try again; "refused": the server or the device will not have it. */
+	const deviceGroups = () => {
+		const rules = activeRules();
+		return Object.keys(DEVICE_GROUPS).filter((g) => !isIgnoredPath(rules, `device/${g}`));
+	};
+	/** A quiet change must never replace a pending request, even on a server too old to accept `quiet`. */
 	const sendToDevice = async (r: DeviceReport, fields: Fields): Promise<{ at: number; skipped: string[] } | "later" | "refused"> => {
 		const values: Fields = {}, keybindings: Record<string, string | null> = {};
 		for (const [k, v] of Object.entries(fields)) {
@@ -3040,47 +3070,71 @@ export default (pi: any) => {
 		const change = { ...(Object.keys(values).length ? { values } : {}), ...(Object.keys(keybindings).length ? { keybindings } : {}) };
 		if (!Object.keys(change).length) return "refused";
 		const path = `/device-prefs/${encodeURIComponent(r.deviceId)}/changes?wait=10`;
-		let res = await own("POST", path, { ...change, quiet: true });
-		if (res.status === 400) res = await own("POST", path, change); // an app without `quiet`
-		if (res.status === 400) return "refused";
+		const res = await own("POST", path, { ...change, quiet: true }).catch(() => null);
+		if (!res) { deviceFailures.set(r.deviceId, 0); return "later"; }
 		const result = res.ok && plain(res.body) && plain(res.body.result) ? res.body.result : null;
-		if (typeof result?.at !== "number") return "later";
-		const skipped = (Array.isArray(result.skipped) ? result.skipped : []).filter(plain).map((x) => String(x.key).replace(/^keybindings\./, "key."));
-		return { at: result.at, skipped: [...skipped, ...Object.keys(fields).filter((k) => !k.startsWith("key.") && !(k in values))] };
+		if (typeof result?.at !== "number" || !Array.isArray(result.applied) || !Array.isArray(result.skipped)) {
+			deviceFailures.set(r.deviceId, res.status);
+			return "later";
+		}
+		deviceFailures.delete(r.deviceId);
+		// An applied shortcut may include the app's " (taken from ...)" annotation. Missing ACKs are not success.
+		const field = (k: string) => k.replace(/^keybindings\./, "key.").replace(/ \(taken from [^)]+\)$/, "");
+		const applied = new Set(result.applied.filter((k: unknown) => typeof k === "string").map(field));
+		for (const x of result.skipped) if (plain(x)) applied.delete(field(String(x.key)));
+		return { at: result.at, skipped: Object.keys(fields).filter((k) => !applied.has(k) || (k === "language" && !(k in values))) };
 	};
 	const syncDevicesOnce = async () => {
 		await loadReports();
 		if (gone || isPaused()) return;
-		const rules = activeRules();
-		const groups = Object.keys(DEVICE_GROUPS).filter((g) => !isIgnoredPath(rules, `device/${g}`));
-		const live = () => reports.filter((r) => r.live && readDevices().devices[r.deviceId]?.on);
+		const groups = deviceGroups();
+		const d = readDevices();
+		const live = reports.filter((r) => r.live && d.devices[r.deviceId]?.on === true);
+		shortcutConflicts = new Set();
 		const stale = (old: DeviceBase, r: DeviceReport) => r.reportedAt <= (old.after ?? 0);
 		// Every device's own edits first, so what is sent out below is the newest shared copy.
-		const d = readDevices();
 		const was = stable(d);
-		for (const r of live()) for (const g of groups) {
+		for (const r of live) for (const g of groups) {
 			const entry = d.devices[r.deviceId]!, cur = deviceFields(g, r);
+			if (!validDeviceFields(g, cur)) continue;
+			// Save each field before its first sync, including groups enabled later and fields a newer app adds.
+			if (Object.keys(cur).length) {
+				entry.before ??= {};
+				entry.before[g] = { ...cur, ...entry.before[g] };
+			}
 			const old = entry.groups[g];
 			if (old && stale(old, r)) continue;
 			if (old) old.shown = { ...cur, ...old.shown };
 			const { edits } = mergeDevice(d.shared[g] ?? {}, cur, old);
 			if (!Object.keys(edits).length) continue;
-			d.shared[g] = { ...d.shared[g], ...edits };
+			const merged = { ...d.shared[g], ...edits };
+			if (g === "shortcuts" && shortcutConflict(r, merged)) {
+				shortcutConflicts.add(r.deviceId);
+				continue;
+			}
+			d.shared[g] = merged;
 			if (old) { Object.assign(old.base, edits); Object.assign(old.shown, edits); }
 		}
 		if (stable(d) !== was) writeDevices(d);
-		await Promise.all(live().map(async (r) => {
+		await Promise.all(live.map(async (r) => {
 			const start = readDevices();
 			const todo: { g: string; cur: Fields; shared: Fields; apply: Fields }[] = [];
 			for (const g of groups) {
 				const old = start.devices[r.deviceId]!.groups[g], shared = start.shared[g];
 				if (!shared || (old && stale(old, r))) continue;
 				const cur = deviceFields(g, r);
-				todo.push({ g, cur, shared, apply: mergeDevice(shared, cur, old).apply });
+				if (!validDeviceFields(g, cur)) continue;
+				const { apply } = mergeDevice(shared, cur, old);
+				if (g === "shortcuts" && (shortcutConflicts.has(r.deviceId) || shortcutConflict(r, apply))) {
+					shortcutConflicts.add(r.deviceId);
+					continue;
+				}
+				todo.push({ g, cur, shared, apply });
 			}
 			const all: Fields = Object.assign({}, ...todo.map((t) => t.apply));
 			const sent = Object.keys(all).length ? await sendToDevice(r, all) : null;
 			if (gone || sent === "later") return;
+			if (!sent && todo.length) deviceFailures.delete(r.deviceId);
 			// Read again: another device or a pull may have written while this one was applying.
 			const now = readDevices(), entry = now.devices[r.deviceId];
 			if (!entry?.on) return;
@@ -3109,84 +3163,130 @@ export default (pi: any) => {
 		devicesRun = (async () => {
 			do {
 				devicesAgain = false;
-				try { await syncDevicesOnce(); } catch (e) { if (!gone) log(`device settings: ${e instanceof Error ? e.message : String(e)}`); }
+				try { await syncDevicesOnce(); } catch (e) {
+					reportFailed = true;
+					if (!gone) log(`device settings: ${e instanceof Error ? e.message : String(e)}`);
+				}
 			} while (devicesAgain && !gone);
 		})().finally(() => { devicesRun = null; showStatus(); });
 		return devicesRun;
 	};
-	/** Turn a device on or off. It takes the shared copy when there is one; the first device fills it. Off keeps its values. */
+	/** Off keeps both the current values and the original backup. Never replace it on a repeated enable. */
 	const setDevice = async (id: string, on: boolean) => {
-		await loadReports();
-		const d = readDevices(), r = reports.find((x) => x.deviceId === id), old = d.devices[id];
-		if (!r && !old) throw new Error("unknown device");
-		const before = on && r ? Object.fromEntries(Object.keys(DEVICE_GROUPS).map((g) => [g, deviceFields(g, r)])) : old?.before;
-		d.devices[id] = { on, name: deviceNames[id] || old?.name || id.slice(0, 8), groups: {}, ...(before ? { before } : {}) };
+		// Use the report that put this device on the page. The sync run rechecks liveness before saving or sending.
+		const d = readDevices(), old = d.devices[id];
+		if (gone || (old?.on === true) === on) return;
+		if (on && !reports.some((r) => r.deviceId === id && r.live)) throw new Error("open pipaya on that device first");
+		deviceFailures.delete(id);
+		d.devices[id] = { ...old, on, name: deviceNames[id] || old?.name || id.slice(0, 8), groups: {} };
 		writeDevices(d);
 		await syncDevices();
 	};
-	/** Turn a device off and give it back what it had when it was turned on. */
+	/** Stop syncing before sending a restore. Only an explicit ACK consumes a backed-up field. */
 	const restoreDevice = async (id: string) => {
-		await loadReports();
-		const d = readDevices(), entry = d.devices[id], r = reports.find((x) => x.deviceId === id && x.live);
+		const d = readDevices(), entry = d.devices[id];
 		if (!entry?.before) throw new Error("nothing to restore");
-		if (!r) throw new Error("open pipaya on that device first");
 		if (entry.on) { entry.on = false; entry.groups = {}; writeDevices(d); }
-		const res = await sendToDevice(r, Object.assign({}, ...Object.values(entry.before)));
-		if (typeof res === "string") throw new Error("the device did not apply its previous settings");
-		const now = readDevices();
-		delete now.devices[id];
+		showStatus();
+		await loadReports();
+		const r = reports.find((x) => x.deviceId === id && x.live);
+		if (!r) throw new Error("open pipaya on that device first");
+		const before = entry.before;
+		const groups = deviceGroups().filter((g) => Object.keys(before[g] ?? {}).length);
+		const fields: Fields = {};
+		for (const g of groups) {
+			const cur = deviceFields(g, r), backup = before[g]!;
+			if (!validDeviceFields(g, backup)) throw new Error("invalid device settings backup");
+			for (const [k, v] of Object.entries(backup)) if (Object.hasOwn(cur, k)) fields[k] = v;
+		}
+		if (groups.includes("shortcuts") && shortcutConflict(r, fields)) throw new Error("resolve duplicate shortcuts on the device before restoring");
+		const res = await sendToDevice(r, fields);
+		if (gone || typeof res === "string") throw new Error("the device did not apply its previous settings");
+		const now = readDevices(), saved = now.devices[id];
+		if (!saved?.before || saved.on) throw new Error("device backup changed during restore");
+		const remaining = saved.before;
+		for (const g of groups) {
+			const backup = remaining[g]!;
+			for (const k of Object.keys(backup)) if (Object.hasOwn(fields, k) && !res.skipped.includes(k)) delete backup[k];
+			if (!Object.keys(backup).length) delete remaining[g];
+		}
+		if (!Object.values(remaining).some((v) => Object.keys(v).length)) delete now.devices[id];
 		writeDevices(now);
 		showStatus();
+		if (groups.some((g) => remaining[g])) throw new Error("some device settings were not restored; retry with the device open");
 	};
 	const devicesCard = (): unknown[] => {
 		if (!hasApi) return [];
-		const { devices } = readDevices();
+		const { devices, unreadable } = readDevices();
 		// Devices with the app open now, and those already turned on or restorable.
 		const ids = [...new Set([...Object.keys(devices), ...reports.filter((r) => r.live).map((r) => r.deviceId)])].slice(0, 20);
 		const rules = activeRules();
 		const plainName = (id: string) => deviceNames[id] || devices[id]?.name || id.slice(0, 8);
 		// Two browsers of one kind have the same name: tell them apart by the start of their id.
 		const name = (id: string) => ids.some((x) => x !== id && plainName(x) === plainName(id)) ? `${plainName(id)} (${id.slice(0, 4)})` : plainName(id);
-		const anyOn = ids.some((id) => devices[id]?.on);
+		const anyOn = ids.some((id) => devices[id]?.on === true);
+		const failed = ids.filter((id) => deviceFailures.has(id));
+		const rejected = failed.some((id) => deviceFailures.get(id) === 400);
+		const conflicts = ids.filter((id) => devices[id]?.on && shortcutConflicts.has(id)).map(name).join(", ");
+		const canRestore = (id: string) => reports.some((r) => r.deviceId === id && r.live) &&
+			Object.entries(devices[id]?.before ?? {}).some(([g, fields]) => Object.keys(fields).length && !isIgnoredPath(rules, `device/${g}`));
 		return [
 			{ type: "divider", id: "devices-sep" },
 			{ type: "text", id: "devices-title", size: "body", text: { ko: "기기 설정 동기화", en: "Device settings sync" } },
 			{ type: "text", id: "devices-hint", size: "small", tone: "neutral", text: ids.length
-				? { ko: "켠 기기끼리 단축키, 테마 같은 앱 설정을 맞춥니다. 처음 켠 기기의 설정이 기준이 되고, 다음 기기는 그 값을 받습니다.", en: "Devices turned on share app settings such as shortcuts and theme. The first one supplies them; the next ones take them." }
+				? { ko: "공유값이 없으면 첫 기기의 설정을 씁니다. 기기 동기화를 다시 켜면 꺼 둔 동안 바꾼 설정도 공유값으로 덮어씁니다. 두 서버에서 같은 그룹을 바꾸면 기준 서버의 그룹 전체를 적용합니다.", en: "The first device supplies missing settings. Turning sync back on replaces local edits made while it was off with shared values. If both servers edit the same group, the primary wins the entire group." }
 				: { ko: "이 서버에 앱을 연 기기가 여기에 표시됩니다.", en: "Devices that open the app on this server appear here." } },
+			...(unreadable || reportFailed ? [{ type: "alert", id: "device-read-error", tone: "warning", text: {
+				ko: "기기 설정을 동기화할 수 없습니다. 서버와 기기 백업 파일을 확인하세요.", en: "Device sync failed. Check the server and device backup file.",
+			} }] : []),
+			...(failed.length ? [{ type: "alert", id: "device-change-error", tone: "warning", text: rejected
+				? { ko: `${failed.map(name).join(", ")}: 설정 적용 실패(400). 서버가 quiet 변경 요청을 지원하는지, 설정값이 올바른지 확인하세요.`, en: `${failed.map(name).join(", ")}: Change rejected (400). Check server support for quiet changes and the setting values.` }
+				: { ko: `${failed.map(name).join(", ")}: 설정 적용을 확인하지 못했습니다. 앱을 열고 대기 중인 요청을 확인하세요.`, en: `${failed.map(name).join(", ")}: Change not confirmed. Open the app and check pending requests.` } }] : []),
+			...(conflicts ? [{ type: "alert", id: "device-shortcut-conflict", tone: "warning", text: {
+				ko: `${conflicts}: 같은 단축키를 여러 동작에 쓸 수 없어 단축키 동기화를 보류했습니다. 다른 키를 지정하세요.`, en: `${conflicts}: Duplicate shortcut: sync paused. Assign different keys to the conflicting actions.`,
+			} }] : []),
 			...ids.map((id) => ({ type: "checkbox", id: deviceNode(id), label: name(id), checked: devices[id]?.on === true })),
 			...(anyOn ? [
 				{ type: "text", id: "devices-groups", size: "small", tone: "neutral", text: { ko: "맞출 항목", en: "What to share" } },
 				...Object.keys(DEVICE_GROUPS).map((g) => ({ type: "checkbox", id: `devgroup-${g}`, label: DEVICE_LABEL[g], checked: !isIgnoredPath(rules, `device/${g}`) })),
 			] : []),
-			...ids.filter((id) => devices[id]?.before && reports.some((r) => r.deviceId === id && r.live)).map((id) => ({
+			...ids.filter(canRestore).map((id) => ({
 				type: "button", id: `restore-${deviceNode(id)}`, variant: "secondary",
 				label: { ko: `${name(id)}: 끄고 이전 설정 복원`, en: `${name(id)}: turn off and restore` },
 			})),
 		];
 	};
+	const restoring = new Set<string>();
 	/** The page's checkboxes and restore buttons. Returns whether the event was one of them. */
 	const onDeviceEvent = async (e: { type: string; id: string; value?: unknown }): Promise<boolean> => {
 		const find = (node: string) => [...reports.map((r) => r.deviceId), ...Object.keys(readDevices().devices)].find((id) => deviceNode(id) === node);
 		if (e.type === "change" && e.id.startsWith("dev-")) {
 			const id = find(e.id);
-			if (id) await setDevice(id, e.value === true);
+			if (id && typeof e.value === "boolean") {
+				if (restoring.has(id)) throw new Error("device restore in progress");
+				await setDevice(id, e.value);
+			}
 			return true;
 		}
 		if (e.type === "change" && e.id.startsWith("devgroup-")) {
 			// The rules stay the one place that says what syncs: a box is a line in the page's own rules file.
 			const path = `device/${e.id.slice(9)}`;
-			const lines = readClientRulesText().split("\n").filter((l) => ![path, `!${path}`].includes(l.trim()));
+			if (!deviceGroup(path) || typeof e.value !== "boolean") return true;
+			const lines = readClientRulesText(() => { throw new Error("cannot read syncignore.ui"); }).split("\n").filter((l) => ![path, `!${path}`].includes(l.trim()));
 			const text = (extra: string[]) => [...lines, ...extra].join("\n").trim();
-			const on = e.value === true;
-			await saveRulesContent(text([]), "client");
-			if (isIgnoredPath(activeRules(), path) === on) await saveRulesContent(text([on ? `!${path}` : path]), "client");
+			const rules = policy({ scope: "client", content: text([]) }).rules;
+			const extra = isIgnoredPath(rules, path) === e.value ? [e.value ? `!${path}` : path] : [];
+			await saveRulesContent(text(extra), "client");
 			await syncDevices();
 			return true;
 		}
 		if (e.type === "action" && e.id.startsWith("restore-dev-")) {
 			const id = find(e.id.slice(8));
-			if (id) await restoreDevice(id);
+			if (id) {
+				if (restoring.has(id)) throw new Error("device restore in progress");
+				restoring.add(id);
+				try { await restoreDevice(id); } finally { restoring.delete(id); showStatus(); }
+			}
 			return true;
 		}
 		return false;
@@ -3261,7 +3361,7 @@ export default (pi: any) => {
 			const group = deviceGroup(id);
 			if (group) {
 				const d = readDevices();
-				if (itemHash(d.shared[group]) !== itemHash(before[id])) continue;
+				if (d.unreadable || itemHash(d.shared[group]) !== itemHash(before[id])) continue;
 				d.shared[group] = value as Fields;
 				writeDevices(d);
 				void syncDevices();

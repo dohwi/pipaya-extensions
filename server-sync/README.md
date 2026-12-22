@@ -74,17 +74,27 @@ Extra keys can still be added in the settings form (`keys`, comma separated) to 
 ## Device settings
 
 The app keeps theme, language, shortcuts, sounds and input behavior on each device. On the extension's page, under
-**기기 설정 동기화**, turn on the devices that should share them. The first device supplies the values; the next ones take
-them. After that an edit on any of them reaches the others, field by field, and travels to the other server as
-`device/<group>`. If the same field changed in two places, the shared copy wins.
+**기기 설정 동기화**, turn on the devices that should share them. The first device fills missing values. **Turning a device back on
+replaces edits made while it was off with existing shared values.** On one server, edits merge field by field;
+the shared copy wins a conflict on the same field. If two devices assign the same shortcut to different actions,
+shortcut sync pauses on the conflicting device until you choose different keys. Other groups still sync.
 
-- Every device starts off. Zoom, terminal look and the new-chat connection are never shared.
-- **맞출 항목** turns a group on or off by writing its rule to `syncignore.ui`.
-- **끄고 이전 설정 복원** turns a device off and gives it back what it had when it was turned on (the app must be open there).
+Between servers, each `device/<group>` is one item. If both servers edit the same group before syncing, the
+primary wins the entire group, even if the edits were to different fields.
+
+- Syncing is opt-in per device ID (every device starts off). A new desktop or browser window may get a new device ID
+  and need to opt in again; native mobile retains its ID. Zoom, terminal look and the new-chat connection are never shared.
+- **맞출 항목** turns a group on or off by writing its rule to `syncignore.ui`. Each active field is backed up before it
+  first syncs and kept through toggles. Disabled groups stay local with their backups saved; re-enable a group before
+  restoring it.
+- **끄고 이전 설정 복원** turns syncing off for a device and restores its backed-up values (the app must be open on that
+  device), skipping disabled groups. Unconfirmed values are kept for a manual retry with the device open. Sync stays off.
 - The shared copy, the devices and their previous values are in `extension-data/server-sync/device-prefs.json`.
-- It reads `GET /device-prefs` and `GET /notifications/devices`, and sends changes with
-  `POST /device-prefs/:deviceId/changes`. An app without the `device_prefs_reported` event is checked every 30 seconds
-  and shows its usual notice when a change is applied. Needs `pi.api` (app 0.9.4+).
+- It reads `GET /device-prefs` and `GET /notifications/devices`. Applying or restoring changes requires `pi.api`
+  and a server supporting quiet `POST /device-prefs/:deviceId/changes`. The original 0.12.4 server lacks quiet POST:
+  it can list reports, but the extension cannot apply or restore changes and never falls back to a non-quiet request.
+  A compatible server waits up to 10 seconds for an acknowledgement; no response or a pending change defers normal sync.
+  Older servers without `device_prefs_reported` are polled every 30 seconds.
 
 ## What stays on one machine (0.21.0+)
 
