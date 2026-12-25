@@ -422,6 +422,38 @@ describe("connecting by address alone", () => {
 		}
 	});
 
+	test("offline endpoint edits clear permissions before registration; an upgrade or unchanged restart preserves them", () => {
+		const previous = { peerEnabled: true, peerRead: true, peerCreate: true };
+		const off = { peerEnabled: false, peerRead: false, peerCreate: false, peerManage: false };
+		for (const edit of [{ role: "primary" }, { remoteUrl: "https://new.invalid" }]) {
+			const data = ownData();
+			const settings: Record<string, unknown> = { role: edit.role ? "follower" : "primary", remoteUrl: "https://old.invalid", peerAuto: true, ...previous };
+			const restart = () => {
+				let registrations = 0;
+				const unload: (() => void)[] = [];
+				factory({
+					dataDir: data, home: data, log: () => {}, emit: () => {}, peerManage: true,
+					settings: { get: () => settings, set: (s: object) => Object.assign(settings, s), onChange: () => {} },
+					registerMethod: () => {}, localPeer: async () => "ok",
+					registerPeerNetwork: () => { registrations++; return () => {}; },
+					on: (event: string, fn: () => void) => { if (event === "extension_unload") unload.push(fn); },
+				});
+				for (const stop of unload) stop();
+				return registrations;
+			};
+			expect(restart()).toBe(edit.role ? 0 : 1);
+			expect(settings).toMatchObject(previous);
+			expect(settings.peerManage).not.toBe(true);
+			expect(readFileSync(join(data, "peer-endpoint"), "utf8").trim()).toMatch(/^[a-f0-9]{64}$/);
+			settings.peerManage = true;
+			expect(restart()).toBe(edit.role ? 0 : 1);
+			expect(settings).toMatchObject({ ...previous, peerManage: true });
+			Object.assign(settings, edit);
+			expect(restart()).toBe(0);
+			expect(settings).toMatchObject(off);
+		}
+	});
+
 	test("pairing, address and role changes reset all grants; pairing again changes even the primary source", async () => {
 		const data = ownData();
 		process.env.PIPAYA_DB = join(data, "sync.db");
@@ -595,6 +627,15 @@ describe("connecting by address alone", () => {
 		const h = boot(followerDb, followerDir, "follower-admin-token", { role: "follower", remoteUrl: "http://peer:1", remoteToken: "old-token" });
 		expect("remoteToken" in h.settings).toBe(false);
 		expect(h.token()).toBe("old-token");
+	});
+
+	test("migrating a legacy credential into a new pairing never carries peer grants", () => {
+		const h = boot(followerDb, followerDir, "follower-admin-token", {
+			role: "follower", remoteUrl: "https://peer.invalid", remoteToken: "hdt_fixture", paused: true,
+			peerEnabled: true, peerRead: true, peerCreate: true, peerManage: true,
+		});
+		expect("remoteToken" in h.settings).toBe(false);
+		expect(h.settings).toMatchObject({ peerEnabled: false, peerRead: false, peerCreate: false, peerManage: false });
 	});
 
 	test("a follower pulls only the groups it checked", async () => {

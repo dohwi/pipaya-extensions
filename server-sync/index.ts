@@ -5630,8 +5630,10 @@ export default (pi: any) => {
 		const token = String(s.remoteToken ?? "").trim();
 		const url = String(s.remoteUrl ?? "").trim().replace(/\/+$/, "");
 		// A peer file left from another address must not swallow it: the address in the settings is the one in use.
-		if (token && url && readPeer()?.url !== url) writePeer({ url, token, peerEpoch: randomBytes(16).toString("hex"), code: "" });
-		if ("remoteToken" in s) pi.settings.set(withoutToken(s));
+		if (token && url && readPeer()?.url !== url) {
+			writePeer({ url, token, peerEpoch: randomBytes(16).toString("hex"), code: "" });
+			pi.settings.set({ ...withoutToken(s), ...peerOff });
+		} else if ("remoteToken" in s) pi.settings.set(withoutToken(s));
 	};
 
 	// 0.3.0 stored a packed {u,t} blob here; it is not a pairing code, so drop it instead of failing on it.
@@ -5817,6 +5819,32 @@ export default (pi: any) => {
 		clearInterval(tick);
 		clearTimeout(bootTick);
 	});
+	// Bind permissions to the role and address even across reloads. Store only a digest locally:
+	// a pasted URL can itself contain credentials. An absent marker means a pre-upgrade install.
+	const endpointFile = join(dirname(peerFile()), "peer-endpoint");
+	const endpoint = () => codeDigest(JSON.stringify([role(), settings().remoteUrl ?? ""]));
+	let lastEndpoint: string | undefined;
+	let endpointWriteFailed = false;
+	try { lastEndpoint = readFileSync(endpointFile, "utf8").trim(); }
+	catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") lastEndpoint = ""; }
+	const checkEndpoint = () => {
+		const current = endpoint();
+		if (current === lastEndpoint) return;
+		const changed = lastEndpoint !== undefined;
+		lastEndpoint = current; // settings.set can re-enter this listener
+		if (changed) {
+			stopPeers?.();
+			if (Object.keys(peerOff).some(key => settings()[key] === true)) pi.settings.set({ ...settings(), ...peerOff });
+		}
+		try {
+			writeTextFile(endpointFile, current, 0o600);
+			endpointWriteFailed = false;
+		} catch {
+			endpointWriteFailed = true;
+			log("Peer network inactive: could not save endpoint consent");
+		}
+	};
+	checkEndpoint();
 	// Keep consent with the private pairing, never in a snapshot or in editable manifest fields.
 	// Re-pairing (even at the same URL) writes a fresh record without this grant.
 	const peerIdentity = (pair: Pick<Peer, "url" | "token">) => codeDigest(JSON.stringify([pair.url, pair.token]));
@@ -5898,7 +5926,7 @@ export default (pi: any) => {
 				throw new Error("Peer relay unavailable or request denied; delivery uncertain. Check pairing and permissions; do not retry blindly.");
 			},
 		});
-		peerStatus = () => ({ state: grantWriteFailed ? "grant-write-failed" : state, registered: !!release,
+		peerStatus = () => ({ state: grantWriteFailed || endpointWriteFailed ? "grant-write-failed" : state, registered: !!release,
 			...(release && role() === "primary" ? peers.activity() : {}) });
 		stopPeers = () => {
 			registration++;
@@ -5921,7 +5949,7 @@ export default (pi: any) => {
 		});
 		armPeers = () => {
 			stopPeers?.();
-			if (gone || grantWriteFailed || settings().peerEnabled !== true) return;
+			if (gone || grantWriteFailed || endpointWriteFailed || settings().peerEnabled !== true) return;
 			if (isPaused()) { state = "paused"; return; }
 			if (role() === "follower") {
 				try { checkPair(); } catch { return; }
@@ -5969,18 +5997,10 @@ export default (pi: any) => {
 		const s = settings();
 		return JSON.stringify([role(), s.paused, s.remoteUrl, s.peerEnabled, s.peerPrimary, s.peerAuto, s.peerAllowlist, s.peerRead, s.peerCreate, s.peerManage]);
 	};
-	const endpoint = () => JSON.stringify([role(), settings().remoteUrl ?? ""]);
-	let lastEndpoint = endpoint();
 	let lastPolicy = peerPolicy();
 	let optedIn = settings().peerEnabled === true;
 	pi.settings.onChange(() => {
-		// A form can change role/address without going through connect or redeeming a code.
-		const current = endpoint();
-		if (current !== lastEndpoint) {
-			lastEndpoint = current;
-			stopPeers?.();
-			if (Object.keys(peerOff).some(key => settings()[key] === true)) pi.settings.set({ ...settings(), ...peerOff });
-		}
+		checkEndpoint();
 		const enabled = settings().peerEnabled === true;
 		if (stopPeers && enabled !== optedIn) {
 			optedIn = enabled;
@@ -6456,7 +6476,10 @@ export function createPeerNetwork(io: {
 		const request = peerRequest(raw);
 		if (request.action === "manage") {
 			if (io.manage !== true) throw new PeerFailure("unsupported");
-			const caps = await io.remote({ op: "request", capabilities: true, request: { action: "servers", server: "", sender: request.sender } });
+			let caps: unknown;
+			try {
+				caps = await io.remote({ op: "request", capabilities: true, request: { action: "servers", server: "", sender: request.sender } });
+			} catch { throw new PeerFailure("unavailable"); } // no managed payload has been sent
 			enabled(epoch, role);
 			if (!plain(caps) || caps.manage !== true) throw new PeerFailure("unsupported");
 		}

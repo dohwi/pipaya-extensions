@@ -26,8 +26,9 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		mkdirSync(join(dir, "home"), { recursive: true });
 		mkdirSync(join(dir, "work"), { recursive: true });
 		for (const f of ["index.ts", "package.json"]) copyFileSync(join(import.meta.dir, f), join(data, "extensions", "server-sync", f));
-		// The interval is an internal setting, not an editable field in the public settings schema.
-		if (name === "follower") writeFileSync(join(data, "extensions/server-sync/settings.json"), JSON.stringify({ intervalSeconds: 15 }));
+		// Connecting schedules an automatic pull after just 3 s even with a 15 s interval.
+		// Start the regular interval only after the initial pull; the 3 s tick races the manual tests.
+		if (name === "follower") writeFileSync(join(data, "extensions/server-sync/settings.json"), JSON.stringify({ intervalSeconds: 15, paused: true }));
 		const port = freePort();
 		const proc = Bun.spawn(["bun", join(SERVER!, "src/index.ts")], {
 			cwd: SERVER!,
@@ -95,6 +96,7 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		const r = await api(F, "POST", "/server-extensions/server-sync/methods/connect", { url: P.url, code });
 		expect(r.status).toBe(200);
 		expect(r.json.result.lastError).toBeNull();
+		expect((await api(F, "PUT", "/extensions/server-sync/settings", { settings: { paused: false }, keys: ["paused"] })).status).toBe(200);
 		expect(r.json.result.applied.sort()).toEqual(["compaction", "default_model", "delegate_policy", "disabled_tools", "mcp_servers", "retention", "system_model"]);
 	});
 

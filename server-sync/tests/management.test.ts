@@ -177,6 +177,56 @@ describe("remote management", () => {
 		}
 		expect(probes).toHaveLength(0); expect(seen).toHaveLength(0);
 	});
+	test("probe transport failure is unavailable; a reset after a successful probe is not a transport error", async () => {
+		const calls: unknown[] = [];
+		let reset = false;
+		const caller = createPeerNetwork({ config: () => ({ role: "follower", peerEnabled: true }), manage: true,
+			devices: async () => [], local: async () => "unused", remote: async params => {
+				calls.push(params);
+				if (!reset) throw Error("private transport details");
+				caller.reset();
+				return { manage: true };
+			} });
+		expect(await outcome(caller.handle(close))).toMatchObject({ reason: "unavailable", message: expect.stringContaining("Not delivered") });
+		reset = true;
+		await expect(caller.handle(close)).rejects.toThrow(/disabled or changed/);
+		expect(calls).toEqual(Array(2).fill({ op: "request", capabilities: true, request: discover }));
+	});
+	test("a relay downgraded after the probe refuses the managed request without a plain retry", async () => {
+		const calls: unknown[] = [];
+		const caller = createPeerNetwork({ config: () => ({ role: "follower", peerEnabled: true }), manage: true,
+			devices: async () => [], local: async () => "unused", remote: async params => {
+				calls.push(params);
+				return calls.length === 1 ? { manage: true } : { failed: true, reason: "invalid" };
+			} });
+		const request = managed("send", { ...named, ...msg }, { mode: "steer" });
+		expect(await outcome(caller.handle(request))).toMatchObject({ reason: "invalid", message: expect.stringContaining("Not delivered") });
+		expect(calls).toEqual([{ op: "request", capabilities: true, request: discover }, { op: "request", failureCodes: true, request }]);
+	});
+	test("legacy relay ignoring busy gets one limited reply per excess job even across reset", async () => {
+		const releases: (() => void)[] = [];
+		const replies: unknown[] = [];
+		const polls: unknown[] = [];
+		const receiver = createPeerNetwork({ config: () => ({ role: "follower", peerEnabled: true }), devices: async () => [],
+			local: () => new Promise<string>(resolve => releases.push(() => resolve("private"))),
+			remote: async params => {
+				if ((params as { op: string }).op === "reply") return replies.push(params);
+				polls.push(params);
+				return { id: String(polls.length).repeat(32), request: plain[0] };
+			} });
+		const pending = [];
+		for (let i = 0; i < 4; i++) { pending.push(receiver.poll().catch(e => e.message)); await next(); }
+		for (const id of ["5", "6"]) {
+			await receiver.poll();
+			expect(polls.at(-1)).toEqual({ op: "poll", busy: true });
+			expect(releases).toHaveLength(4);
+			expect(replies.splice(0)).toEqual([{ op: "reply", id: id.repeat(32), failed: true, reason: "limited" }]);
+			receiver.reset();
+		}
+		for (const finish of releases) finish();
+		expect((await Promise.all(pending)).every(s => s.includes("changed"))).toBe(true);
+		expect(replies).toHaveLength(0);
+	});
 	test("old cores keep plain traffic and reject management", async () => {
 		for (const capabilities of [{ hub: false, b: true }, { hub: true, b: false }]) {
 			const { run, seen } = await fixture(undefined, capabilities);
