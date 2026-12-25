@@ -26,8 +26,9 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		mkdirSync(join(dir, "home"), { recursive: true });
 		mkdirSync(join(dir, "work"), { recursive: true });
 		for (const f of ["index.ts", "package.json"]) copyFileSync(join(import.meta.dir, f), join(data, "extensions", "server-sync", f));
-		// The interval is an internal setting, not an editable field in the public settings schema.
-		if (name === "follower") writeFileSync(join(data, "extensions/server-sync/settings.json"), JSON.stringify({ intervalSeconds: 15 }));
+		// Connecting schedules an automatic pull after just 3 s even with a 15 s interval.
+		// Start the regular interval only after the initial pull; the 3 s tick races the manual tests.
+		if (name === "follower") writeFileSync(join(data, "extensions/server-sync/settings.json"), JSON.stringify({ intervalSeconds: 15, paused: true }));
 		const port = freePort();
 		const proc = Bun.spawn(["bun", join(SERVER!, "src/index.ts")], {
 			cwd: SERVER!,
@@ -95,6 +96,7 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		const r = await api(F, "POST", "/server-extensions/server-sync/methods/connect", { url: P.url, code });
 		expect(r.status).toBe(200);
 		expect(r.json.result.lastError).toBeNull();
+		expect((await api(F, "PUT", "/extensions/server-sync/settings", { settings: { paused: false }, keys: ["paused"] })).status).toBe(200);
 		expect(r.json.result.applied.sort()).toEqual(["compaction", "default_model", "delegate_policy", "disabled_tools", "mcp_servers", "retention", "system_model"]);
 	});
 
@@ -348,11 +350,13 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		await sync();
 		await waitForState(F, "polled");
 		expect(await primary.peer({ action: "servers" })).toBe(alias);
-		// Exercise both the primary's direct dispatcher and a polled follower with real core errors.
+		// v0.12.7 predates tagged rejections. An untagged not-found error MUST stay uncertain;
+		// decide from the checkout's API, never from the response being tested.
+		const tagged = /export type PeerRejection\b/.test(readFileSync(join(SERVER!, "src/extensions/types.ts"), "utf8"));
 		for (const [sender, server] of [[follower, "primary"], [primary, "laptop"]] as const) {
 			const failure = await sender.peer({ action: "send", server, to: "no-such-session", message: "missing target" });
-			expect(failure).toContain("Not delivered. Peer session not found");
-			expect(failure).not.toMatch(/sessions:|delivery uncertain/);
+			expect(failure).toContain(tagged ? "Not delivered. Peer session not found" : "delivery uncertain");
+			expect(failure).not.toMatch(tagged ? /sessions:|delivery uncertain/ : /sessions:|no-such-session|Not delivered/);
 		}
 		await primary.peer({ action: "send", to: `${alias}/${follower.name}`, message: "hello across servers" });
 		const received = JSON.stringify(await follower.messages());

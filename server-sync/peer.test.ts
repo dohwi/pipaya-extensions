@@ -2,7 +2,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import factory, { pairingLink } from "./index.ts";
@@ -386,6 +386,296 @@ describe("connecting by address alone", () => {
 		} finally { for (const stop of unload) stop(); }
 	});
 
+	test("management requires the host capability and fresh destination permission after upgrade", async () => {
+		for (const peerManage of [undefined, true]) {
+			const data = ownData();
+			const settings: Record<string, unknown> = { role: "primary", peerEnabled: true, peerRead: true, peerCreate: true, peerAllowlist: "laptop=one" };
+			let change!: () => void;
+			let relay!: (...args: unknown[]) => Promise<unknown>;
+			let registrations = 0;
+			const received: unknown[] = [];
+			const unload: (() => void)[] = [];
+			factory({
+				dataDir: data, home: data, log: () => {}, emit: () => {}, peerManage,
+				settings: { get: () => settings, set: (next: object) => Object.assign(settings, next), onChange: (fn: () => void) => { change = fn; } },
+				api: { request: async () => ({ status: 200, body: { tokens: [{ id: "one" }] } }) },
+				registerMethod: (name: string, fn: typeof relay) => { if (name === "peerRelay") relay = fn; },
+				registerPeerNetwork: () => { registrations++; return () => {}; },
+				localPeer: async (...args: unknown[]) => { received.push(args); return "ok"; },
+				on: (event: string, fn: () => void) => { if (event === "extension_unload") unload.push(fn); },
+			});
+			const call = (params: object) => relay(params, null, { role: "device", device: "one" });
+			const base = { sender: "dev", server: "primary", senderId: "id", hops: 2 };
+			const close = () => call({ op: "request", failureCodes: true, request: { action: "manage", op: "close", ...base, name: "work" } });
+			try {
+				await call({ op: "poll" });
+				expect(await close()).toEqual({ failed: true, reason: peerManage ? "forbidden" : "unsupported" });
+				const request = { action: "create", ...base, message: "test" };
+				expect(await call({ op: "request", request })).toBe("ok");
+				expect(received).toEqual([[{ ...request, server: "laptop" }, { id: "one" }]]);
+				settings.peerManage = true; change();
+				expect(registrations).toBe(2);
+				await call({ op: "poll" });
+				expect(await close()).toEqual(peerManage ? "ok" : { failed: true, reason: "unsupported" });
+				expect(received).toHaveLength(peerManage ? 2 : 1);
+			} finally { for (const stop of unload) stop(); }
+		}
+	});
+
+	test("offline endpoint edits clear permissions before registration; an upgrade or unchanged restart preserves them", () => {
+		const previous = { peerEnabled: true, peerRead: true, peerCreate: true };
+		const off = { peerEnabled: false, peerRead: false, peerCreate: false, peerManage: false };
+		for (const edit of [{ role: "primary" }, { remoteUrl: "https://new.invalid" }]) {
+			const data = ownData();
+			const settings: Record<string, unknown> = { role: edit.role ? "follower" : "primary", remoteUrl: "https://old.invalid", peerAuto: true, ...previous };
+			const restart = () => {
+				let registrations = 0;
+				const unload: (() => void)[] = [];
+				factory({
+					dataDir: data, home: data, log: () => {}, emit: () => {}, peerManage: true,
+					settings: { get: () => settings, set: (s: object) => Object.assign(settings, s), onChange: () => {} },
+					registerMethod: () => {}, localPeer: async () => "ok",
+					registerPeerNetwork: () => { registrations++; return () => {}; },
+					on: (event: string, fn: () => void) => { if (event === "extension_unload") unload.push(fn); },
+				});
+				for (const stop of unload) stop();
+				return registrations;
+			};
+			expect(restart()).toBe(edit.role ? 0 : 1);
+			expect(settings).toMatchObject(previous);
+			expect(settings.peerManage).not.toBe(true);
+			expect(readFileSync(join(data, "peer-endpoint"), "utf8").trim()).toMatch(/^[a-f0-9]{64}$/);
+			settings.peerManage = true;
+			expect(restart()).toBe(edit.role ? 0 : 1);
+			expect(settings).toMatchObject({ ...previous, peerManage: true });
+			Object.assign(settings, edit);
+			expect(restart()).toBe(0);
+			expect(settings).toMatchObject(off);
+		}
+	});
+
+	const permissions = { peerEnabled: true, peerRead: true, peerCreate: true, peerManage: true };
+	const revoked = { peerEnabled: false, peerRead: false, peerCreate: false, peerManage: false };
+	function endpointFixture(data: string, initial: Record<string, unknown> = {}, fail = "") {
+		const settings: Record<string, unknown> = { role: "primary", peerAuto: true, ...permissions, ...initial };
+		const unload: (() => void)[] = [];
+		let change!: () => void;
+		let status!: () => { peer: { state: string; registered: boolean } };
+		let connect!: (...args: unknown[]) => Promise<unknown>;
+		let click!: (event: object) => Promise<void>;
+		let sync!: () => Promise<unknown>;
+		const io = { fail, resets: 0, registrations: 0 };
+		factory({
+			dataDir: data, home: data, log: () => {}, emit: () => {}, peerManage: true,
+			settings: { get: () => settings, onChange: (fn: () => void) => { change = fn; }, set: (next: object) => {
+				if ("peerEnabled" in next && !next.peerEnabled) {
+					io.resets++;
+					if (io.fail === "ignore") return settings; // stale timestamp, no event or exception
+					if (io.fail === "before") throw Error("settings unavailable");
+					Object.assign(settings, next);
+					change?.(); // some hosts notify synchronously, even before a failed persist
+					if (io.fail === "after") throw Error("settings not saved");
+				} else Object.assign(settings, next);
+			} },
+			registerMethod: (name: string, fn: typeof status & typeof connect) => {
+				if (name === "status") status = fn;
+				if (name === "connect") connect = fn;
+				if (name === "sync") sync = fn;
+			},
+			ui: { setPanel: () => {}, onEvent: (fn: typeof click) => { click = fn; } },
+			registerPeerNetwork: () => { io.registrations++; return () => {}; }, localPeer: async () => "ok",
+			on: (event: string, fn: () => void) => { if (event === "extension_unload") unload.push(fn); },
+		});
+		return { io, settings, connect, click, sync, state: () => status().peer, update: (fields = {}) => { Object.assign(settings, fields); change(); },
+			stop: () => { for (const fn of unload) fn(); } };
+	}
+
+	test("unreadable endpoint revokes grants; failed marker writes recover without another reset", () => {
+		const data = ownData();
+		const marker = join(data, "peer-endpoint");
+		mkdirSync(marker); // EISDIR on read and failed atomic rename, not an absent upgrade marker
+		const h = endpointFixture(data);
+		try {
+			expect(h.settings).toMatchObject(revoked);
+			expect(h.state()).toMatchObject({ state: "grant-write-failed", registered: false });
+			h.update(permissions);
+			expect(h.io.registrations).toBe(0);
+			expect(h.state()).toMatchObject({ state: "grant-write-failed", registered: false });
+			renameSync(marker, join(data, "blocked-marker"));
+			h.update(); // same policy and endpoint; recovery alone must rearm the bridge
+			expect(h.io.resets).toBe(1);
+			expect(h.settings).toMatchObject(permissions);
+			expect(h.state()).toMatchObject({ state: "listening", registered: true });
+			expect(readFileSync(marker, "utf8").trim()).toMatch(/^[a-f0-9]{64}$/);
+		} finally { h.stop(); }
+	});
+
+	test("failed permission reset stays disconnected until a successful write, including reentrant notifications", () => {
+		const data = ownData();
+		const marker = () => readFileSync(join(data, "peer-endpoint"), "utf8");
+		const h = endpointFixture(data);
+		try {
+			const initial = marker();
+			expect(h.state().registered).toBe(true);
+			h.io.fail = "before";
+			h.update({ remoteUrl: "https://new.invalid" });
+			expect(h.state()).toMatchObject({ state: "grant-write-failed", registered: false });
+			expect(h.settings).toMatchObject(permissions);
+			h.update({ peerPrimary: "hub" });
+			expect(h.io.resets).toBe(2);
+			expect(h.io.registrations).toBe(1);
+			h.io.fail = "after";
+			h.update();
+			expect(h.io.resets).toBe(3);
+			expect(h.state()).toMatchObject({ state: "grant-write-failed", registered: false });
+			expect(marker()).toBe(initial);
+			h.io.fail = "";
+			h.update();
+			expect(h.io.resets).toBe(4);
+			expect(marker()).not.toBe(initial);
+			expect(h.settings).toMatchObject(revoked);
+			expect(h.state()).toMatchObject({ state: "off", registered: false });
+			h.update({ peerEnabled: true });
+			expect(h.io.registrations).toBe(2);
+			expect(h.state()).toMatchObject({ state: "listening", registered: true });
+			expect(h.settings.peerManage).toBe(false);
+		} finally { h.stop(); }
+	});
+
+	test("silently ignored permission resets never advance the endpoint, even with only a subordinate grant", () => {
+		for (const key of Object.keys(permissions)) {
+			const data = ownData();
+			const h = endpointFixture(data, { ...revoked, [key]: true });
+			const marker = () => readFileSync(join(data, "peer-endpoint"), "utf8");
+			try {
+				const initial = marker();
+				h.io.fail = "ignore";
+				h.update({ remoteUrl: "https://new.invalid" });
+				h.update({ peerEnabled: true });
+				expect(h.state()).toMatchObject({ state: "grant-write-failed", registered: false });
+				expect(marker()).toBe(initial);
+				h.io.fail = "";
+				h.update();
+				expect(h.settings).toMatchObject(revoked);
+				expect(marker()).not.toBe(initial);
+				expect(h.state()).toMatchObject({ state: "off", registered: false });
+			} finally { h.stop(); }
+		}
+	});
+
+	test("follower recovers from an ignored endpoint reset, revokes its grant and requires fresh consent", () => {
+		const data = ownData();
+		const url = `http://127.0.0.1:${server!.port}`;
+		const path = join(data, "peer.json");
+		const pair = { url, token: "hdt_fixture" };
+		const digest = createHash("sha256").update(JSON.stringify([url, pair.token])).digest("hex");
+		writeFileSync(path, JSON.stringify({ ...pair, peerGrant: digest }));
+		const grant = () => JSON.parse(readFileSync(path, "utf8")).peerGrant;
+		const h = endpointFixture(data, { role: "follower", remoteUrl: url });
+		try {
+			expect(h.state().registered).toBe(true);
+			h.io.fail = "ignore";
+			h.update({ remoteUrl: `${url}/` }); // same normalized pairing, different endpoint setting
+			h.update();
+			expect(h.state()).toMatchObject({ state: "grant-write-failed", registered: false });
+			expect(h.io.registrations).toBe(1);
+			h.io.fail = "";
+			h.update();
+			expect(h.settings).toMatchObject(revoked);
+			expect(grant()).toBeUndefined();
+			expect(h.state().registered).toBe(false);
+			h.update({ peerEnabled: true });
+			expect(h.settings.peerManage).toBe(false);
+			expect(grant()).toBe(digest);
+			expect(h.state().registered).toBe(true);
+		} finally { h.stop(); }
+	});
+
+	test("ignored permission writes block pairing changes and legacy migration before credentials change", async () => {
+		const url = `http://127.0.0.1:${server!.port}`;
+		for (const action of ["connect", "code", "disconnect", "migration"]) {
+			const data = ownData();
+			const path = join(data, "peer.json");
+			const legacy = action === "migration";
+			const original = JSON.stringify({ url: legacy ? "https://old.invalid" : url, token: "hdt_fixture" });
+			writeFileSync(path, original);
+			const h = endpointFixture(data, { role: "follower", remoteUrl: url, paused: true,
+				...(legacy ? { remoteToken: "hdt_new" } : {}) }, "ignore");
+			try {
+				if (action === "connect") await expect(h.connect({ url, token: "hdt_new" }, null, { role: "admin" })).rejects.toThrow(/reset peer permissions/);
+				if (action === "disconnect") await expect(h.click({ type: "action", id: "disconnect" })).rejects.toThrow(/reset peer permissions/);
+				if (action === "code") {
+					h.update({ shareCode: "the-code" });
+					for (let i = 0; i < 100 && !h.io.resets; i++) await Bun.sleep(5);
+				}
+				expect(h.state()).toMatchObject({ state: "grant-write-failed", registered: false });
+				expect(readFileSync(path, "utf8") === original).toBe(true);
+				if (legacy) {
+					h.update({ remoteUrl: "http://127.0.0.1:9" });
+					await expect(h.sync()).rejects.toThrow("set the peer server URL and its admin token first");
+				}
+				h.io.fail = "";
+				h.update({ shareCode: "" });
+				expect(h.settings).toMatchObject(revoked);
+				expect(h.io.registrations).toBe(0);
+			} finally { h.stop(); }
+			if (legacy) {
+				const restarted = endpointFixture(data, h.settings);
+				try {
+					expect(readFileSync(path, "utf8") === original).toBe(true);
+					await expect(restarted.sync()).rejects.toThrow("set the peer server URL and its admin token first");
+				} finally { restarted.stop(); }
+			}
+		}
+	});
+
+	test("pairing, address and role changes reset all grants; pairing again changes even the primary source", async () => {
+		const data = ownData();
+		process.env.PIPAYA_DB = join(data, "sync.db");
+		process.env.PIPAYA_DATA_DIR = data;
+		seed(process.env.PIPAYA_DB, {});
+		const on = { peerEnabled: true, peerManage: true, peerRead: true, peerCreate: true };
+		const off = { peerEnabled: false, peerManage: false, peerRead: false, peerCreate: false };
+		const settings: Record<string, unknown> = { role: "primary", peerAuto: true, syncExtensions: false, ...on };
+		const sources: string[] = [];
+		let replies = 0;
+		const remote = Bun.serve({ port: 0, async fetch(req) {
+			if (req.url.endsWith("/snapshot")) return Response.json({ result: { keys: [], settings: {} } });
+			const { op } = await req.json() as { op: string };
+			if (op === "reply") replies++;
+			return Response.json({ result: op === "poll" ? { id: "a".repeat(32), source: { id: "primary" },
+				request: { action: "manage", op: "get", name: "work", sender: "dev", server: "hub", senderId: "id", hops: 0 } } : {} });
+		} });
+		const url = `http://127.0.0.1:${remote.port}`;
+		let connect!: (...args: unknown[]) => Promise<unknown>;
+		let change!: () => void;
+		const unload: (() => void)[] = [];
+		try {
+			factory({
+				dataDir: data, home: data, log: () => {}, emit: () => {}, peerManage: true,
+				settings: { get: () => settings, set: (next: object) => { Object.assign(settings, next); change?.(); }, onChange: (fn: () => void) => { change = fn; } },
+				registerMethod: (name: string, fn: typeof connect) => { if (name === "connect") connect = fn; },
+				registerPeerNetwork: () => () => {}, localPeer: async (_: unknown, source: { id: string }) => { sources.push(source.id); return "ok"; },
+				on: (event: string, fn: () => void) => { if (event === "extension_unload") unload.push(fn); },
+			});
+			for (let i = 1; i <= 2; i++) {
+				await connect({ url, token: "hdt_fixture" }, null, { role: "admin" });
+				expect(settings).toMatchObject(off);
+				Object.assign(settings, on); change();
+				for (let n = 0; n < 100 && replies < i; n++) await Bun.sleep(5);
+				expect(sources[i - 1]).toMatch(/^[a-f0-9]{64}:primary$/);
+			}
+			expect(sources[0]).not.toBe(sources[1]);
+			settings.remoteUrl = "https://other.invalid"; change();
+			expect(settings).toMatchObject(off);
+			Object.assign(settings, on, { role: "primary" }); change();
+			expect(settings).toMatchObject(off);
+		} finally {
+			for (const stop of unload) stop();
+			remote.stop(true);
+		}
+	});
+
 	test("a follower takes the peer's token and pulls its settings", async () => {
 		seed(followerDb, {});
 		// The primary's code packs its address and token; the follower unpacks it without calling the peer.
@@ -512,6 +802,15 @@ describe("connecting by address alone", () => {
 		const h = boot(followerDb, followerDir, "follower-admin-token", { role: "follower", remoteUrl: "http://peer:1", remoteToken: "old-token" });
 		expect("remoteToken" in h.settings).toBe(false);
 		expect(h.token()).toBe("old-token");
+	});
+
+	test("migrating a legacy credential into a new pairing never carries peer grants", () => {
+		const h = boot(followerDb, followerDir, "follower-admin-token", {
+			role: "follower", remoteUrl: "https://peer.invalid", remoteToken: "hdt_fixture", paused: true,
+			peerEnabled: true, peerRead: true, peerCreate: true, peerManage: true,
+		});
+		expect("remoteToken" in h.settings).toBe(false);
+		expect(h.settings).toMatchObject({ peerEnabled: false, peerRead: false, peerCreate: false, peerManage: false });
 	});
 
 	test("a follower pulls only the groups it checked", async () => {
