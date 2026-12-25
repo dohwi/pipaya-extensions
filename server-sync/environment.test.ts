@@ -1,6 +1,6 @@
 // The environment parts beyond settings rows: skill files, helper roles, AGENTS.md, client extensions, providers and
 // installed server extensions. Two homes and two data folders, a stand-in for each server's own routes.
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -832,6 +832,9 @@ describe("what belongs to one PC", () => {
 });
 
 describe("automatic pre-change backups and restore", () => {
+	// Each case boots both sides anew. Old followers otherwise start their first automatic
+	// pull after 3 s and overwrite the shared DB during rotation or preview on slower runs.
+	beforeEach(() => { while (unloads.length) unloads.pop()!(); });
 	const row = (file: string, key: string) => {
 		const r = rows(file, `SELECT data FROM settings WHERE key = '${key}'`)[0];
 		return r ? JSON.parse(r.data as string) : undefined;

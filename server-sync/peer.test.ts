@@ -386,6 +386,89 @@ describe("connecting by address alone", () => {
 		} finally { for (const stop of unload) stop(); }
 	});
 
+	test("management requires the host capability and fresh destination permission after upgrade", async () => {
+		for (const peerManage of [undefined, true]) {
+			const data = ownData();
+			const settings: Record<string, unknown> = { role: "primary", peerEnabled: true, peerRead: true, peerCreate: true, peerAllowlist: "laptop=one" };
+			let change!: () => void;
+			let relay!: (...args: unknown[]) => Promise<unknown>;
+			let registrations = 0;
+			const received: unknown[] = [];
+			const unload: (() => void)[] = [];
+			factory({
+				dataDir: data, home: data, log: () => {}, emit: () => {}, peerManage,
+				settings: { get: () => settings, set: (next: object) => Object.assign(settings, next), onChange: (fn: () => void) => { change = fn; } },
+				api: { request: async () => ({ status: 200, body: { tokens: [{ id: "one" }] } }) },
+				registerMethod: (name: string, fn: typeof relay) => { if (name === "peerRelay") relay = fn; },
+				registerPeerNetwork: () => { registrations++; return () => {}; },
+				localPeer: async (...args: unknown[]) => { received.push(args); return "ok"; },
+				on: (event: string, fn: () => void) => { if (event === "extension_unload") unload.push(fn); },
+			});
+			const call = (params: object) => relay(params, null, { role: "device", device: "one" });
+			const base = { sender: "dev", server: "primary", senderId: "id", hops: 2 };
+			const close = () => call({ op: "request", failureCodes: true, request: { action: "manage", op: "close", ...base, name: "work" } });
+			try {
+				await call({ op: "poll" });
+				expect(await close()).toEqual({ failed: true, reason: peerManage ? "forbidden" : "unsupported" });
+				const request = { action: "create", ...base, message: "test" };
+				expect(await call({ op: "request", request })).toBe("ok");
+				expect(received).toEqual([[{ ...request, server: "laptop" }, { id: "one" }]]);
+				settings.peerManage = true; change();
+				expect(registrations).toBe(2);
+				await call({ op: "poll" });
+				expect(await close()).toEqual(peerManage ? "ok" : { failed: true, reason: "unsupported" });
+				expect(received).toHaveLength(peerManage ? 2 : 1);
+			} finally { for (const stop of unload) stop(); }
+		}
+	});
+
+	test("pairing, address and role changes reset all grants; pairing again changes even the primary source", async () => {
+		const data = ownData();
+		process.env.PIPAYA_DB = join(data, "sync.db");
+		process.env.PIPAYA_DATA_DIR = data;
+		seed(process.env.PIPAYA_DB, {});
+		const on = { peerEnabled: true, peerManage: true, peerRead: true, peerCreate: true };
+		const off = { peerEnabled: false, peerManage: false, peerRead: false, peerCreate: false };
+		const settings: Record<string, unknown> = { role: "primary", peerAuto: true, syncExtensions: false, ...on };
+		const sources: string[] = [];
+		let replies = 0;
+		const remote = Bun.serve({ port: 0, async fetch(req) {
+			if (req.url.endsWith("/snapshot")) return Response.json({ result: { keys: [], settings: {} } });
+			const { op } = await req.json() as { op: string };
+			if (op === "reply") replies++;
+			return Response.json({ result: op === "poll" ? { id: "a".repeat(32), source: { id: "primary" },
+				request: { action: "manage", op: "get", name: "work", sender: "dev", server: "hub", senderId: "id", hops: 0 } } : {} });
+		} });
+		const url = `http://127.0.0.1:${remote.port}`;
+		let connect!: (...args: unknown[]) => Promise<unknown>;
+		let change!: () => void;
+		const unload: (() => void)[] = [];
+		try {
+			factory({
+				dataDir: data, home: data, log: () => {}, emit: () => {}, peerManage: true,
+				settings: { get: () => settings, set: (next: object) => { Object.assign(settings, next); change?.(); }, onChange: (fn: () => void) => { change = fn; } },
+				registerMethod: (name: string, fn: typeof connect) => { if (name === "connect") connect = fn; },
+				registerPeerNetwork: () => () => {}, localPeer: async (_: unknown, source: { id: string }) => { sources.push(source.id); return "ok"; },
+				on: (event: string, fn: () => void) => { if (event === "extension_unload") unload.push(fn); },
+			});
+			for (let i = 1; i <= 2; i++) {
+				await connect({ url, token: "hdt_fixture" }, null, { role: "admin" });
+				expect(settings).toMatchObject(off);
+				Object.assign(settings, on); change();
+				for (let n = 0; n < 100 && replies < i; n++) await Bun.sleep(5);
+				expect(sources[i - 1]).toMatch(/^[a-f0-9]{64}:primary$/);
+			}
+			expect(sources[0]).not.toBe(sources[1]);
+			settings.remoteUrl = "https://other.invalid"; change();
+			expect(settings).toMatchObject(off);
+			Object.assign(settings, on, { role: "primary" }); change();
+			expect(settings).toMatchObject(off);
+		} finally {
+			for (const stop of unload) stop();
+			remote.stop(true);
+		}
+	});
+
 	test("a follower takes the peer's token and pulls its settings", async () => {
 		seed(followerDb, {});
 		// The primary's code packs its address and token; the follower unpacks it without calling the peer.

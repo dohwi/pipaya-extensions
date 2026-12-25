@@ -348,11 +348,13 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		await sync();
 		await waitForState(F, "polled");
 		expect(await primary.peer({ action: "servers" })).toBe(alias);
-		// Exercise both the primary's direct dispatcher and a polled follower with real core errors.
+		// v0.12.7 predates tagged rejections. An untagged not-found error MUST stay uncertain;
+		// decide from the checkout's API, never from the response being tested.
+		const tagged = /export type PeerRejection\b/.test(readFileSync(join(SERVER!, "src/extensions/types.ts"), "utf8"));
 		for (const [sender, server] of [[follower, "primary"], [primary, "laptop"]] as const) {
 			const failure = await sender.peer({ action: "send", server, to: "no-such-session", message: "missing target" });
-			expect(failure).toContain("Not delivered. Peer session not found");
-			expect(failure).not.toMatch(/sessions:|delivery uncertain/);
+			expect(failure).toContain(tagged ? "Not delivered. Peer session not found" : "delivery uncertain");
+			expect(failure).not.toMatch(tagged ? /sessions:|delivery uncertain/ : /sessions:|no-such-session|Not delivered/);
 		}
 		await primary.peer({ action: "send", to: `${alias}/${follower.name}`, message: "hello across servers" });
 		const received = JSON.stringify(await follower.messages());
