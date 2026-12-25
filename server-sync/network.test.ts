@@ -7,13 +7,13 @@ const discover: Request = { sender: "dev", action: "servers", server: "" };
 const send: Request = { sender: "dev", action: "send", server: "맥북", name: "build", message: "hello" };
 const denied = (p: Promise<string>) => p.then(() => false, () => true);
 const next = () => Bun.sleep(1);
-function fixture() {
+function fixture(dispatch?: Options["local"]) {
 	const cfg: ReturnType<Options["config"]> = {
 		role: "primary", peerPrimary: "hub", peerEnabled: true, peerAllowlist: "desktop=one,맥북=two",
 	};
 	const devices = ["one", "two", "three"];
 	const received: Request[] = [];
-	const local = async (r: Request) => { received.push(r); return "done"; };
+	const local = dispatch ?? (async (r: Request) => { received.push(r); return "done"; });
 	const primary = createPeerNetwork({ config: () => cfg, local, devices: async () => devices, remote: async () => { throw Error(); } });
 	const follower = (deviceId: string) => {
 		const config: ReturnType<Options["config"]> = { role: "follower", peerEnabled: true };
@@ -87,6 +87,70 @@ describe("paired peer network", () => {
 		expect(await primary.handle(discover)).not.toContain("맥북");
 		await expect(primary.handle(send)).rejects.toThrow();
 	});
+	test("only tagged pre-delivery failures cross either hop, never the exception or unknown codes", async () => {
+		for (const [action, peerRejection, expected] of [
+			["send", "missing", /Not delivered.*session not found/], ["read", "missing", /Not delivered.*session not found/],
+			["send", "invalid", /Not delivered.*Invalid peer request/], ["create", "limited", /Not delivered.*limit/],
+			["send", undefined, /delivery uncertain/], ["send", "__proto__", /delivery uncertain/],
+		] as const) {
+			const { cfg, primary, a, b } = fixture(async () => { throw Object.assign(new Error("private /path, sessions: @hidden"), { peerRejection }); });
+			cfg.peerRead = cfg.peerCreate = b.config.peerRead = b.config.peerCreate = true;
+			await a.poll(); await b.poll();
+			for (const [sender, server] of [[a, "hub"], [primary, "맥북"], [a, "맥북"]] as const) {
+				const result = sender.handle({ ...send, action, server }).catch(e => e.message);
+				if (server !== "hub") { await next(); await b.poll(); }
+				expect(await result).toMatch(expected);
+				expect(await result).not.toMatch(/private|path|hidden/);
+			}
+		}
+	});
+	test("legacy, unknown and out-of-context failures remain uncertain; no old caller gets an object", async () => {
+		const { a, b, primary } = fixture();
+		await a.poll(); await b.poll();
+		const request = { ...send, server: "unknown" };
+		await expect(primary.relay({ op: "request", request }, { deviceId: "one" })).rejects.toThrow("unavailable");
+		for (const extra of [{}, { reason: "constructor" }, { reason: "forbidden" }, { reason: "self" }, { reason: { message: "missing" } }]) {
+			const result = a.handle(send).catch(e => e.message);
+			await next();
+			const job = await primary.relay({ op: "poll" }, { deviceId: "two" }) as { id: string };
+			await primary.relay({ op: "reply", id: job.id, failed: true, ...extra }, { deviceId: "two" });
+			expect(await result).toContain("delivery uncertain");
+		}
+	});
+	test("pre-delivery denial, length boundary and concurrent lists", async () => {
+		const { a, b, received } = fixture();
+		await a.poll(); await b.poll();
+		for (const action of ["read", "create"] as const) {
+			const denied = a.handle({ ...send, action }).catch(e => e.message);
+			await next(); await b.poll();
+			expect(await denied).toMatch(/Not delivered.*not allowed/);
+		}
+		const message = '한글🚀"<b>\t'.padEnd(8000, "x");
+		await expect(a.handle({ ...send, message: message + "!" })).rejects.toThrow(/Not delivered.*Invalid/);
+		const pending = [a.handle({ ...send, message }), ...Array.from({ length: 3 }, () => a.handle({ ...send, action: "list" }))];
+		await next(); for (const _ of pending) await b.poll();
+		expect(await Promise.all(pending)).toEqual(Array(4).fill("done"));
+		expect(received[0]?.message).toBe(message);
+		expect(received).toHaveLength(4);
+	});
+	test("a missing, malformed or oversized relay result cannot imply non-delivery", async () => {
+		for (const value of [undefined, { failed: true, reason: "toString" }, { failed: false }, "x".repeat(32_001)]) {
+			const follower = createPeerNetwork({
+				config: () => ({ role: "follower", peerEnabled: true }), devices: async () => [],
+				local: async () => "unused", remote: async () => value,
+			});
+			await expect(follower.handle(send)).rejects.toThrow("delivery uncertain");
+		}
+	});
+	test("an unanswered poll times out without replay or a false rejection", async () => {
+		const { a, b, primary } = fixture();
+		await a.poll(); await b.poll();
+		const result = a.handle(send).catch(e => e.message);
+		await next();
+		expect(await primary.relay({ op: "poll" }, { deviceId: "two" })).toHaveProperty("id");
+		expect(await result).toContain("delivery uncertain");
+		expect(await primary.relay({ op: "poll" }, { deviceId: "two" })).toEqual({});
+	}, 16000);
 	test("only the intended recipient can answer once; polling never replays", async () => {
 		const { a, b, primary } = fixture();
 		await a.poll();
@@ -101,6 +165,17 @@ describe("paired peer network", () => {
 		expect(replies.filter(r => r.status === "fulfilled")).toHaveLength(1);
 		expect(await result).toBe("ok");
 		await expect(primary.relay(reply, { deviceId: "two" })).rejects.toThrow();
+	});
+	test("a revoked requester does not learn a late rejection reason", async () => {
+		const { a, b, devices, primary } = fixture();
+		await a.poll(); await b.poll();
+		const result = a.handle(send).catch(e => e.message);
+		await next();
+		const job = await primary.relay({ op: "poll" }, { deviceId: "two" }) as { id: string };
+		devices.shift();
+		await primary.relay({ op: "reply", id: job.id, failed: true, reason: "missing" }, { deviceId: "two" });
+		expect(await result).toContain("revoked");
+		expect(await result).not.toMatch(/Not delivered|session not found/);
 	});
 	test("revocation or reset while checking a reply prevents its acceptance", async () => {
 		for (const reset of [false, true]) {
@@ -163,6 +238,98 @@ function automatic() {
 }
 
 describe("automatic peer discovery", () => {
+	test("short aliases use the sanitized label, not the reported id; primary and follower reject self", async () => {
+		const { primary, a, b, received } = automatic();
+		primary.synced("one", { ...from, name: "Server Sync · DeskTop (Windows)" });
+		primary.synced("two", from);
+		await a.poll(); await b.poll();
+		const [desktop, hub] = (await primary.handle(discover)).split("\n");
+		for (const [sender, server] of [[primary, "HUB"], [a, desktop!], [a, "desktop"], [b, hub!]] as const) {
+			await expect(sender.handle({ ...send, server })).rejects.toThrow(/own peer server.*Omit server/);
+		}
+		expect(await b.handle({ ...send, server: "HUB" })).toBe("done");
+		for (const server of ["DESKTOP", desktop!.toUpperCase()]) {
+			const result = b.handle({ ...send, server });
+			await next(); await a.poll(); expect(await result).toBe("done");
+		}
+		expect(received.map(r => r.server)).toEqual([hub, hub, hub]);
+	});
+	test("duplicates stay ambiguous while offline or expired, without revealing which names exist", async () => {
+		const { a, b, primary, devices } = automatic();
+		const target = { ...send, server: "pc" };
+		const error = () => primary.handle(target).catch(e => e.message);
+		const unknown = await error();
+		expect(unknown).toMatch(/unavailable.*servers.*full alias/);
+		try {
+			primary.synced("one", { ...from, name: "pc" }); await a.poll();
+			const first = await primary.handle(discover);
+			primary.synced("two", { ...from, name: "PC", interval: 300 }); await b.poll();
+			expect(await error()).toBe(unknown);
+			const self = await b.handle(target).catch(e => e.message);
+			expect(self).toContain("Omit server");
+			for (const ms of [11_000, 181_000]) {
+				setSystemTime(Date.now() + ms); await b.poll();
+				expect(await primary.handle(discover)).not.toContain(first);
+				expect(await error()).toBe(unknown);
+				await expect(b.handle(target)).rejects.toThrow(self);
+			}
+			devices.shift(); // no longer authorized; cannot claim the short address
+			await expect(b.handle(target)).rejects.toThrow(self);
+			const result = primary.handle(target);
+			await next(); await b.poll(); expect(await result).toBe("done");
+			devices.shift(); expect(await error()).toBe(unknown);
+		} finally { setSystemTime(); }
+	});
+	test("a new alias after expiry releases the old label, not before", async () => {
+		const { a, b, primary } = automatic();
+		const pc = { ...send, server: "pc" };
+		const renamed = { ...from, name: "new-pc" };
+		try {
+			primary.synced("one", { ...from, name: "pc" }); await a.poll();
+			primary.synced("two", { ...from, name: "pc", interval: 300 }); await b.poll();
+			primary.synced("one", renamed);
+			await expect(primary.handle(pc)).rejects.toThrow("full alias");
+			setSystemTime(Date.now() + 181_000); await b.poll();
+			await expect(primary.handle(pc)).rejects.toThrow("full alias");
+			primary.synced("one", renamed); await a.poll();
+			for (const [server, receiver] of [["pc", b], ["new-pc", a]] as const) {
+				const result = primary.handle({ ...send, server });
+				await next(); await receiver.poll(); expect(await result).toBe("done");
+			}
+		} finally { setSystemTime(); }
+	});
+	test("a label cannot capture an exact generated address, even after expiry; manual aliases are exact only", async () => {
+		const { a, b, primary } = automatic();
+		try {
+			primary.synced("one", { ...from, name: "pc" }); await a.poll();
+			const server = await primary.handle(discover);
+			primary.synced("two", { ...from, name: server, interval: 300 }); await b.poll();
+			const direct = primary.handle({ ...send, server });
+			await next(); expect(await primary.relay({ op: "poll" }, { deviceId: "two" })).toEqual({});
+			await a.poll(); expect(await direct).toBe("done");
+			setSystemTime(Date.now() + 181_000); await b.poll();
+			await expect(primary.handle({ ...send, server })).rejects.toThrow("full alias");
+			const manual = fixture(); manual.cfg.peerAllowlist = `${server}=one`;
+			await manual.a.poll();
+			await expect(manual.primary.handle({ ...send, server: "pc" })).rejects.toThrow("full alias");
+		} finally { setSystemTime(); }
+	});
+	test("name history overflow disables only short lookup until reset", async () => {
+		const { a, primary } = automatic();
+		try {
+			for (let i = 0; i < 64; i++) expect(primary.synced(`id${i}`, from)).toBe(true);
+			setSystemTime(Date.now() + 181_000);
+			const desktop = { ...from, name: "desktop" };
+			primary.synced("one", desktop); await a.poll();
+			await expect(a.handle({ ...send, server: "desktop" })).rejects.toThrow("Omit server");
+			await expect(primary.handle({ ...send, server: "desktop" })).rejects.toThrow("full alias");
+			const direct = primary.handle({ ...send, server: await primary.handle(discover) });
+			await next(); await a.poll(); expect(await direct).toBe("done");
+			primary.reset(); primary.synced("one", desktop); await a.poll();
+			const short = primary.handle({ ...send, server: "desktop" });
+			await next(); await a.poll(); expect(await short).toBe("done");
+		} finally { setSystemTime(); }
+	});
 	test("same reported identity and primary name cannot redirect either follower", async () => {
 		const { a, b, c, primary, received } = automatic();
 		await a.poll(); // before sync: retry, not a permanent denial or a valid heartbeat

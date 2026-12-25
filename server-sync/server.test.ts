@@ -348,6 +348,12 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		await sync();
 		await waitForState(F, "polled");
 		expect(await primary.peer({ action: "servers" })).toBe(alias);
+		// Exercise both the primary's direct dispatcher and a polled follower with real core errors.
+		for (const [sender, server] of [[follower, "primary"], [primary, "laptop"]] as const) {
+			const failure = await sender.peer({ action: "send", server, to: "no-such-session", message: "missing target" });
+			expect(failure).toContain("Not delivered. Peer session not found");
+			expect(failure).not.toMatch(/sessions:|delivery uncertain/);
+		}
 		await primary.peer({ action: "send", to: `${alias}/${follower.name}`, message: "hello across servers" });
 		const received = JSON.stringify(await follower.messages());
 		expect(received).toContain(`[from @primary/${primary.name}, another session via peer network;`);
