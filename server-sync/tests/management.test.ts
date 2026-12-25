@@ -177,7 +177,7 @@ describe("remote management", () => {
 		}
 		expect(probes).toHaveLength(0); expect(seen).toHaveLength(0);
 	});
-	test("probe transport failure is unavailable; a reset after a successful probe is not a transport error", async () => {
+	test("probe transport failure and reset after a successful probe both precede managed delivery", async () => {
 		const calls: unknown[] = [];
 		let reset = false;
 		const caller = createPeerNetwork({ config: () => ({ role: "follower", peerEnabled: true }), manage: true,
@@ -189,7 +189,7 @@ describe("remote management", () => {
 			} });
 		expect(await outcome(caller.handle(close))).toMatchObject({ reason: "unavailable", message: expect.stringContaining("Not delivered") });
 		reset = true;
-		await expect(caller.handle(close)).rejects.toThrow(/disabled or changed/);
+		expect(await outcome(caller.handle(close))).toMatchObject({ reason: "unavailable", message: expect.stringContaining("Not delivered") });
 		expect(calls).toEqual(Array(2).fill({ op: "request", capabilities: true, request: discover }));
 	});
 	test("a relay downgraded after the probe refuses the managed request without a plain retry", async () => {

@@ -2,7 +2,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import factory, { pairingLink } from "./index.ts";
@@ -452,6 +452,85 @@ describe("connecting by address alone", () => {
 			expect(restart()).toBe(0);
 			expect(settings).toMatchObject(off);
 		}
+	});
+
+	const permissions = { peerEnabled: true, peerRead: true, peerCreate: true, peerManage: true };
+	const revoked = { peerEnabled: false, peerRead: false, peerCreate: false, peerManage: false };
+	function endpointFixture(data: string) {
+		const settings: Record<string, unknown> = { role: "primary", peerAuto: true, ...permissions };
+		const unload: (() => void)[] = [];
+		let change!: () => void;
+		let status!: () => { peer: { state: string; registered: boolean } };
+		const io = { fail: "", resets: 0, registrations: 0 };
+		factory({
+			dataDir: data, home: data, log: () => {}, emit: () => {}, peerManage: true,
+			settings: { get: () => settings, onChange: (fn: () => void) => { change = fn; }, set: (next: object) => {
+				if ("peerEnabled" in next && !next.peerEnabled) {
+					io.resets++;
+					if (io.fail === "before") throw Error("settings unavailable");
+					Object.assign(settings, next);
+					change?.(); // some hosts notify synchronously, even before a failed persist
+					if (io.fail === "after") throw Error("settings not saved");
+				} else Object.assign(settings, next);
+			} },
+			registerMethod: (name: string, fn: typeof status) => { if (name === "status") status = fn; },
+			registerPeerNetwork: () => { io.registrations++; return () => {}; }, localPeer: async () => "ok",
+			on: (event: string, fn: () => void) => { if (event === "extension_unload") unload.push(fn); },
+		});
+		return { io, settings, state: () => status().peer, update: (fields = {}) => { Object.assign(settings, fields); change(); },
+			stop: () => { for (const fn of unload) fn(); } };
+	}
+
+	test("unreadable endpoint revokes grants; failed marker writes recover without another reset", () => {
+		const data = ownData();
+		const marker = join(data, "peer-endpoint");
+		mkdirSync(marker); // EISDIR on read and failed atomic rename, not an absent upgrade marker
+		const h = endpointFixture(data);
+		try {
+			expect(h.settings).toMatchObject(revoked);
+			expect(h.state()).toMatchObject({ state: "grant-write-failed", registered: false });
+			h.update(permissions);
+			expect(h.io.registrations).toBe(0);
+			expect(h.state()).toMatchObject({ state: "grant-write-failed", registered: false });
+			renameSync(marker, join(data, "blocked-marker"));
+			h.update(); // same policy and endpoint; recovery alone must rearm the bridge
+			expect(h.io.resets).toBe(1);
+			expect(h.settings).toMatchObject(permissions);
+			expect(h.state()).toMatchObject({ state: "listening", registered: true });
+			expect(readFileSync(marker, "utf8").trim()).toMatch(/^[a-f0-9]{64}$/);
+		} finally { h.stop(); }
+	});
+
+	test("failed permission reset stays disconnected until a successful write, including reentrant notifications", () => {
+		const data = ownData();
+		const marker = () => readFileSync(join(data, "peer-endpoint"), "utf8");
+		const h = endpointFixture(data);
+		try {
+			const initial = marker();
+			expect(h.state().registered).toBe(true);
+			h.io.fail = "before";
+			h.update({ remoteUrl: "https://new.invalid" });
+			expect(h.state()).toMatchObject({ state: "grant-write-failed", registered: false });
+			expect(h.settings).toMatchObject(permissions);
+			h.update({ peerPrimary: "hub" });
+			expect(h.io.resets).toBe(2);
+			expect(h.io.registrations).toBe(1);
+			h.io.fail = "after";
+			h.update();
+			expect(h.io.resets).toBe(3);
+			expect(h.state()).toMatchObject({ state: "grant-write-failed", registered: false });
+			expect(marker()).toBe(initial);
+			h.io.fail = "";
+			h.update();
+			expect(h.io.resets).toBe(4);
+			expect(marker()).not.toBe(initial);
+			expect(h.settings).toMatchObject(revoked);
+			expect(h.state()).toMatchObject({ state: "off", registered: false });
+			h.update({ peerEnabled: true });
+			expect(h.io.registrations).toBe(2);
+			expect(h.state()).toMatchObject({ state: "listening", registered: true });
+			expect(h.settings.peerManage).toBe(false);
+		} finally { h.stop(); }
 	});
 
 	test("pairing, address and role changes reset all grants; pairing again changes even the primary source", async () => {

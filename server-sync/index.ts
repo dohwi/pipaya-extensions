@@ -5825,17 +5825,30 @@ export default (pi: any) => {
 	const endpoint = () => codeDigest(JSON.stringify([role(), settings().remoteUrl ?? ""]));
 	let lastEndpoint: string | undefined;
 	let endpointWriteFailed = false;
+	let resetPending = false;
+	let resetting = false;
+	const endpointBlocked = () => resetPending || endpointWriteFailed;
 	try { lastEndpoint = readFileSync(endpointFile, "utf8").trim(); }
 	catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") lastEndpoint = ""; }
 	const checkEndpoint = () => {
 		const current = endpoint();
-		if (current === lastEndpoint) return;
-		const changed = lastEndpoint !== undefined;
-		lastEndpoint = current; // settings.set can re-enter this listener
-		if (changed) {
+		if (current === lastEndpoint && !endpointBlocked()) return;
+		if (resetPending || (lastEndpoint !== undefined && current !== lastEndpoint)) {
 			stopPeers?.();
-			if (Object.keys(peerOff).some(key => settings()[key] === true)) pi.settings.set({ ...settings(), ...peerOff });
+			// Retry even if the previous set changed the in-memory settings before throwing.
+			if (resetPending || Object.keys(peerOff).some(key => settings()[key] === true)) {
+				resetPending = resetting = true;
+				try {
+					pi.settings.set({ ...settings(), ...peerOff });
+					resetPending = false;
+				} catch {
+					log("Peer network inactive: could not reset permissions");
+					return;
+				} finally { resetting = false; }
+			}
 		}
+		// A marker-only retry must not revoke consent again.
+		lastEndpoint = current;
 		try {
 			writeTextFile(endpointFile, current, 0o600);
 			endpointWriteFailed = false;
@@ -5926,7 +5939,7 @@ export default (pi: any) => {
 				throw new Error("Peer relay unavailable or request denied; delivery uncertain. Check pairing and permissions; do not retry blindly.");
 			},
 		});
-		peerStatus = () => ({ state: grantWriteFailed || endpointWriteFailed ? "grant-write-failed" : state, registered: !!release,
+		peerStatus = () => ({ state: grantWriteFailed || endpointBlocked() ? "grant-write-failed" : state, registered: !!release,
 			...(release && role() === "primary" ? peers.activity() : {}) });
 		stopPeers = () => {
 			registration++;
@@ -5949,7 +5962,7 @@ export default (pi: any) => {
 		});
 		armPeers = () => {
 			stopPeers?.();
-			if (gone || grantWriteFailed || endpointWriteFailed || settings().peerEnabled !== true) return;
+			if (gone || grantWriteFailed || endpointBlocked() || settings().peerEnabled !== true) return;
 			if (isPaused()) { state = "paused"; return; }
 			if (role() === "follower") {
 				try { checkPair(); } catch { return; }
@@ -5995,14 +6008,15 @@ export default (pi: any) => {
 	}
 	const peerPolicy = () => {
 		const s = settings();
-		return JSON.stringify([role(), s.paused, s.remoteUrl, s.peerEnabled, s.peerPrimary, s.peerAuto, s.peerAllowlist, s.peerRead, s.peerCreate, s.peerManage]);
+		return JSON.stringify([endpointBlocked(), role(), s.paused, s.remoteUrl, s.peerEnabled, s.peerPrimary, s.peerAuto, s.peerAllowlist, s.peerRead, s.peerCreate, s.peerManage]);
 	};
 	let lastPolicy = peerPolicy();
 	let optedIn = settings().peerEnabled === true;
 	pi.settings.onChange(() => {
+		if (resetting) return; // the outer listener processes the completed settings write
 		checkEndpoint();
 		const enabled = settings().peerEnabled === true;
-		if (stopPeers && enabled !== optedIn) {
+		if (stopPeers && !resetPending && enabled !== optedIn) {
 			optedIn = enabled;
 			grantWriteFailed = false;
 			const pair = readPeer();
@@ -6480,6 +6494,7 @@ export function createPeerNetwork(io: {
 			try {
 				caps = await io.remote({ op: "request", capabilities: true, request: { action: "servers", server: "", sender: request.sender } });
 			} catch { throw new PeerFailure("unavailable"); } // no managed payload has been sent
+			if (epoch !== generation) throw new PeerFailure("unavailable");
 			enabled(epoch, role);
 			if (!plain(caps) || caps.manage !== true) throw new PeerFailure("unsupported");
 		}
