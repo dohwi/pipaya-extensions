@@ -1362,6 +1362,23 @@ export default (pi: any) => {
 		}
 	};
 	let stopPeers: (() => void) | undefined;
+	let resetPending = false;
+	let resetting = false;
+	const hasPeerPermissions = (s: Record<string, unknown>) => Object.keys(peerOff).some(key => s[key] === true);
+	// A clock rollback can make settings.set silently discard a write. Verify the stored value
+	// before advancing the endpoint marker or replacing even a same-address pairing.
+	const resetPermissions = () => {
+		stopPeers?.();
+		if (!resetPending && !hasPeerPermissions(settings())) return true;
+		resetPending = resetting = true;
+		try {
+			pi.settings.set({ ...settings(), ...peerOff });
+			resetPending = hasPeerPermissions(settings());
+		} catch { /* retry on the next settings event, even if the host mutated memory first */ }
+		finally { resetting = false; }
+		if (resetPending) log("Peer network inactive: could not reset permissions");
+		return !resetPending;
+	};
 	const writePeer = (peer: Peer | null) => {
 		stopPeers?.();
 		const file = peerFile();
@@ -1533,13 +1550,15 @@ export default (pi: any) => {
 	/** The address typed in the form wins; empty, the one the pasted link carried. */
 	const peerUrl = (): string => String(settings().remoteUrl ?? "").trim().replace(/\/+$/, "") || readPeer()?.url || "";
 
+	// Never fall back to a startup credential after migration, even if its removal was ignored.
+	const legacyTokenAtStartup = !!String(settings().remoteToken ?? "").trim();
 	const cfg = (): { url: string; token: string; interval: number } => {
 		const s = settings();
 		const interval = Number(s.intervalSeconds ?? 60);
 		const url = peerUrl();
 		const peer = readPeer();
 		// A token belongs to the server that issued it: after the address changes it is not sent anywhere else.
-		const token = peer && peer.url === url ? peer.token : String(s.remoteToken ?? "").trim();
+		const token = peer && peer.url === url ? peer.token : legacyTokenAtStartup ? "" : String(s.remoteToken ?? "").trim();
 		return { url, token, interval: Math.max(15, Number.isFinite(interval) && interval > 0 ? Math.floor(interval) : 60) };
 	};
 
@@ -3674,6 +3693,7 @@ export default (pi: any) => {
 		const given = String(input.code ?? "").trim();
 		const token = typed || (given ? await redeemPeerCode(url, given) : "");
 		if (!token) throw new Error("a peer address and its code are required");
+		if (!resetPermissions()) throw new Error("Could not reset peer permissions");
 		writePeer({ url, token, peerEpoch: randomBytes(16).toString("hex"), code: given && !typed ? codeDigest(given) : "" });
 		pi.settings.set({ ...withoutToken(settings()), ...peerOff, role: "follower", remoteUrl: url });
 		const applied = await pull();
@@ -5572,6 +5592,7 @@ export default (pi: any) => {
 			const token = await redeemPeerCode(url, pasted);
 			rejected = null;
 			lastError = null;
+			if (!resetPermissions()) throw new Error("Could not reset peer permissions");
 			writePeer({ url, token, peerEpoch: randomBytes(16).toString("hex"), code: codeDigest(pasted) });
 			pi.settings.set({ ...withoutToken(settings()), ...peerOff, remoteUrl: url, shareCode: "" });
 			arm();
@@ -5629,11 +5650,20 @@ export default (pi: any) => {
 		const s = settings();
 		const token = String(s.remoteToken ?? "").trim();
 		const url = String(s.remoteUrl ?? "").trim().replace(/\/+$/, "");
-		// A peer file left from another address must not swallow it: the address in the settings is the one in use.
-		if (token && url && readPeer()?.url !== url) {
+		// A stale write can leave the legacy credential in settings across restarts. Remember
+		// its original address only in that case, never migrating it to an edited address.
+		const marker = join(dirname(peerFile()), "legacy-endpoint");
+		const address = codeDigest(url);
+		const interrupted = existsSync(marker);
+		const remember = () => {
+			if (!interrupted && token && settings().remoteToken) writeTextFile(marker, address, 0o600);
+		};
+		if (token && url && readPeer()?.url !== url && (!interrupted || readText(marker)?.trim() === address)) {
+			if (!resetPermissions()) return remember();
 			writePeer({ url, token, peerEpoch: randomBytes(16).toString("hex"), code: "" });
 			pi.settings.set({ ...withoutToken(s), ...peerOff });
 		} else if ("remoteToken" in s) pi.settings.set(withoutToken(s));
+		remember();
 	};
 
 	// 0.3.0 stored a packed {u,t} blob here; it is not a pairing code, so drop it instead of failing on it.
@@ -5706,6 +5736,7 @@ export default (pi: any) => {
 				try { await pull(); } catch { /* shown on the page */ } finally { pulling = busy = false; arm(); showStatus(); }
 			} else if (e.id === "disconnect") {
 				// Forget the token and the address; the primary can revoke the token in its Devices tab.
+				if (!resetPermissions()) throw new Error("Could not reset peer permissions");
 				writePeer(null);
 				writeBase(null);
 				lastSyncAt = null;
@@ -5825,28 +5856,13 @@ export default (pi: any) => {
 	const endpoint = () => codeDigest(JSON.stringify([role(), settings().remoteUrl ?? ""]));
 	let lastEndpoint: string | undefined;
 	let endpointWriteFailed = false;
-	let resetPending = false;
-	let resetting = false;
 	const endpointBlocked = () => resetPending || endpointWriteFailed;
 	try { lastEndpoint = readFileSync(endpointFile, "utf8").trim(); }
 	catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") lastEndpoint = ""; }
 	const checkEndpoint = () => {
 		const current = endpoint();
 		if (current === lastEndpoint && !endpointBlocked()) return;
-		if (resetPending || (lastEndpoint !== undefined && current !== lastEndpoint)) {
-			stopPeers?.();
-			// Retry even if the previous set changed the in-memory settings before throwing.
-			if (resetPending || Object.keys(peerOff).some(key => settings()[key] === true)) {
-				resetPending = resetting = true;
-				try {
-					pi.settings.set({ ...settings(), ...peerOff });
-					resetPending = false;
-				} catch {
-					log("Peer network inactive: could not reset permissions");
-					return;
-				} finally { resetting = false; }
-			}
-		}
+		if ((resetPending || (lastEndpoint !== undefined && current !== lastEndpoint)) && !resetPermissions()) return;
 		// A marker-only retry must not revoke consent again.
 		lastEndpoint = current;
 		try {

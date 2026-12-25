@@ -456,28 +456,37 @@ describe("connecting by address alone", () => {
 
 	const permissions = { peerEnabled: true, peerRead: true, peerCreate: true, peerManage: true };
 	const revoked = { peerEnabled: false, peerRead: false, peerCreate: false, peerManage: false };
-	function endpointFixture(data: string) {
-		const settings: Record<string, unknown> = { role: "primary", peerAuto: true, ...permissions };
+	function endpointFixture(data: string, initial: Record<string, unknown> = {}, fail = "") {
+		const settings: Record<string, unknown> = { role: "primary", peerAuto: true, ...permissions, ...initial };
 		const unload: (() => void)[] = [];
 		let change!: () => void;
 		let status!: () => { peer: { state: string; registered: boolean } };
-		const io = { fail: "", resets: 0, registrations: 0 };
+		let connect!: (...args: unknown[]) => Promise<unknown>;
+		let click!: (event: object) => Promise<void>;
+		let sync!: () => Promise<unknown>;
+		const io = { fail, resets: 0, registrations: 0 };
 		factory({
 			dataDir: data, home: data, log: () => {}, emit: () => {}, peerManage: true,
 			settings: { get: () => settings, onChange: (fn: () => void) => { change = fn; }, set: (next: object) => {
 				if ("peerEnabled" in next && !next.peerEnabled) {
 					io.resets++;
+					if (io.fail === "ignore") return settings; // stale timestamp, no event or exception
 					if (io.fail === "before") throw Error("settings unavailable");
 					Object.assign(settings, next);
 					change?.(); // some hosts notify synchronously, even before a failed persist
 					if (io.fail === "after") throw Error("settings not saved");
 				} else Object.assign(settings, next);
 			} },
-			registerMethod: (name: string, fn: typeof status) => { if (name === "status") status = fn; },
+			registerMethod: (name: string, fn: typeof status & typeof connect) => {
+				if (name === "status") status = fn;
+				if (name === "connect") connect = fn;
+				if (name === "sync") sync = fn;
+			},
+			ui: { setPanel: () => {}, onEvent: (fn: typeof click) => { click = fn; } },
 			registerPeerNetwork: () => { io.registrations++; return () => {}; }, localPeer: async () => "ok",
 			on: (event: string, fn: () => void) => { if (event === "extension_unload") unload.push(fn); },
 		});
-		return { io, settings, state: () => status().peer, update: (fields = {}) => { Object.assign(settings, fields); change(); },
+		return { io, settings, connect, click, sync, state: () => status().peer, update: (fields = {}) => { Object.assign(settings, fields); change(); },
 			stop: () => { for (const fn of unload) fn(); } };
 	}
 
@@ -531,6 +540,93 @@ describe("connecting by address alone", () => {
 			expect(h.state()).toMatchObject({ state: "listening", registered: true });
 			expect(h.settings.peerManage).toBe(false);
 		} finally { h.stop(); }
+	});
+
+	test("silently ignored permission resets never advance the endpoint, even with only a subordinate grant", () => {
+		for (const key of Object.keys(permissions)) {
+			const data = ownData();
+			const h = endpointFixture(data, { ...revoked, [key]: true });
+			const marker = () => readFileSync(join(data, "peer-endpoint"), "utf8");
+			try {
+				const initial = marker();
+				h.io.fail = "ignore";
+				h.update({ remoteUrl: "https://new.invalid" });
+				h.update({ peerEnabled: true });
+				expect(h.state()).toMatchObject({ state: "grant-write-failed", registered: false });
+				expect(marker()).toBe(initial);
+				h.io.fail = "";
+				h.update();
+				expect(h.settings).toMatchObject(revoked);
+				expect(marker()).not.toBe(initial);
+				expect(h.state()).toMatchObject({ state: "off", registered: false });
+			} finally { h.stop(); }
+		}
+	});
+
+	test("follower recovers from an ignored endpoint reset, revokes its grant and requires fresh consent", () => {
+		const data = ownData();
+		const url = `http://127.0.0.1:${server!.port}`;
+		const path = join(data, "peer.json");
+		const pair = { url, token: "hdt_fixture" };
+		const digest = createHash("sha256").update(JSON.stringify([url, pair.token])).digest("hex");
+		writeFileSync(path, JSON.stringify({ ...pair, peerGrant: digest }));
+		const grant = () => JSON.parse(readFileSync(path, "utf8")).peerGrant;
+		const h = endpointFixture(data, { role: "follower", remoteUrl: url });
+		try {
+			expect(h.state().registered).toBe(true);
+			h.io.fail = "ignore";
+			h.update({ remoteUrl: `${url}/` }); // same normalized pairing, different endpoint setting
+			h.update();
+			expect(h.state()).toMatchObject({ state: "grant-write-failed", registered: false });
+			expect(h.io.registrations).toBe(1);
+			h.io.fail = "";
+			h.update();
+			expect(h.settings).toMatchObject(revoked);
+			expect(grant()).toBeUndefined();
+			expect(h.state().registered).toBe(false);
+			h.update({ peerEnabled: true });
+			expect(h.settings.peerManage).toBe(false);
+			expect(grant()).toBe(digest);
+			expect(h.state().registered).toBe(true);
+		} finally { h.stop(); }
+	});
+
+	test("ignored permission writes block pairing changes and legacy migration before credentials change", async () => {
+		const url = `http://127.0.0.1:${server!.port}`;
+		for (const action of ["connect", "code", "disconnect", "migration"]) {
+			const data = ownData();
+			const path = join(data, "peer.json");
+			const legacy = action === "migration";
+			const original = JSON.stringify({ url: legacy ? "https://old.invalid" : url, token: "hdt_fixture" });
+			writeFileSync(path, original);
+			const h = endpointFixture(data, { role: "follower", remoteUrl: url, paused: true,
+				...(legacy ? { remoteToken: "hdt_new" } : {}) }, "ignore");
+			try {
+				if (action === "connect") await expect(h.connect({ url, token: "hdt_new" }, null, { role: "admin" })).rejects.toThrow(/reset peer permissions/);
+				if (action === "disconnect") await expect(h.click({ type: "action", id: "disconnect" })).rejects.toThrow(/reset peer permissions/);
+				if (action === "code") {
+					h.update({ shareCode: "the-code" });
+					for (let i = 0; i < 100 && !h.io.resets; i++) await Bun.sleep(5);
+				}
+				expect(h.state()).toMatchObject({ state: "grant-write-failed", registered: false });
+				expect(readFileSync(path, "utf8") === original).toBe(true);
+				if (legacy) {
+					h.update({ remoteUrl: "http://127.0.0.1:9" });
+					await expect(h.sync()).rejects.toThrow("set the peer server URL and its admin token first");
+				}
+				h.io.fail = "";
+				h.update({ shareCode: "" });
+				expect(h.settings).toMatchObject(revoked);
+				expect(h.io.registrations).toBe(0);
+			} finally { h.stop(); }
+			if (legacy) {
+				const restarted = endpointFixture(data, h.settings);
+				try {
+					expect(readFileSync(path, "utf8") === original).toBe(true);
+					await expect(restarted.sync()).rejects.toThrow("set the peer server URL and its admin token first");
+				} finally { restarted.stop(); }
+			}
+		}
 	});
 
 	test("pairing, address and role changes reset all grants; pairing again changes even the primary source", async () => {
