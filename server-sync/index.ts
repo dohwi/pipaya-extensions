@@ -6094,6 +6094,9 @@ function peerRequest(raw: unknown): PeerRequest {
 	throw new PeerFailure("invalid");
 }
 
+// Automatic aliases always end in a hyphen and the authenticated device suffix.
+const peerLabel = (alias: string) => alias.slice(0, alias.lastIndexOf("-")).toLowerCase();
+
 function peerDirectory(cfg: PeerConfig) {
 	const primary = cfg.peerPrimary || "primary";
 	if (!peerName(primary)) throw new Error("Invalid primary alias");
@@ -6122,8 +6125,8 @@ export function createPeerNetwork(io: {
 }) {
 	const online = new Map<string, number>();
 	const pulls = new Map<string, { alias: string; until: number }>();
-	// Retain offline name claims past pull expiry. Never silently reassign a known
-	// short address. Bound history; on overflow require full aliases until reset.
+	// Retain each device's last label past pull expiry, until a new alias replaces it.
+	// On history overflow require full aliases until reset.
 	const labels = new Map<string, string>();
 	let fullOnly = false;
 	const pending = new Map<string, {
@@ -6183,7 +6186,7 @@ export function createPeerNetwork(io: {
 		const key = alias.toLowerCase();
 		if (key === dir.primary.toLowerCase() || (dir.ids.has(key) && dir.ids.get(key) !== id)) return false;
 		if (!labels.has(id) && labels.size >= 64) fullOnly = true;
-		if (!fullOnly) labels.set(id, key.slice(0, key.lastIndexOf("-")));
+		if (!fullOnly) labels.set(id, peerLabel(alias));
 		pulls.set(id, { alias, until: Date.now() + Math.min(600, Math.max(180, from.interval * 3)) * 1000 });
 		return true;
 	}
@@ -6224,7 +6227,10 @@ export function createPeerNetwork(io: {
 		let to = ids.get(target);
 		// A generated address stays reserved even after its owner leaves. Manual
 		// aliases are exact only. Do not disclose hidden/offline matches in errors.
-		if (!to && auto && !fullOnly && !/-[a-f0-9]{12}$/.test(target)) {
+		if (!to && auto && !/-[a-f0-9]{12}$/.test(target)) {
+			// Self must not reveal a hidden namesake or whether label history is full.
+			if (from !== null && peerLabel(source) === target) throw new PeerFailure("self");
+			if (fullOnly) throw new PeerFailure("unavailable");
 			const matches = [...labels].filter(([id, label]) => devices.includes(id) && label === target);
 			if (matches.length === 1) to = matches[0]![0];
 		}

@@ -166,6 +166,17 @@ describe("paired peer network", () => {
 		expect(await result).toBe("ok");
 		await expect(primary.relay(reply, { deviceId: "two" })).rejects.toThrow();
 	});
+	test("a revoked requester does not learn a late rejection reason", async () => {
+		const { a, b, devices, primary } = fixture();
+		await a.poll(); await b.poll();
+		const result = a.handle(send).catch(e => e.message);
+		await next();
+		const job = await primary.relay({ op: "poll" }, { deviceId: "two" }) as { id: string };
+		devices.shift();
+		await primary.relay({ op: "reply", id: job.id, failed: true, reason: "missing" }, { deviceId: "two" });
+		expect(await result).toContain("revoked");
+		expect(await result).not.toMatch(/Not delivered|session not found/);
+	});
 	test("revocation or reset while checking a reply prevents its acceptance", async () => {
 		for (const reset of [false, true]) {
 			const { a, b, devices, primary } = fixture();
@@ -254,16 +265,37 @@ describe("automatic peer discovery", () => {
 			const first = await primary.handle(discover);
 			primary.synced("two", { ...from, name: "PC", interval: 300 }); await b.poll();
 			expect(await error()).toBe(unknown);
-			await expect(b.handle(target)).rejects.toThrow(unknown);
+			const self = await b.handle(target).catch(e => e.message);
+			expect(self).toContain("Omit server");
 			for (const ms of [11_000, 181_000]) {
 				setSystemTime(Date.now() + ms); await b.poll();
 				expect(await primary.handle(discover)).not.toContain(first);
 				expect(await error()).toBe(unknown);
+				await expect(b.handle(target)).rejects.toThrow(self);
 			}
 			devices.shift(); // no longer authorized; cannot claim the short address
+			await expect(b.handle(target)).rejects.toThrow(self);
 			const result = primary.handle(target);
 			await next(); await b.poll(); expect(await result).toBe("done");
 			devices.shift(); expect(await error()).toBe(unknown);
+		} finally { setSystemTime(); }
+	});
+	test("a new alias after expiry releases the old label, not before", async () => {
+		const { a, b, primary } = automatic();
+		const pc = { ...send, server: "pc" };
+		const renamed = { ...from, name: "new-pc" };
+		try {
+			primary.synced("one", { ...from, name: "pc" }); await a.poll();
+			primary.synced("two", { ...from, name: "pc", interval: 300 }); await b.poll();
+			primary.synced("one", renamed);
+			await expect(primary.handle(pc)).rejects.toThrow("full alias");
+			setSystemTime(Date.now() + 181_000); await b.poll();
+			await expect(primary.handle(pc)).rejects.toThrow("full alias");
+			primary.synced("one", renamed); await a.poll();
+			for (const [server, receiver] of [["pc", b], ["new-pc", a]] as const) {
+				const result = primary.handle({ ...send, server });
+				await next(); await receiver.poll(); expect(await result).toBe("done");
+			}
 		} finally { setSystemTime(); }
 	});
 	test("a label cannot capture an exact generated address, even after expiry; manual aliases are exact only", async () => {
@@ -289,6 +321,7 @@ describe("automatic peer discovery", () => {
 			setSystemTime(Date.now() + 181_000);
 			const desktop = { ...from, name: "desktop" };
 			primary.synced("one", desktop); await a.poll();
+			await expect(a.handle({ ...send, server: "desktop" })).rejects.toThrow("Omit server");
 			await expect(primary.handle({ ...send, server: "desktop" })).rejects.toThrow("full alias");
 			const direct = primary.handle({ ...send, server: await primary.handle(discover) });
 			await next(); await a.poll(); expect(await direct).toBe("done");
