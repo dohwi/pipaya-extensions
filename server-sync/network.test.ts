@@ -1,5 +1,5 @@
 import { describe, expect, test, setSystemTime } from "bun:test";
-import { createPeerNetwork } from "./index.ts";
+import { createPeerNetwork, peerCadence } from "./index.ts";
 
 type Options = Parameters<typeof createPeerNetwork>[0];
 type Request = Parameters<Options["local"]>[0];
@@ -200,7 +200,7 @@ describe("paired peer network", () => {
 		await b.poll();
 		const pending = Array.from({ length: 8 }, () => denied(a.handle(send)));
 		await next();
-		await expect(a.handle(send)).rejects.toThrow("queue full");
+		await expect(a.handle(send)).rejects.toThrow(/Not delivered.*queue full/);
 		primary.reset();
 		expect((await Promise.all(pending)).every(Boolean)).toBe(true);
 		await b.poll();
@@ -380,4 +380,120 @@ describe("automatic peer discovery", () => {
 		cfg.peerAllowlist = "ok=one";
 		await expect(a.poll()).rejects.toThrow("automatic");
 	});
+});
+
+describe("primary long polling", () => {
+	const caller = { deviceId: "two" };
+	const poll = { op: "poll", wait: true };
+	const stillWaiting = async (result: Promise<unknown>) => {
+		expect(await Promise.race([result, next().then(() => "waiting")])).toBe("waiting");
+	};
+	test("a relayed send wakes the parked device and completes exactly once", async () => {
+		const { primary, a } = fixture();
+		await a.poll();
+		const parked = primary.relay(poll, caller);
+		await stillWaiting(parked);
+		const result = a.handle(send);
+		expect(await parked).toEqual({ available: true }); // a lost wake-up is not a handoff
+		const job = await primary.relay({ op: "poll" }, caller) as { id: string; request: Request };
+		expect(job.request).toEqual({ ...send, server: "desktop" });
+		const reply = { op: "reply", id: job.id, result: "done" };
+		await primary.relay(reply, caller);
+		expect(await result).toBe("done");
+		await expect(primary.relay(reply, caller)).rejects.toThrow();
+		expect(await primary.relay({ op: "poll" }, caller)).toEqual({});
+	});
+	for (const reset of [true, false]) test(`a ${reset ? "reset" : "legacy poll"} retires the old waiter`, async () => {
+		const { primary, b } = fixture();
+		const old = primary.relay(poll, caller);
+		await stillWaiting(old);
+		if (reset) primary.reset();
+		else expect(await primary.relay({ op: "poll" }, caller)).toEqual({});
+		expect(await old).toEqual({});
+		await b.poll(); // after a reset the destination must renew its presence
+		const result = primary.handle(send);
+		await next(); await b.poll();
+		expect(await result).toBe("done");
+	});
+	test("revocation during the wake-up lookup prevents handoff", async () => {
+		let checks = 0;
+		const primary = createPeerNetwork({
+			config: () => ({ role: "primary", peerEnabled: true, peerAllowlist: "맥북=two" }),
+			devices: async () => ++checks === 3 ? [] : ["two"], local: async () => "unused", remote: async () => ({}),
+		});
+		const old = primary.relay(poll, caller);
+		await stillWaiting(old);
+		const result = primary.handle(send).catch(e => e.message);
+		expect(await old).toEqual({ available: true });
+		await expect(primary.relay({ op: "poll" }, caller)).rejects.toThrow("revoked");
+		expect(await result).toContain("Not delivered");
+		primary.reset();
+	});
+});
+
+test("repeat receipt of a handed-off job does not run it twice or publish a second reply", async () => {
+	const replies: unknown[] = [];
+	let deliveries = 0;
+	const b = createPeerNetwork({
+		config: () => ({ role: "follower", peerEnabled: true }), devices: async () => [],
+		remote: async params => (params as { op: string }).op === "poll" ? { id: "a".repeat(32), request: send } : replies.push(params),
+		local: async () => String(++deliveries),
+	});
+	await b.poll(); await b.poll();
+	expect(deliveries).toBe(1);
+	expect(replies).toHaveLength(1);
+	b.reset(); // different pairing
+	await b.poll();
+	expect(deliveries).toBe(2);
+});
+
+test("new polling handshake returns presence immediately, then a long poll wakes on work; old relays remain usable", async () => {
+	const { primary, received, b } = fixture();
+	const accept = () => {};
+	expect(await b.poll(accept, false)).toBe("ready");
+	expect(await primary.handle(discover)).toBe("맥북");
+	const parked = b.poll(accept);
+	await next();
+	const result = primary.handle(send);
+	await parked;
+	expect(await result).toBe("done");
+	expect(received).toHaveLength(1);
+	const legacy = createPeerNetwork({ config: () => b.config, local: async () => "unused", devices: async () => [], remote: async () => ({}) });
+	expect(await legacy.poll(accept, false)).toBe("polled");
+	expect(await legacy.poll(accept)).toBe("polled");
+});
+
+test("a lost wake hint leaves a job for the next connection, and does not replay a completed job", async () => {
+	const { primary, b, received } = fixture();
+	const old = primary.relay({ op: "poll", wait: true }, { deviceId: "two" });
+	await next();
+	const sent = primary.handle(send);
+	expect(await old).toEqual({ available: true }); // drop this connection before claiming
+	expect(received).toHaveLength(0);
+	await b.poll(); await b.poll();
+	expect(await sent).toBe("done");
+	expect(received).toHaveLength(1);
+});
+
+test("poll failures back off; a registration refusal or normal lease expiry cannot force repeated full syncs", () => {
+	const pacing = peerCadence();
+	expect(Array.from({ length: 5 }, () => pacing.failed())).toEqual([1500, 3000, 6000, 6000, 6000]);
+	let count = 0;
+	const advance = () => { count++; return true; };
+	const at = Date.now();
+	try {
+		pacing.waiting(at, advance); // not yet registered
+		pacing.connected();
+		expect(pacing.failed()).toBe(1500);
+		pacing.waiting(at - 601_000, advance); // long sync interval
+		pacing.waiting(at, () => false); // scheduled pull in backoff or busy
+		expect(count).toBe(0);
+		pacing.waiting(at, advance);
+		setSystemTime(at + 40_000);
+		pacing.waiting(at, advance); // still refused, no second advance
+		expect(count).toBe(1);
+		pacing.connected(); pacing.waiting(at, advance);
+		pacing.connected(); pacing.waiting(at, advance);
+		expect(count).toBe(2);
+	} finally { setSystemTime(); }
 });

@@ -75,6 +75,15 @@ describe("remote management", () => {
 			}
 			expect(seen).toHaveLength(0);
 		});
+		test(`${route}: only a managed creation with cwd can return a path-free folder rejection`, async () => {
+			const { run } = await fixture(async () => { throw Object.assign(Error("private diagnostic"), { peerRejection: "workdir" }); });
+			const result = await run(route, managed("create", msg, { cwd: "absent-project" }));
+			expect(result).toMatchObject({ reason: "workdir" });
+			if (typeof result === "string") throw Error("unexpected delivery");
+			expect(result.message).toContain("Remote working folder unavailable");
+			expect(result.message).not.toMatch(/private|absent-project/);
+			for (const req of [close, managed("create", msg)]) expect(await run(route, req)).toMatchObject({ reason: undefined });
+		});
 		test(`${route}: only explicit rejections are definite; no private errors`, async () => {
 			let peerRejection: unknown;
 			const { run } = await fixture(async () => {
@@ -148,10 +157,11 @@ describe("remote management", () => {
 		];
 		const replies: unknown[] = [];
 		let request: unknown;
+		let sequence = 0; // each case is a distinct job, not a duplicate handoff
 		const receiver = createPeerNetwork({ config: () => ({ role: "follower", peerEnabled: true, ...all }), manage: true, pairing: () => "b".repeat(64),
 			devices: async () => [], local: async () => { throw Error("unexpected delivery"); }, remote: async p => {
 				if ((p as { op: string }).op === "reply") return replies.push(p);
-				return { id: "a".repeat(32), source: { id: "one" }, request };
+				return { id: (++sequence).toString(16).padStart(32, "0"), source: { id: "one" }, request };
 			} });
 		for (request of bad) {
 			expect(await outcome(a.handle(request as Request))).toMatchObject({ reason: "invalid" });

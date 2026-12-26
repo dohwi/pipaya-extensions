@@ -2146,7 +2146,7 @@ export default (pi: any) => {
 		const out: Record<string, Record<string, unknown>> = {};
 		for (const p of body.providers) {
 			if (!plain(p) || typeof p.id !== "string") continue;
-			const { configured: _c, hasStoredKey: _k, ...rest } = p;
+			const { configured: _c, hasStoredKey: _k, modelRevision: _revision, ...rest } = p;
 			const models = Array.isArray(rest.models) ? rest.models.map((m: unknown) => {
 				if (!plain(m)) return m;
 				const { thinkingSource: _t, unavailable: _u, ...model } = m;
@@ -3267,6 +3267,7 @@ export default (pi: any) => {
 
 	let syncedPeer: ((device: string, from: FollowerInfo) => boolean) | undefined;
 	let recoverPeers: ((url: string, token: string) => void) | undefined;
+	let afterPeerPull: (() => void) | undefined;
 	pi.registerMethod("snapshot", async (params: unknown, _ctx: unknown, caller?: PeerCaller) => {
 		// Only a normal pull, not inspection or a code fetch. Never carry consent across a bridge reset.
 		const record = syncedPeer;
@@ -4564,7 +4565,10 @@ export default (pi: any) => {
 		const pairId = portablePairId(readPeer());
 		const portable = await portableSync(url, token, true, changed, undefined, pullBackup);
 		if (cfg().url === url && cfg().token === token && portablePairId(readPeer()) === pairId) lastPortable = portable;
-		if (recover && recover === recoverPeers && !res.redirected && body.result?.peerReady === true) recover(url, token);
+		if (!res.redirected && body.result?.peerReady === true) {
+			if (recover && recover === recoverPeers) recover(url, token);
+			else afterPeerPull?.();
+		}
 		return changed;
 	};
 
@@ -6014,11 +6018,13 @@ export default (pi: any) => {
 	 * Only a change that matters (role, address, token, interval) restarts it.
 	 */
 	let armedFor = "";
+	let advancePull: (() => boolean) | undefined;
 	const arm = (force = false) => {
 		const { url, token, interval } = cfg();
 		const key = JSON.stringify([role(), url, token, interval, isPaused()]);
 		if (!force && key === armedFor && (timer || busy)) return;
 		armedFor = key;
+		advancePull = undefined;
 		if (timer) clearTimeout(timer);
 		timer = undefined;
 		failures = 0;
@@ -6032,13 +6038,24 @@ export default (pi: any) => {
 				.finally(() => { busy = false; schedule(); showStatus(); });
 		};
 		const schedule = () => {
-			if (timer || gone) return;
+			if (timer || gone || key !== armedFor || isPaused()) return;
 			// Right after a (re)start nothing has been checked yet: do it within seconds, not one interval later.
 			const wait = lastSyncAt === null && failures === 0 ? 3 : Math.min(interval * 2 ** Math.min(failures, 4), interval * MAX_BACKOFF);
-			timer = setTimeout(tick, wait * 1000);
-			nextPullAt = Date.now() + wait * 1000;
+			plan(wait * 1000);
+		};
+		const plan = (ms: number) => {
+			timer = setTimeout(tick, ms);
+			nextPullAt = Date.now() + ms;
 			// A pending pull must not keep the process alive on shutdown.
 			(timer as unknown as { unref?: () => void }).unref?.();
+		};
+		// A restarted primary loses auto-discovery until our next regular snapshot. Move that
+		// timer forward once, without starting a parallel sync or overriding failure backoff.
+		advancePull = () => {
+			if (!timer || busy || gone || failures || nextPullAt <= Date.now() + 1000) return false;
+			clearTimeout(timer);
+			plan(1000);
+			return true;
 		};
 		schedule();
 	};
@@ -6373,7 +6390,8 @@ export default (pi: any) => {
 	let grantWriteFailed = false;
 	if (typeof pi.registerPeerNetwork === "function" && typeof pi.localPeer === "function") {
 		let release: (() => void) | undefined;
-		let interval: ReturnType<typeof setInterval> | undefined;
+		let pollTimer: ReturnType<typeof setTimeout> | undefined;
+		let lifetime = new AbortController();
 		let registration = 0;
 		let state: PeerState = "off";
 		const checkPair = () => {
@@ -6424,7 +6442,7 @@ export default (pi: any) => {
 				const pair = checkPair();
 				try {
 					const res = await fetch(`${pair.url}/server-extensions/server-sync/methods/peerRelay`, {
-						method: "POST", redirect: "error", signal: AbortSignal.timeout(15_000),
+						method: "POST", redirect: "error", signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(15_000)]),
 						headers: { authorization: `Bearer ${pair.token}`, "content-type": "application/json" },
 						body: JSON.stringify(params),
 					});
@@ -6447,8 +6465,11 @@ export default (pi: any) => {
 			state = "off";
 			syncedPeer = undefined;
 			recoverPeers = undefined;
-			clearInterval(interval);
-			interval = undefined;
+			afterPeerPull = undefined;
+			clearTimeout(pollTimer);
+			pollTimer = undefined;
+			lifetime.abort();
+			lifetime = new AbortController();
 			const drop = release;
 			release = undefined;
 			peers.reset();
@@ -6491,17 +6512,47 @@ export default (pi: any) => {
 				syncedPeer = (id, from) => peers.synced(id, from);
 				return;
 			}
-			state = "polling";
+			const cadence = peerCadence();
+			let firstPoll = true;
+			const schedulePoll = (ms: number) => {
+				if (current !== registration || !release || gone) return;
+				clearTimeout(pollTimer);
+				pollTimer = setTimeout(poll, ms);
+				pollTimer.unref?.();
+			};
 			const poll = () => {
-				if (current !== registration) return;
-				void peers.poll().then(result => {
-					if (current === registration && result) state = result;
+				if (current !== registration || !release || gone) return;
+				pollTimer = undefined;
+				// Establish presence promptly. Only subsequent, idle receives may wait.
+				const wait = !firstPoll;
+				let dispatched = false;
+				const live = () => { firstPoll = false; state = "polled"; cadence.connected(); };
+				void peers.poll(() => {
+					// Reopen the receive lane before executing the job, not after its reply.
+					if (current !== registration) return;
+					dispatched = true;
+					live();
+					schedulePoll(0);
+				}, wait).then(result => {
+					if (current !== registration || dispatched) return;
+					if (result === "waiting-for-sync") {
+						firstPoll = true;
+						state = result;
+						cadence.waiting(lastSyncAt, advancePull);
+					} else live();
+					// Old primaries ignore wait. Keep their old cadence instead of spinning.
+					schedulePoll(result === "waited" || result === "ready" ? 0 : 1500);
 				}, () => {
-					if (current === registration) state = "relay-unavailable";
+					if (current !== registration || dispatched) return;
+					state = "relay-unavailable";
+					firstPoll = true;
+					schedulePoll(cadence.failed());
 				});
 			};
-			interval = setInterval(poll, 1500);
-			interval.unref?.();
+			afterPeerPull = () => {
+				if (pollTimer && (state === "waiting-for-sync" || state === "relay-unavailable")) schedulePoll(0);
+			};
+			state = "polling";
 			poll();
 		};
 		armPeers();
@@ -6612,9 +6663,11 @@ const peerText = (value: unknown): string => {
 // interpret an untagged error (including a legacy failed:true reply) as safe to retry.
 const peerRejections = {
 	invalid: "Invalid peer request",
+	workdir: "Remote working folder unavailable. Use an existing, accessible directory allowed on the destination; no .. segments",
 	missing: 'Peer session not found. Check peer(action="list", server=...)',
 	limited: "Remote peer message limit reached. Stop and report to the user",
 	busy: "Remote session is busy",
+	saturated: "Peer queue full; wait for current work to finish",
 	conflict: "Peer request conflicts with the remote session state",
 	unsupported: "Peer action not supported there; update that server and Server Sync",
 	forbidden: "Peer action not allowed on destination. Check management, read or create permission",
@@ -6627,7 +6680,9 @@ class PeerFailure extends Error {
 		super(reason ? `Not delivered. ${peerRejections[reason]}.` : "Peer request failed or timed out; delivery uncertain. Check before retrying.");
 	}
 }
-function destinationReason(reason: unknown, action: PeerRequest["action"]): PeerReason | undefined {
+function destinationReason(reason: unknown, request: PeerRequest): PeerReason | undefined {
+	const { action } = request;
+	if (reason === "workdir" && action === "manage" && request.op === "create" && typeof request.options?.cwd === "string") return reason;
 	if (action === "manage" && (reason === "invalid" || reason === "missing" || reason === "limited" ||
 		reason === "busy" || reason === "conflict" || reason === "forbidden" || reason === "unsupported")) return reason;
 	if (reason === "invalid" || (reason === "missing" && (action === "read" || action === "send")) ||
@@ -6738,6 +6793,24 @@ function peerDirectory(cfg: PeerConfig) {
 	return { primary, names, ids, auto };
 }
 
+// A restart may erase a live discovery lease. Only reschedule a normal pull once per
+// loss of established presence, never for an initial refusal or an already expired lease.
+const MAX_LEASE_SECONDS = 600;
+export function peerCadence() {
+	let connected = false, lastAdvance = -Infinity, failures = 0;
+	return {
+		connected() { connected = true; failures = 0; },
+		// Retry below the primary's 10 s presence window even after a prolonged outage.
+		failed() { return 1500 * 2 ** Math.min(failures++, 2); },
+		waiting(lastSyncAt: number | null, advance?: () => boolean) {
+			failures = 0;
+			const now = Date.now();
+			if (!connected || !lastSyncAt || now - lastSyncAt >= MAX_LEASE_SECONDS * 1000 || now - lastAdvance < 30_000) return;
+			if (advance?.()) { lastAdvance = now; connected = false; }
+		},
+	};
+}
+
 export function createPeerNetwork(io: {
 	config(): PeerConfig;
 	manage?: boolean;
@@ -6747,6 +6820,21 @@ export function createPeerNetwork(io: {
 	devices(): Promise<string[]>;
 }) {
 	const online = new Map<string, number>();
+	// One bounded long poll per paired device. Waking it never transfers the job: it must
+	// still pass the ordinary authorization, presence and generation checks below.
+	const waiting = new Map<string, (work: boolean) => void>();
+	const lastPoll = new Map<string, object>();
+	function waitForWork(device: string) {
+		return new Promise<boolean>(resolve => {
+			const finish = (work: boolean) => {
+				clearTimeout(timer);
+				waiting.delete(device);
+				resolve(work);
+			};
+			const timer = setTimeout(() => finish(false), 6000);
+			waiting.set(device, finish);
+		});
+	}
 	const pulls = new Map<string, { alias: string; until: number }>();
 	// Retain each device's last label past pull expiry, until a new alias replaces it.
 	// On history overflow require full aliases until reset.
@@ -6758,12 +6846,17 @@ export function createPeerNetwork(io: {
 	}>();
 	let generation = 0;
 	let polling: number | undefined;
+	// A reconnect can surface a duplicate job. Do not execute it a second time or cache its content.
+	const seen = new Map<string, number>();
 	// Count work even across resets: dropping its result cannot cancel an in-progress host call.
 	let running = 0;
 	const parallel = 4;
 	let active = 0;
 	function reset() {
 		generation++;
+		for (const end of waiting.values()) end(false);
+		lastPoll.clear();
+		seen.clear();
 		online.clear();
 		pulls.clear();
 		labels.clear();
@@ -6778,7 +6871,9 @@ export function createPeerNetwork(io: {
 			if (entry.until <= now) {
 				pulls.delete(id);
 				online.delete(id);
-				for (const job of pending.values()) if (job.from === id || job.to === id) job.finish();
+				lastPoll.delete(id);
+				waiting.get(id)?.(false);
+				for (const job of pending.values()) if (job.from === id || job.to === id) job.finish(undefined, job.sent ? undefined : "unavailable");
 				continue;
 			}
 			dir.names.set(id, entry.alias);
@@ -6813,7 +6908,7 @@ export function createPeerNetwork(io: {
 		if (key === dir.primary.toLowerCase() || (dir.ids.has(key) && dir.ids.get(key) !== id)) return false;
 		if (!labels.has(id) && labels.size >= 64) fullOnly = true;
 		if (!fullOnly) labels.set(id, peerLabel(alias));
-		pulls.set(id, { alias, until: Date.now() + Math.min(600, Math.max(180, from.interval * 3)) * 1000 });
+		pulls.set(id, { alias, until: Date.now() + Math.min(MAX_LEASE_SECONDS, Math.max(180, from.interval * 3)) * 1000 });
 		return true;
 	}
 	function enabled(epoch: number, role: PeerConfig["role"]) {
@@ -6833,7 +6928,7 @@ export function createPeerNetwork(io: {
 		try { return peerText(await io.local(request, source)); }
 		catch (err) {
 			const reason = plain(err) && Object.hasOwn(err, "peerRejection") ? err.peerRejection : undefined;
-			throw new PeerFailure(destinationReason(reason, request.action));
+			throw new PeerFailure(destinationReason(reason, request));
 		}
 	}
 	async function route(request: PeerRequest, from: string | null, epoch: number): Promise<string> {
@@ -6867,7 +6962,7 @@ export function createPeerNetwork(io: {
 		}
 		if (!to || !names.has(to) || !live(to)) throw new PeerFailure("unavailable");
 		if (to === from) throw new PeerFailure("self");
-		if ([...pending.values()].filter(job => job.to === to).length >= 8) throw new Error("Peer queue full");
+		if ([...pending.values()].filter(job => job.to === to).length >= 8) throw new PeerFailure("saturated");
 		return new Promise<string>((resolve, reject) => {
 			const id = randomBytes(16).toString("hex");
 			const finish = (value?: string, reason?: PeerReason) => {
@@ -6878,10 +6973,11 @@ export function createPeerNetwork(io: {
 			};
 			const timer = setTimeout(() => finish(undefined, pending.get(id)?.sent ? undefined : "unavailable"), 12_000);
 			pending.set(id, { from, to, request, sent: false, finish });
+			waiting.get(to)?.(true);
 		});
 	}
 	async function dispatch(raw: unknown, from: string | null, epoch: number) {
-		if (active >= 32) throw new Error("Peer network busy");
+		if (active >= 32) throw new PeerFailure("saturated");
 		const request = peerRequest(raw);
 		if (request.action === "manage" && io.manage !== true) throw new PeerFailure("unsupported");
 		active++;
@@ -6924,17 +7020,32 @@ export function createPeerNetwork(io: {
 				job.finish();
 				throw new Error("Peer device revoked");
 			}
-			if (params.failed === true) job.finish(undefined, destinationReason(params.reason, job.request.action));
+			if (params.failed === true) job.finish(undefined, destinationReason(params.reason, job.request));
 			else job.finish(peerText(params.result));
 			return {};
 		}
 		if (params.op !== "poll") throw new Error("Unknown peer operation");
-		// The host authenticates each poll. Recheck queued sources before exposing any content.
+		// Only the newest receive request can claim a job, even across asynchronous device lookups.
+		const ticket = {};
+		lastPoll.set(id, ticket);
+		waiting.get(id)?.(false);
 		const devices = await io.devices();
 		const current = directory(enabled(epoch, "primary"));
-		if (!devices.includes(id) || !current.names.has(id)) throw new Error("Peer device revoked");
+		if (lastPoll.get(id) !== ticket) return {};
+		if (!devices.includes(id) || current.names.get(id) !== names.get(id)) {
+			online.delete(id);
+			for (const job of pending.values()) if (job.to === id && !job.sent) job.finish(undefined, "unavailable");
+			throw new Error("Peer device revoked");
+		}
 		online.set(id, Date.now() + 10_000);
 		if (params.busy === true) return {}; // heartbeat only; leave jobs unsent
+		if (params.wait === true && ![...pending.values()].some(job => job.to === id && !job.sent)) {
+			// A sleeping/disconnected device might never receive this response. Send only a wake
+			// hint on the held connection. A fresh authenticated poll claims the still-unsent job.
+			const work = await waitForWork(id);
+			if (lastPoll.get(id) !== ticket) return {};
+			return work ? { available: true } : { waited: true };
+		}
 		for (const [key, job] of pending) {
 			if (job.to !== id || job.sent) continue;
 			if (job.from !== null && !devices.includes(job.from)) { job.finish(); continue; }
@@ -6942,23 +7053,37 @@ export function createPeerNetwork(io: {
 			job.sent = true; // at most once, even if the HTTP response is lost
 			return { id: key, request: job.request, source: { id: job.from ?? "primary" } };
 		}
-		return {};
+		return params.wait === false ? { ready: true } : {};
 	}
-	async function poll(): Promise<"waiting-for-sync" | "polled" | undefined> {
+	async function poll(onDispatch?: () => void, wait = true): Promise<"waiting-for-sync" | "polled" | "waited" | "ready" | undefined> {
 		if (polling === generation) return;
 		const epoch = generation;
 		enabled(epoch, "follower");
 		polling = epoch;
+		const started = Date.now();
 		let job: unknown;
 		try {
-			job = await io.remote({ op: "poll", ...(io.manage ? { manage: true } : {}), ...(running >= parallel ? { busy: true } : {}) });
+			const poll = { op: "poll", ...(io.manage ? { manage: true } : {}) };
+			const park = !!onDispatch && wait && running < parallel;
+			job = await io.remote({ ...poll, ...(running >= parallel ? { busy: true } : onDispatch ? { wait } : {}) });
+			if (park && plain(job) && job.available === true && Object.keys(job).length === 1) {
+				enabled(epoch, "follower");
+				job = await io.remote(poll);
+			}
 		} finally { if (polling === epoch) polling = undefined; }
-		// Only the fetch is serialized. The next interval can poll while this job or its reply runs.
+		// Only the fetch is serialized. A new poll can start while this job or its reply runs.
 		const cfg = enabled(epoch, "follower");
 		if (!plain(job)) throw new Error("Invalid poll response");
 		if (job.waitingForSync === true) return "waiting-for-sync";
 		if (!Object.keys(job).length) return "polled";
+		if (!wait && job.ready === true && Object.keys(job).length === 1) return "ready";
+		if (job.waited === true && Object.keys(job).length === 1) return Date.now() - started >= 1000 ? "waited" : "polled";
 		if (typeof job.id !== "string" || !/^[0-9a-f]{32}$/.test(job.id)) throw new Error("Invalid peer job");
+		const now = Date.now();
+		for (const [id, until] of seen) if (until <= now) seen.delete(id);
+		if (seen.has(job.id)) return "polled";
+		if (seen.size >= 512) seen.delete(seen.keys().next().value!);
+		seen.set(job.id, now + 30_000);
 		if (running >= parallel) {
 			// A legacy relay may ignore busy. Never start extra work or replay a handed-off job.
 			await io.remote({ op: "reply", id: job.id, failed: true, reason: "limited" });
@@ -6966,6 +7091,7 @@ export function createPeerNetwork(io: {
 		}
 		running++;
 		try {
+			onDispatch?.();
 			let reply;
 			try {
 				const request = peerRequest(job.request);
@@ -7003,7 +7129,7 @@ export function createPeerNetwork(io: {
 		enabled(epoch, role);
 		if (plain(result) && result.failed === true) {
 			const reason = result.reason;
-			throw new PeerFailure(reason === "self" || reason === "unavailable" ? reason : destinationReason(reason, request.action));
+			throw new PeerFailure(reason === "self" || reason === "unavailable" || reason === "saturated" ? reason : destinationReason(reason, request));
 		}
 		return peerText(result);
 	}
