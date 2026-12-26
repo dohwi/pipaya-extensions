@@ -107,6 +107,17 @@ function refresh() {
         if (error?.code === 'waiting') { delay = 2000; return; } // first collection still running: keep what is shown
         throw Object.assign(new Error(t(error?.code === 'checkConfig' ? 'checkConfig' : 'cannotRead')), { code: error?.code });
       }
+      // A later poll can serve an older observation. Keep only the newer measurement,
+      // not old membership or routing flags. forgetOther already scoped accounts to this source.
+      const previous = new Map(accounts.map(a => [a.id, a]));
+      for (const account of next) {
+        const prior = previous.get(account.id);
+        if (prior && prior.provider === account.provider && prior.name === account.name && prior.plan === account.plan
+            && prior.status === 'ok' && account.status === 'ok' && prior.checkedAt > account.checkedAt) {
+          account.windows = prior.windows;
+          account.checkedAt = prior.checkedAt;
+        }
+      }
       await publish(next, from);
       await showProblem('');
       failures = 0;
