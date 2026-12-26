@@ -89,11 +89,13 @@ newer app adds. Nothing has to be listed: to keep a row on one server, exclude i
 own path to the speech service), `acp_profiles` (CLI accounts: local config folders, login state, proxy passwords),
 `acp_tty_migrated`, `acp_session_mode`. Rows keyed per session, profile or provider (`acp_catalog:<id>`,
 `endpoint_default:<…>`, `handoff_note:<session>`, `account_email:<id>`, `upstream_missing:<id>`) never travel either.
-Voice input keys stay in each server's `credentials`, pinned to the address they were saved for.
+Voice keys are not settings rows. They stay pinned in `credentials`; only the separate opt-in below can fill an empty slot.
 
 Extra keys can still be added in the settings form (`keys`, comma separated) to mirror a row neither side holds yet.
 
 ## Device settings
+
+Use an administrator connection to choose devices, change sync groups, or restore a device. Paired clients can request a sync but cannot edit these controls.
 
 The app keeps theme, language, shortcuts, sounds and input behavior on each device. On the extension's page, under
 **기기 설정 동기화**, turn on the devices that should share them. The first device fills missing values. **Turning a device back on
@@ -133,7 +135,7 @@ path, a program this machine starts, or a runtime file.
 | Packaged roles, templates, icons and raster assets | yes, including tracked removals | |
 | Model and skill favorites | yes | |
 | Model connections | everything outside the server's own `PUT` schema (allowlist: `name`, `baseUrl`, `api`, `authRequired`, `icon`, `maxConcurrent`, `models` with their schema fields), so keys, proxy, status and unknown fields stay; a connection to this machine. A connection that has keys is never removed by a restore. A connection that moved on the primary keeps its address here while this server holds its key (moving it would erase the key): the page lists it. |
-| API keys | the voice keys (`voice_input`, `voice_realtime`); a key pinned to a local address; a key goes only to a connection at the same address as on the primary (`apiKeyOrigins`), so a same-named connection elsewhere gets none. |
+| API keys | voice keys outside the dedicated opt-in; a key pinned to a local address; a key goes only to a connection at the same address as on the primary (`apiKeyOrigins`), so a same-named connection elsewhere gets none. |
 | Backups | hold only what sync may change; restore merges back like a pull. |
 
 The inspect view lists built-in rules with `source: "builtin"` and gives each local item its reason.
@@ -203,6 +205,8 @@ app never clobber hand-edited server rules (and server file edits never wipe cli
 | `agents-md` | `~/.agents/AGENTS.md` (`AGENTS.md` also works) |
 | `providers/<id>` | Custom model providers (`custom_providers`) |
 | `agent-extensions/<name>` | `~/.agents/extensions` files and folders (requires **직접 만든 확장도 복사**) |
+| `secrets/voice/{file,realtime}` | Exact rules only. Both secrets switches and an authorized pairing required. |
+| `files/portable/<scope>/**`, `files/extension-data/<id>/portable/**` | Public JSON in explicitly shared folders only. |
 | `secrets/mcp/<name>` | Off by default. To fill missing credentials from the primary, enable both secret switches and add the literal `!secrets/mcp/docs` (replace `docs` with the MCP name) as the last matching rule on **both** servers. For scoped wildcards, see Secrets below. Local values win. |
 | `secrets/providers/<id>` | Model API keys (requires both secret switches) |
 | `secrets/extensions/<id>[/<key>]` | Extension secret settings (requires both secret switches) |
@@ -255,6 +259,29 @@ or role only here, and a symlinked skill folder, stay.
 Paths sent by a peer are checked part by part (no `..`, no hidden files) and can only land inside the folder they
 belong to.
 
+## Voice credentials and portable JSON (opt-in)
+
+Enter the final server URL; peer requests do not follow redirects. Pairing, disconnecting, or changing role or address resets the recipient list and disables portable file sharing. Review these permissions after any change.
+
+These use a separate, **primary → follower only** channel. Update both extensions first. The follower also needs the pipaya server with `GET /voice` → `canFillCredential: true` to import a voice key. Older servers still sync public settings; they never fall back to replacing a key. A matching settings hash or `connectionChecked: null` does not tell you whether the microphone can transcribe.
+
+1. Use a trusted pairing made with a connection code, not a pasted admin token. On the primary, put the intended pairing's 16-character lowercase **device ID** from `GET /devices/tokens` in **Allowed voice and file recipients** (`portableDevices`). Separate multiple IDs with commas. Empty or malformed lists deny all. This list is independent of session management, auto discovery, old provider/extension/MCP grants and app instance IDs. Re-pairing needs a new ID. All listed devices can ask for every permitted export; trust the remote software. Never paste a token or a key into rules or an agent prompt. Protect the server link with HTTPS or Tailscale (numeric 100.64/10 address; loopback also works for local server tests); do not expose it to the public network.
+2. For voice, enable **Allow secrets to leave** on the primary and **Also pull API keys and tokens** on the follower. Keep `secrets/**` excluded and append only the needed exact line on **both** servers, after broader rules. Keep `settings/voice_input` eligible. Both sides must resolve the same endpoint, including path and realtime model query. Use HTTPS/WSS or numeric Tailscale HTTP/WS. Local addresses, embedded credentials and non-model queries are refused. The primary key must be pinned to this origin.
+3. For files, turn on **Sync portable files** on both servers and add matching rules below a literal scope. This does not require the secret switches. For example, choose only the relevant lines below:
+
+```gitignore
+!secrets/voice/file
+!secrets/voice/realtime
+!files/portable/preferences/**
+!files/extension-data/my-extension/portable/colors.json
+```
+
+`files/` denotes the pipaya data folder. Only non-secret JSON objects or arrays placed intentionally in `portable/<scope>/` or `extension-data/<id>/portable/` can travel. The extension's settings must also be eligible for the second form. Use lowercase letters, digits, `_` and `-` in names; start with a letter or digit. No broad `!files/**`, hidden files, links, executable formats, session stores, DBs, tokens, server-sync data or arbitrary paths. Ineligible names (including `settings.json`, `config.json`, `package.json` and names containing `session` or `token`) are skipped before content diagnostics. Up to 32 scopes, 1,000 entries inspected, 100 files, 64 KiB per file and 1 MiB per batch. JSON is re-encoded, not byte-for-byte replicated. Secret-like fields, URLs and opaque strings are screened; **this cannot recognize every secret**. Treat those directories as public preferences, never an archive, instruction source or executable configuration. Protect the local data directory from untrusted writers.
+
+`server_sync_rules inspect` shows local eligibility and the state of each voice slot, not a working-key guarantee. `server_sync compare` / `diagnose` on a follower compare file metadata without pulling content or credentials. `status.portable` reports the last regular pull, including denied devices, missing or occupied slots, old servers and file conflicts. `repair` is not a key import. During normal sync the primary only fills empty voice slots; it never rotates or removes local keys. The app checks the endpoint and slot atomically. Test the connection locally after import. Disabling a rule stops future transfers, not copies already received. Existing portable files are updated only from a matching baseline, with a private before-image and restore support. Local differences are conflicts; no file is pushed or pruned. A newly created file is not automatically removed by restore.
+
+**한국어 요약** — 양쪽 Server Sync를 업데이트하고, 기준 서버의 **음성 키·파일 수신 허용 기기**에 페어링한 서버의 기기 ID만 지정하세요. 위 예시 중 필요한 규칙만 양쪽에 추가합니다. 음성 키는 양쪽 비밀값 스위치, 일치하는 변환 주소, `canFillCredential` 지원 팔로워가 필요합니다. 기존 키를 덮어쓰지 않으며 연결 검사는 각 서버에서 따로 합니다. 파일은 양쪽 **공유 파일 동기화**를 켰을 때 전용 폴더의 공개용 JSON만 기준 서버에서 가져옵니다. 자동으로 비밀을 모두 식별할 수는 없으니 민감한 데이터는 넣지 마세요. 로컬 변경은 충돌로 남기고 삭제는 전파하지 않습니다. `server_sync`의 `status`에서 `portable`을 확인하세요.
+
 ## Secrets
 
 Tokens and keys are not copied by default. Both rule files must allow the specific `secrets/` path on their respective servers, and both switches must be on:
@@ -270,14 +297,14 @@ secrets/mcp/private-*
 mcp/local-*
 ```
 
-The first line also covers future servers. Narrow it to `!secrets/mcp/team-?` or `!secrets/mcp/team-*` as needed. The last matching rule on each server wins, including UI overrides. A broad `!secrets/**` never authorizes MCP credentials (but can enable other secrets). Excluding `mcp/<name>` also blocks its credentials. `server_sync_rules inspect` shows local eligibility, not peer consent. Unreadable rule files, parse warnings and exceeding the combined rule limit block MCP credential sharing until fixed. For a stale search-only allowlist, preview `migrate_mcp` before deciding whether to apply it; upgrades do not clear custom rules.
+The first line also covers future servers. Narrow it to `!secrets/mcp/team-?` or `!secrets/mcp/team-*` as needed. The last matching rule on each server wins, including UI overrides. A broad `!secrets/**` never authorizes MCP credentials (but can enable other secrets). Excluding `mcp/<name>` also blocks its credentials. `server_sync_rules inspect` shows local eligibility, not peer consent. **Upgrade note:** unreadable rule files, parse warnings and exceeding the combined rule limit now block all credential and portable file sharing until fixed. Editing rules, pairing and restoring require an administrator; paired clients can still trigger a sync. For a stale search-only allowlist, preview `migrate_mcp` before deciding whether to apply it; upgrades do not clear custom rules.
 
 Pattern requests bind concrete local names to fingerprints of their exact public URLs. New entries normally receive public settings first and missing credentials on the next sync. A name-only request from an older follower can only receive explicitly named secrets. Headers and environment values never push back, rotate or delete through this feature. Disabling sharing stops future transfers; it does not erase previous copies. **Trust every paired device**: a client can construct its own request, including a URL fingerprint. This protocol checks agreement between sync instances, not the integrity of remote software. Use HTTPS or a trusted private network.
 
 For other allowed paths, sync carries the model API keys (credentials of type `api_key`, set on the follower through its own
 `PUT /providers/:id/credential`) and the secret-looking keys of each extension's settings file (`token`, `secret`,
 `password`, `apiKey`, …). **A value this server already has is never replaced**, so a key typed here wins. A login
-(`oauth`) is tied to the server it was made on and is never copied, nor is the voice-input key.
+(`oauth`) is tied to the server it was made on and is never copied. Voice keys do not use this provider mechanism.
 
 A client extension's secrets (a field marked `secret`, such as Quota Monitor's management key) are kept on the server
 since pipaya 0.9.5, so they come over like the others. An app from before that kept them on the device only: such a value
@@ -301,6 +328,7 @@ item below names the route.
 | `delegate_policy` | 〃 | `PUT /configuration/delegate` |
 | `disabled_subagents` | 〃 | `PUT /configuration/subagents/:name/enabled` `{scope, enabled}`, one per role |
 | `voice_input` | 〃 | `PUT /voice` `{settings}` (never a key; a missing row gets the route's defaults) |
+| Empty voice slot | `GET /voice`, bound credential on primary only | Admin `POST /voice/credential` with exact resolved endpoint; conflict if occupied or moved |
 | `fallback_model`, `guard` | 〃 | `PUT /fallback-model`, `PUT /guard` |
 | `model_roles` | 〃 | `PUT /model-roles` `{roles}` (`{}` removes it) |
 | `default_system_prompt` | 〃 | `PUT /configuration/system-prompt` `{prompt}` (`null` removes it) |
@@ -423,13 +451,14 @@ Use it on the follower for a live comparison; the primary cannot initiate a conn
 - `history` — recent operations since load and retained backup summaries (not their contents).
 
 
+- `portable` — paired-device-only private export. Version 1, `index` lists scoped file hashes, `pull` requires matching public bindings. No uploads. Never use as a diagnostics or agent endpoint.
 - `snapshot` — the primary's side: `{ keys, settings, ignoredMcp?, extensions?, environment?, push, peerReady? }`. `peerReady: true` tells the authenticated follower it can try polling; it is not a credential.
 - `code` — the primary's side: `{ url, code }`, a fresh pairing code for this server.
 - `connect` — the follower's side: `{ url, code }` (or `{ url, token }`) connects and pulls once, returning the status.
 - `sync` — one pull now (follower only): `{ applied, ...status }`.
 - `status` — `{ role, url, intervalSeconds, keys, syncExtensions, rulesFile, lastSyncAt, lastApplied, lastError, status, peer }`, so the health of sync and peer discovery can be checked separately.
 - `rules` — `{ content?, paths? }` inspects `syncignore` (or dry-runs `content`) against discovered items on this server, returning `{ file, exists, role, content, warnings, gates, items, syncedCount, ignoredCount, tested? }`.
-- `setRules` — `{ content }` saves `extension-data/server-sync/syncignore` and returns the updated inspection.
+- `setRules` (admin) — `{ content }` saves `extension-data/server-sync/syncignore` and returns the updated inspection.
 - `backups` — `{ backups: { id, at, reason, summary }[] }`, newest first.
 - `restore` — `{ id? }` restores the given backup (or the latest one when omitted) and returns `{ id, restored }`.
 - Agent tool `server_sync_rules` — lets an AI agent `inspect`, `set`, `add`, `remove`, `reset`, or `test` this server's `syncignore` rules without ever touching `settings.json` or secrets.

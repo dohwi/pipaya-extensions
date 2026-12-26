@@ -310,7 +310,7 @@ describe("connecting by address alone", () => {
 				expect(bridges).toHaveLength(1);
 				ready = true;
 				redirect = true;
-				await sync();
+				await expect(sync()).rejects.toThrow(); // do not forward the pairing or request to a redirect
 				expect(state()).toEqual(blocked);
 				redirect = false;
 				await sync();

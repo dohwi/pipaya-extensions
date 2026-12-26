@@ -1,6 +1,6 @@
 {
   "name": "pipaya-extension-server-sync",
-  "version": "0.24.2-canary.2",
+  "version": "0.24.2-canary.3",
   "description": "Keeps two pipaya servers in step, both ways, with .gitignore-style file-based sync rules (`syncignore`). The primary wins a conflict. Secrets and local code only when explicitly allowed.",
   "license": "MIT",
   "author": "dohwi",
@@ -83,7 +83,7 @@
           "key": "role",
           "equals": "follower"
         },
-        "description": "규칙에서 허용한 모델 API 키, 확장 토큰, MCP 인증 정보를 가져옵니다. 이 서버에 이미 있는 값은 바꾸지 않습니다. 기준 서버에서도 ‘비밀값 내보내기 허용’이 켜져 있어야 합니다."
+        "description": "규칙에서 허용한 모델 API 키, 확장 토큰, MCP 인증 정보를 가져옵니다. 음성 키는 양쪽 서버에 정확한 규칙을 두고 기준 서버의 ‘음성 키·파일 수신 허용 기기’에 이 기기가 있을 때만 옵니다. 이 서버에 이미 있는 값은 바꾸지 않습니다. 기준 서버에서도 ‘비밀값 내보내기 허용’이 켜져 있어야 합니다."
       },
       {
         "key": "shareSecrets",
@@ -94,7 +94,7 @@
           "key": "role",
           "equals": "primary"
         },
-        "description": "켜면 팔로워가 요청할 때 규칙에서 허용한 모델 API 키, 확장 토큰, MCP 인증 정보를 건네줍니다(로그인으로 연결한 계정은 제외). 팔로워가 내 서버일 때만 켜세요. 끄면 비밀값은 절대 나가지 않습니다."
+        "description": "켜면 팔로워가 요청할 때 규칙에서 허용한 모델 API 키, 확장 토큰, MCP 인증 정보를 건네줍니다(로그인으로 연결한 계정은 제외). 음성 키도 양쪽 서버에 정확한 규칙이 있고 요청한 기기가 ‘음성 키·파일 수신 허용 기기’에 있을 때만 건네줍니다. 팔로워가 내 서버일 때만 켜세요. 끄면 비밀값은 절대 나가지 않습니다."
       },
       {
         "key": "allowMcpSecretPatterns",
@@ -102,6 +102,24 @@
         "label": "MCP 비밀값 패턴 허용",
         "default": false,
         "description": "양쪽 서버에서 비밀값 공유와 이 옵션을 켜면 !secrets/mcp/** 같은 규칙으로 새 HTTP MCP의 인증 정보도 공유할 수 있습니다. 같은 URL에서 누락된 값만 채웁니다. 연결된 모든 기기를 신뢰할 때만 켜세요."
+      },
+      {
+        "key": "syncPortableFiles",
+        "type": "boolean",
+        "label": "공유 파일 동기화",
+        "default": false,
+        "description": "켜면 규칙에서 허용한 files/portable/<폴더>/** 와 files/extension-data/<id>/portable/** 만 기준 서버에서 팔로워로 복사합니다. 기준 서버에서는 ‘음성 키·파일 수신 허용 기기’에 있는 기기에만 보냅니다. 그 밖의 파일은 각 서버에 그대로 둡니다."
+      },
+      {
+        "key": "portableDevices",
+        "type": "string",
+        "label": "음성 키·파일 수신 허용 기기",
+        "default": "",
+        "when": {
+          "key": "role",
+          "equals": "primary"
+        },
+        "description": "새 음성 키와 공유 파일을 내보낼 팔로워 기기 ID를 쉼표로 구분해 적습니다. 별칭이나 토큰은 쓰지 마세요. 여기 있는 기기만 새 음성 키와 규칙에서 허용한 공유 파일(files/portable/<폴더>/**, files/extension-data/<id>/portable/**)을 받습니다."
       },
       {
         "key": "paused",
@@ -199,11 +217,15 @@
         "직접 만든 확장도 복사": "Also copy extensions you made yourself",
         "마켓플레이스 외 확장(직접 만들었거나 ~/.agents/extensions에 둔 것) 중 동기화 규칙에서 허용한 항목의 코드를 그대로 복사합니다. 이 서버 안에서 실행되는 코드이니 기준 서버를 믿을 때만 켜세요.": "Copies code for extensions not in the marketplace (your own, or in ~/.agents/extensions) when allowed by your sync rules. It runs inside this server: turn it on only for a primary you trust.",
         "API 키·토큰도 가져오기": "Also pull API keys and tokens",
-        "규칙에서 허용한 모델 API 키, 확장 토큰, MCP 인증 정보를 가져옵니다. 이 서버에 이미 있는 값은 바꾸지 않습니다. 기준 서버에서도 ‘비밀값 내보내기 허용’이 켜져 있어야 합니다.": "Pulls model API keys, extension tokens and MCP credentials permitted by the rules. A value already on this server is never replaced. The primary must also have ‘Allow secrets to leave’ on.",
+        "규칙에서 허용한 모델 API 키, 확장 토큰, MCP 인증 정보를 가져옵니다. 음성 키는 양쪽 서버에 정확한 규칙을 두고 기준 서버의 ‘음성 키·파일 수신 허용 기기’에 이 기기가 있을 때만 옵니다. 이 서버에 이미 있는 값은 바꾸지 않습니다. 기준 서버에서도 ‘비밀값 내보내기 허용’이 켜져 있어야 합니다.": "Pulls model API keys, extension tokens and MCP credentials permitted by the rules. A voice key comes only when both servers carry the exact rule and this device is in the primary’s ‘Allowed voice and file recipients’. A value already on this server is never replaced. The primary must also have ‘Allow secrets to leave’ on.",
         "비밀값 내보내기 허용": "Allow secrets to leave",
-        "켜면 팔로워가 요청할 때 규칙에서 허용한 모델 API 키, 확장 토큰, MCP 인증 정보를 건네줍니다(로그인으로 연결한 계정은 제외). 팔로워가 내 서버일 때만 켜세요. 끄면 비밀값은 절대 나가지 않습니다.": "When on, this server hands permitted model API keys, extension tokens and MCP credentials to a follower that asks (accounts connected by login are excluded). Turn it on only when the follower is your own server. Off: no secret ever leaves.",
+        "켜면 팔로워가 요청할 때 규칙에서 허용한 모델 API 키, 확장 토큰, MCP 인증 정보를 건네줍니다(로그인으로 연결한 계정은 제외). 음성 키도 양쪽 서버에 정확한 규칙이 있고 요청한 기기가 ‘음성 키·파일 수신 허용 기기’에 있을 때만 건네줍니다. 팔로워가 내 서버일 때만 켜세요. 끄면 비밀값은 절대 나가지 않습니다.": "When on, this server hands permitted model API keys, extension tokens and MCP credentials to a follower that asks (accounts connected by login are excluded). A voice key goes only when both servers carry the exact rule and the asking device is in ‘Allowed voice and file recipients’. Turn it on only when the follower is your own server. Off: no secret ever leaves.",
         "MCP 비밀값 패턴 허용": "Allow MCP credential patterns",
         "양쪽 서버에서 비밀값 공유와 이 옵션을 켜면 !secrets/mcp/** 같은 규칙으로 새 HTTP MCP의 인증 정보도 공유할 수 있습니다. 같은 URL에서 누락된 값만 채웁니다. 연결된 모든 기기를 신뢰할 때만 켜세요.": "With secret sharing and this option on at both ends, rules like !secrets/mcp/** can share credentials even for new HTTP MCP servers. Only missing values at identical URLs are filled. Enable only if you trust every paired device.",
+        "공유 파일 동기화": "Sync portable files",
+        "켜면 규칙에서 허용한 files/portable/<폴더>/** 와 files/extension-data/<id>/portable/** 만 기준 서버에서 팔로워로 복사합니다. 기준 서버에서는 ‘음성 키·파일 수신 허용 기기’에 있는 기기에만 보냅니다. 그 밖의 파일은 각 서버에 그대로 둡니다.": "When on, only files the rules allow under files/portable/<folder>/** and files/extension-data/<id>/portable/** travel from the primary to followers. The primary sends them only to devices listed in ‘Allowed voice and file recipients’. Every other file stays on its own server.",
+        "음성 키·파일 수신 허용 기기": "Allowed voice and file recipients",
+        "새 음성 키와 공유 파일을 내보낼 팔로워 기기 ID를 쉼표로 구분해 적습니다. 별칭이나 토큰은 쓰지 마세요. 여기 있는 기기만 새 음성 키와 규칙에서 허용한 공유 파일(files/portable/<폴더>/**, files/extension-data/<id>/portable/**)을 받습니다.": "Comma-separated IDs of the follower devices that may receive new voice keys and portable files. Do not use aliases or tokens. Only devices listed here get a new voice credential or files the rules allow under files/portable/<folder>/** and files/extension-data/<id>/portable/**.",
         "동기화 일시 중지": "Pause sync",
         "켜면 자동 동기화(팔로워)와 동기화 응답(기준 서버)을 멈춥니다. 백업을 복원한 뒤 다시 덮어쓰이는 것을 막을 때 쓰세요.": "Pauses automatic sync (follower) and sync responses (primary). Useful after restoring a backup so changes are not overwritten again.",
         "기준: 팔로워와 설정을 맞추고, 양쪽에서 같은 항목을 바꾸면 이 서버 값이 이깁니다. 팔로워: 동기화 규칙(syncignore)에 따라 기준 서버와 양방향으로 맞춥니다.": "Primary: keeps followers in step; when both changed the same item, this server wins. Follower: keeps this server in step with the primary both ways according to your sync rules (syncignore).",

@@ -1,6 +1,9 @@
 // What stays on one machine whatever the rules say: the checks behind it, one by one.
 import { describe, expect, test } from "bun:test";
-import { MALFORMED, extensionMerged, localDir, localFile, localMcp, machineBound, mcpSecretNames, parseSyncRules, mcpMerged, mcpPublic, mcpWithSecrets, originOf, portableRow, providerPublic, rowLocalReason, sameAddresses, sameOrigin, withLocalParts } from "./index.ts";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createExclusive, portableFileAllowed, portableJson, privateTransport, voiceAllowed, MALFORMED, extensionMerged, localDir, localFile, localMcp, machineBound, mcpSecretNames, parseSyncRules, mcpMerged, mcpPublic, mcpWithSecrets, originOf, portableRow, providerPublic, rowLocalReason, sameAddresses, sameOrigin, withLocalParts } from "./index.ts";
 
 describe("machine-bound values", () => {
 	test("loopback addresses, credential URLs and home folders are bound to this machine", () => {
@@ -237,4 +240,46 @@ describe("third check", () => {
 		expect(extensionMerged({ api: "evil.example/api" }, { api: "good.example/api", token: "t" }, false)).toEqual({ api: "good.example/api", token: "t" });
 		expect(machineBound("~/Reports for the team/private.txt")).toBe("home-path");
 	});
+});
+
+test("portable rule scopes cannot widen through broad globs, aliases or trailing overrides", () => {
+	const rules = (text: string) => parseSyncRules(text).rules;
+	const file = "files/portable/demo/prefs.json", ext = "files/extension-data/another/portable/nested/prefs.json";
+	const permit = "!files/portable/demo/**\n!files/extension-data/another/portable/**";
+	for (const id of [file, ext]) {
+		expect(portableFileAllowed(rules(permit), id)).toBe(true);
+		for (const last of ["*", "!**", "!files/**", "!files/portable/*/**", "!files/extension-data/*/portable/**"]) {
+			expect(portableFileAllowed(rules(last), id)).toBe(false);
+		}
+		expect(portableFileAllowed(rules(`${permit}\n${id}`), id)).toBe(false);
+	}
+	expect(portableFileAllowed(rules(`${permit}\nextensions/another`), ext)).toBe(false);
+	for (const bad of ["../outside.json", "a/../../out.json", "prefs.JSON", "d\\evil.json", "keys.json", "logs/a.json", "credentials.json", "settings.json", "package.json", "nul.json", "hello.json:ads", ".env", "tmp/a.json", "a.js", "con/x.json", "a//b.json", "x/./y.json"]) {
+		expect(portableFileAllowed(rules(permit), `files/portable/demo/${bad}`)).toBe(false);
+	}
+	for (const id of ["files/token", "files/extension-data/server-sync/portable/x.json", "files/extensions/demo/settings.json", "files/pipaya.db"]) expect(portableFileAllowed(rules(`!${id}`), id)).toBe(false);
+	const rule = "!secrets/voice/file";
+	expect(voiceAllowed(rules(rule), "file")).toBe(true);
+	expect(voiceAllowed(rules(rule), "realtime")).toBe(false);
+	for (const veto of ["!**", "!secrets/**", "!secrets/voice/**", "secrets/voice/file", "settings/voice_input"]) expect(voiceAllowed(rules(`${rule}\n${veto}`), "file")).toBe(false);
+});
+
+test("only bounded portable preference JSON and secure destinations are eligible", () => {
+	expect(portableJson(' { "label": "테스트", "dark": true, "scale": [1,2] }')).toBe('{"label":"테스트","dark":true,"scale":[1,2]}');
+	for (const text of ['{"nested":[{"accessToken":"synthetic"}]}', '{"value":"Bearer fixture"}', '{"url":"https://x.example"}', '{"v":"~/work"}', '{"__proto__":{}}', '{"cmd":"x"}', '{"v":1e500}', '42', 'null', '{bad', '["\\u0000"]', '['.repeat(20) + ']'.repeat(20), ' '.repeat(65_536) + '{}']) expect(portableJson(text)).toBeUndefined();
+	for (const address of ["https://host.example", "wss://host.example/ws?model=x", "http://100.64.0.1", "http://100.127.255.255"]) expect(privateTransport(address)).toBe(true);
+	for (const address of ["http://host.example", "http://100.63.255.255", "http://100.128.0.0", "https://user@host.example", "https://127.0.0.1", "https://[::1]", "wss://host.example?token=x", "file:///voice"]) expect(privateTransport(address)).toBe(false);
+});
+
+test("on volumes without hard links the fallback never clobbers a concurrent file", () => {
+	const dir = mkdtempSync(join(tmpdir(), "exclusive-"));
+	try {
+		const tmp = join(dir, "source"), path = join(dir, "destination");
+		const unsupported = () => { throw Object.assign(new Error(), { code: "ENOTSUP" }); };
+		writeFileSync(tmp, "one");
+		createExclusive(tmp, path, unsupported);
+		writeFileSync(tmp, "two");
+		expect(() => createExclusive(tmp, path, unsupported)).toThrow();
+		expect(readFileSync(path, "utf8")).toBe("one");
+	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
