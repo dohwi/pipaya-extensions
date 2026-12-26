@@ -152,3 +152,23 @@ test('the key never leaves the worker: not in requests, statuses or accounts', a
   assert.ok(!seen.includes(key));
   assert.ok(!pkg.code.includes('console.'), 'no logging');
 });
+
+test('older observations cannot roll back an account; routing, peers, resets and source changes still apply', async () => {
+  const row = (account, second, used_percent) => ({ provider: 'codex', account,
+    observed_at: `2026-01-01T00:00:0${second}Z`, windows: [{ name: 'primary', used_percent }] });
+  let rows = [row('a', 2, 70), row('b', 2, 10), row('removed', 2, 20)];
+  const run = await boot(async () => ok(snapshot(rows)));
+  const values = () => run.sets.at(-1).map(a => [a.id, a.windows[0].usedPercent]);
+  rows = [row('b', 3, 30), { ...row('a', 1, 40), current_account: true }];
+  await run.tick();
+  assert.deepEqual(values(), [['b', 30], ['a', 70]]);
+  assert.equal(run.sets.at(-1)[1].inUse, true);
+  assert.equal(run.sets.at(-1)[1].checkedAt, Date.parse(row('a', 2, 70).observed_at));
+  rows = [row('a', 3, 0)];
+  await run.tick();
+  assert.deepEqual(values(), [['a', 0]]);
+  run.state.settings = { ...run.state.settings, httpOrigin: 'http://other:8317' };
+  rows = [row('a', 1, 20)];
+  await run.tick();
+  assert.deepEqual(values(), [['a', 20]]);
+});
