@@ -12,7 +12,7 @@ import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir, hostname, networkInterfaces } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, copyFileSync, fstatSync, linkSync, openSync, readSync, realpathSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 
 /** How often a failing pull is retried at most (the base interval is multiplied by 2 per miss, up to this). */
 const MAX_BACKOFF = 8;
@@ -75,7 +75,11 @@ const BUILTIN_RULES = [
 	"settings/default_workdir",
 ].join("\n");
 /** Reserved credentials: this server's own voice-input services, never sent as model API keys. */
-const RESERVED_CREDENTIALS = new Set(["voice_input", "voice_realtime"]);
+const VOICE_SLOTS = [
+	{ mode: "file", id: "voice_input", endpoint: "endpoint", present: "hasKey" },
+	{ mode: "realtime", id: "voice_realtime", endpoint: "realtimeEndpoint", present: "hasRealtimeKey" },
+] as const;
+const RESERVED_CREDENTIALS = new Set<string>(VOICE_SLOTS.map(s => s.id));
 /** A field name that holds a secret inside a settings row (exact words, so `maxTokens` or `keepRecentTokens` are not). */
 const SECRET_FIELD = /^((.*[_-])?(api[_-]?key|apikey|token|access[_-]?token|refresh[_-]?token|secret|client[_-]?secret|password|passwd|passphrase|authorization|cookie|private[_-]?key|credentials?)|.*[a-z](ApiKey|Token|Secret|Password|Passphrase|PrivateKey|Credentials?))$/i;
 /** How deep a value is searched; anything deeper counts as holding a secret (fail closed). */
@@ -402,6 +406,7 @@ type PeerState = "off" | "paused" | "unsupported" | "invalid-policy" | "empty-al
 	"pairing-required" | "consent-required" | "grant-write-failed" | "denied" | "auth-required" | "relay-unavailable" |
 	"waiting-for-sync" | "polling" | "polled" | "listening" | "device-check-failed";
 interface Status {
+	portable: Record<string, string>;
 	role: "primary" | "follower";
 	peer: { state: PeerState; registered: boolean; recentPulls?: number; recentPolls?: number };
 	/** The peer address in effect (follower only). */
@@ -498,16 +503,14 @@ const rawRow = (db: DatabaseLike, key: string): string | null => (db.query("SELE
  * Writes the peer's rows over ours straight into the table; a key the peer lacks is deleted. Returns the keys that
  * changed. Only for a row the app has no route for (`skills`, a key added in `keys`), or a server without `pi.api`.
  */
-function writeRows(db: DatabaseLike, keys: readonly string[], peer: Record<string, unknown>): string[] {
-	const changed: string[] = [];
+function writeRows(db: DatabaseLike, keys: readonly string[], peer: Record<string, unknown>, changed: string[]): void {
 	for (const key of keys) {
 		const value = key in peer ? JSON.stringify(peer[key]) : null;
 		if (rawRow(db, key) === value) continue;
 		if (value === null) db.query("DELETE FROM settings WHERE key = ?").run(key);
 		else db.query("INSERT INTO settings (key, data) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET data = excluded.data").run(key, value);
-		changed.push(key);
+		if (!changed.includes(key)) changed.push(key);
 	}
-	return changed;
 }
 
 const plain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -857,18 +860,20 @@ function writeIfChanged(file: string, text: string): boolean {
  * says a file is excluded by local sync rules and must stay). A folder only here stays: a follower keeps what it added
  * itself. A symlinked folder here is someone's own link and is left alone.
  */
-function applyFolders(root: string, theirs: Record<string, FileSet>, label: string, preserve?: (name: string, rel: string) => boolean, pruneMissing = true): string[] {
-	const changed: string[] = [];
+function applyFolders(root: string, theirs: Record<string, FileSet>, label: string, preserve?: (name: string, rel: string) => boolean, pruneMissing = true, changed: string[] = []): string[] {
 	for (const [name, files] of Object.entries(theirs)) {
 		if (!SAFE_NAME.test(name) || !plain(files)) continue;
 		const dir = join(root, name);
 		try { if (lstatSync(dir).isSymbolicLink()) continue; } catch { /* not there yet */ }
-		let touched = false;
+		const record = () => {
+			const id = `${label}:${name}`;
+			if (!changed.includes(id)) changed.push(id);
+		};
 		for (const [path, text] of Object.entries(files)) {
 			if (!safePath(path) || raster.test(path) || typeof text !== "string" || text.length > FOLDER_LIMITS.file) continue;
 			const parts = path.split("/");
 			if (localFile(parts.at(-1)!) || parts.slice(0, -1).some(localDir) || linkedOnTheWay(dir, parts)) continue;
-			if (writeIfChanged(join(dir, ...parts), text)) touched = true;
+			if (writeIfChanged(join(dir, ...parts), text)) record();
 		}
 		const keep = new Set(Object.keys(files).filter(safePath));
 		// Only what a peer could have sent is pruned: never this machine's runtime or private files, a linked folder, a
@@ -890,18 +895,16 @@ function applyFolders(root: string, theirs: Record<string, FileSet>, label: stri
 				const text = readText(path);
 				if (text === null || text.length > FOLDER_LIMITS.file || text.includes("\u0000")) continue;
 				rmSync(path, { force: true });
-				touched = true;
+				record();
 			}
 		};
 		if (pruneMissing) prune(dir);
-		if (touched) changed.push(`${label}:${name}`);
 	}
 	return changed;
 }
 
 /** The files directly in `dir` matching `match`, made the same as the primary's; a file only here stays. */
-function applyFiles(dir: string, theirs: FileSet, match: RegExp, label: string): string[] {
-	const changed: string[] = [];
+function applyFiles(dir: string, theirs: FileSet, match: RegExp, label: string, changed: string[] = []): string[] {
 	for (const [name, text] of Object.entries(theirs)) {
 		if (!SAFE_NAME.test(name) || localFile(name) || linkedOnTheWay(dirname(dir), [dir.split(sep).at(-1)!, name]) || !match.test(name) || typeof text !== "string" || text.length > FOLDER_LIMITS.file) continue;
 		if (writeIfChanged(join(dir, name), text)) changed.push(`${label}:${name.replace(match, "")}`);
@@ -990,7 +993,7 @@ const providerHash = (row: Record<string, unknown> | undefined) => itemHash(row 
 
 /** Known top-level namespaces in `syncignore` (used only for typo warnings; unknown ones still compile). */
 export const SYNC_NAMESPACES = new Set([
-	"icons", "templates", "client", "device", "settings", "mcp", "extensions", "skills", "subagents", "agents-md", "providers", "agent-extensions", "secrets",
+	"files", "icons", "templates", "client", "device", "settings", "mcp", "extensions", "skills", "subagents", "agents-md", "providers", "agent-extensions", "secrets",
 ]);
 const MAX_RULES_BYTES = 64 * 1024;
 const MAX_RULES_COUNT = 500;
@@ -1320,6 +1323,163 @@ function mcpArray(current: unknown, next: Record<string, Record<string, unknown>
 	return out;
 }
 
+// A dedicated channel, not a new kind of asset. Neither the generic snapshot, push, repair nor
+// the extension installer may address these slots. Unknown credential kinds are never inferred.
+type VoiceSlot = typeof VOICE_SLOTS[number];
+const voicePath = (slot: VoiceSlot) => `secrets/voice/${slot.mode}`;
+export function voiceAllowed(rules: readonly SyncRule[], mode: VoiceSlot["mode"]) {
+	const path = `secrets/voice/${mode}`;
+	const rule = matchSyncPath(rules, path).matchedBy;
+	return !!rule?.negate && rule.pattern === path && !matchSyncPath(rules, "settings/voice_input").ignored;
+}
+// No DNS guessing: plain HTTP is acceptable only on a local server link or a numeric Tailscale address.
+export function privateTransport(value: string, local = false) {
+	try {
+		const u = new URL(value);
+		if (u.username || u.password || u.hash || machineBound(value) === "secret-url") return false;
+		if (loopbackHost(u.hostname)) return local && ["127.0.0.1", "[::1]"].includes(u.hostname) && /^https?:$/.test(u.protocol);
+		return /^(https|wss):$/.test(u.protocol) || (/^(http|ws):$/.test(u.protocol) && /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(u.hostname));
+	} catch { return false; }
+}
+function slotTarget(slot: VoiceSlot, view: Record<string, unknown>) {
+	const endpoint = view[slot.endpoint];
+	if (typeof endpoint !== "string" || endpoint.length > 2048 || !privateTransport(endpoint) || !plain(view.settings) || rowLocalReason("voice_input", view.settings)) return;
+	const u = new URL(endpoint);
+	if (slot.mode === "file" ? !/^https?:$/.test(u.protocol) || !!u.search : !/^wss?:$/.test(u.protocol) || [...u.searchParams.keys()].some(k => k !== "model")) return;
+	return { endpoint, origin: u.origin.replace(/^ws/, "http"), binding: itemHash([slot.id, endpoint]) };
+}
+const validVoiceKey = (v: unknown): v is string => typeof v === "string" && /^[\x21-\x7e]{1,400}$/.test(v);
+function portableDevices(v: unknown): string[] {
+	if (typeof v !== "string" || v.length > 1400) return [];
+	const ids = v.split(",").map(x => x.trim());
+	return ids.length <= 64 && ids.every(id => /^[a-f0-9]{16}$/.test(id)) ? [...new Set(ids)] : [];
+}
+
+// Never walk the data directory looking for files to send. Roots are literal, self-contained
+// data namespaces, not user-supplied filesystem paths. Globs may only appear below a root.
+const FILE_LIMIT = 64 * 1024, FILE_COUNT = 100, FILE_TOTAL = 1024 * 1024;
+const portableName = (s: string) => /^[a-z0-9][a-z0-9_-]{0,62}$/.test(s) && safeAssetName(s) &&
+	!/(auth|cookie|credential|password|passwd|secret|token|session|private|api[-_]?key|login|backup|^keys?$|^env$|^runtime$)/.test(s);
+function portableRoot(path: string): string | undefined {
+	const [files, ns, id, sub] = path.split("/");
+	if (files !== "files" || !id || !portableName(id)) return;
+	if (ns === "portable") return `files/portable/${id}`;
+	if (ns === "extension-data" && sub === "portable" && EXTENSION_ID.test(id) && id !== SELF_ID) return `files/extension-data/${id}/portable`;
+}
+export function portableFileAllowed(rules: readonly SyncRule[], path: string): boolean {
+	const root = portableRoot(path);
+	if (!root || path.length > 190 || !path.endsWith(".json") || !path.startsWith(`${root}/`)) return false;
+	const parts = path.slice(root.length + 1, -5).split("/");
+	if (parts.length > 6 || !parts.every(portableName) || ["package", "settings", "manifest", "tsconfig", "jsconfig", "config"].includes(parts.at(-1)!)) return false;
+	if (root.startsWith("files/extension-data/") && matchSyncPath(rules, `extensions/${root.split("/")[2]}/settings`).ignored) return false;
+	const rule = matchSyncPath(rules, path).matchedBy;
+	return !!rule?.negate && rule.pattern.startsWith(`${root}/`);
+}
+function portableRoots(rules: readonly SyncRule[]) {
+	const roots = new Set<string>();
+	for (const r of rules) {
+		const root = r.negate && portableRoot(r.pattern);
+		if (root && r.pattern.startsWith(`${root}/`)) roots.add(root);
+	}
+	return [...roots].slice(0, 32);
+}
+// Only structured, non-executable preference data. Canonicalize via JSON parsing to discard
+// duplicate fields; never transport the raw source, which could still contain a shadowed secret.
+export function portableJson(text: unknown): string | undefined {
+	if (typeof text !== "string" || Buffer.byteLength(text) > FILE_LIMIT) return;
+	const safe = (v: unknown, depth = 0): boolean => {
+		if (depth > MAX_DEPTH) return false;
+		if (typeof v === "string") return v.length <= 2048 && !/[\x00-\x1f]|-----BEGIN|\b(?:bearer|basic)\s|[a-z0-9_+\/-]{28,}|[a-z]+:\/\//i.test(v);
+		if (Array.isArray(v)) return v.every(x => safe(x, depth + 1));
+		if (plain(v)) return Object.entries(v).every(([k, x]) => /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(k) && !Object.hasOwn(Object.prototype, k) &&
+			(/^(?:description|keyboard|author)$/i.test(k) || !/(key|auth|cookie|credential|pass|secret|token|session|private|login|signature|headers?|pin$|^env$|^cmd$|command|script|prototype)/i.test(k)) && safe(x, depth + 1));
+		return v === null || typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v) && (!Number.isInteger(v) || Number.isSafeInteger(v)));
+	};
+	try {
+		const v: unknown = JSON.parse(text);
+		if (!(plain(v) || Array.isArray(v)) || !safe(v) || machineBound(v)) return;
+		const encoded = JSON.stringify(v);
+		if (Buffer.byteLength(encoded) <= FILE_LIMIT) return encoded;
+	} catch { /* invalid data stays put */ }
+}
+
+// Check each component, including the portable root. Missing is distinct from unsafe/unreadable.
+function plainDirectory(root: string, parts: string[], create = false): boolean {
+	let at = root;
+	if (!statSync(root).isDirectory()) throw Error();
+	for (const p of parts) {
+		at = join(at, p);
+		try { if (!lstatSync(at).isDirectory()) throw Error(); }
+		catch (e) {
+			if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+			if (!create) return false;
+			mkdirSync(at, { mode: 0o700 });
+			if (!lstatSync(at).isDirectory()) throw Error();
+		}
+	}
+	if (realpathSync(at) !== join(realpathSync(root), ...parts)) throw Error();
+	return true;
+}
+function readPortable(root: string, id: string): string | null | undefined {
+	try {
+		const parts = id.split("/").slice(1), name = parts.pop()!;
+		if (!plainDirectory(root, parts)) return null;
+		const path = join(root, ...parts, name);
+		let st;
+		try { st = lstatSync(path); } catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined; }
+		if (!st.isFile() || st.nlink !== 1 || st.size > FILE_LIMIT) return;
+		const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+		try {
+			const opened = fstatSync(fd);
+			if (!opened.isFile() || opened.ino !== st.ino || opened.dev !== st.dev || opened.nlink !== 1 || opened.size !== st.size || !plainDirectory(root, parts)) return;
+			const b = Buffer.alloc(st.size + 1);
+			if (readSync(fd, b, 0, b.length, 0) !== st.size) return;
+			const text = new TextDecoder("utf-8", { fatal: true }).decode(b.subarray(0, st.size));
+			return portableJson(text);
+		} finally { closeSync(fd); }
+	} catch { return; }
+}
+function portableList(root: string, rules: readonly SyncRule[], scopes: string[], rejected?: string[]) {
+	const files: FileSet = Object.create(null);
+	let bytes = 0, visited = 0, count = 0;
+	const walk = (scope: string, depth: number) => {
+		const parts = scope.split("/").slice(1);
+		if (!plainDirectory(root, parts)) return;
+		for (const e of readdirSync(join(root, ...parts), { withFileTypes: true })) {
+			if (++visited > 1000) throw Error();
+			const id = `${scope}/${e.name}`;
+			if (e.isDirectory() && depth && portableName(e.name)) walk(id, depth - 1);
+			if (!e.isFile() || !portableFileAllowed(rules, id)) continue;
+			const text = readPortable(root, id);
+			if (!text) { if (rejected && rejected.length < FILE_COUNT) rejected.push(id); continue; }
+			if (++count > FILE_COUNT || (bytes += Buffer.byteLength(text)) > FILE_TOTAL) throw Error();
+			files[id] = text;
+		}
+	};
+	for (const scope of scopes) walk(scope, 5);
+	return files;
+}
+/** Hard links publish atomically. Filesystems without them still get no-clobber creation. */
+export function createExclusive(tmp: string, path: string, link = linkSync) {
+	try { link(tmp, path); }
+	catch (e) {
+		if (!["EXDEV", "ENOTSUP", "EOPNOTSUPP", "EPERM", "ENOSYS"].includes((e as NodeJS.ErrnoException).code ?? "")) throw e;
+		copyFileSync(tmp, path, constants.COPYFILE_EXCL);
+	}
+}
+function writePortable(root: string, id: string, before: string | null, next: string) {
+	const parts = id.split("/").slice(1), name = parts.pop()!;
+	plainDirectory(root, parts, true);
+	const path = join(root, ...parts, name), tmp = `${path}.${randomBytes(12).toString("hex")}.tmp`;
+	writeFileSync(tmp, next, { flag: "wx", mode: 0o600 });
+	try {
+		if (readPortable(root, id) !== before || !plainDirectory(root, parts)) return false;
+		if (before === null) createExclusive(tmp, path);
+		else renameSync(tmp, path);
+		return true;
+	} finally { if (plainDirectory(root, parts)) rmSync(tmp, { force: true }); }
+}
+
 export default (pi: any) => {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	/** Extensions the primary has that could not be installed here (not in the marketplace, copying not allowed). */
@@ -1339,8 +1499,9 @@ export default (pi: any) => {
 	let lastSyncAt: number | null = null;
 	let lastApplied: string[] = [];
 	let lastError: string | null = null;
+	let lastPortable: Record<string, string> = {};
 
-	const peerOff = { peerEnabled: false, peerRead: false, peerCreate: false, peerManage: false };
+	const peerOff = { peerEnabled: false, peerRead: false, peerCreate: false, peerManage: false, syncPortableFiles: false, portableDevices: "" };
 	const settings = (): Record<string, unknown> => (pi.settings.get() ?? {}) as Record<string, unknown>;
 	const role = (): "primary" | "follower" => (settings().role === "follower" ? "follower" : "primary");
 
@@ -1363,12 +1524,15 @@ export default (pi: any) => {
 	};
 	let stopPeers: (() => void) | undefined;
 	let resetPending = false;
+	let endpointWriteFailed = false, portableReady = false;
+	const endpointBlocked = () => !portableReady || resetPending || endpointWriteFailed;
 	let resetting = false;
-	const hasPeerPermissions = (s: Record<string, unknown>) => Object.keys(peerOff).some(key => s[key] === true);
+	const hasPeerPermissions = (s: Record<string, unknown>) => Object.keys(peerOff).some(key => s[key] === true) || !!s.portableDevices;
 	// A clock rollback can make settings.set silently discard a write. Verify the stored value
 	// before advancing the endpoint marker or replacing even a same-address pairing.
 	const resetPermissions = () => {
 		stopPeers?.();
+		lastPortable = {};
 		if (!resetPending && !hasPeerPermissions(settings())) return true;
 		resetPending = resetting = true;
 		try {
@@ -1393,7 +1557,7 @@ export default (pi: any) => {
 	 * What both servers had at the last sync, per two-way item (hashes only, never values), next to the peer file. It
 	 * belongs to one primary: another address starts over, and so does a kind whose box was turned off.
 	 */
-	type BaseFile = { url: string; seen: Kind[]; items: Partial<Record<Kind, Record<string, SyncBase>>> };
+	type BaseFile = { url: string; portable?: { pair?: string; files: FileSet }; seen: Kind[]; items: Partial<Record<Kind, Record<string, SyncBase>>> };
 	const baseFile = () => join(dirname(peerFile()), "sync-base.json");
 	const readBase = (url: string): BaseFile => {
 		try {
@@ -1413,6 +1577,7 @@ export default (pi: any) => {
 	type BackupReason = "pull" | "push" | "restore";
 	interface BackupSummary { id: string; at: number; reason: BackupReason; summary: string[] }
 	interface BackupRecord extends BackupSummary {
+		portable?: FileSet;
 		rows?: Record<string, unknown>;
 		extensions?: Record<string, Record<string, unknown>>;
 		clientExtensions?: { list?: unknown; states?: unknown };
@@ -1450,13 +1615,13 @@ export default (pi: any) => {
 		} catch { /* missing or damaged */ }
 		return null;
 	};
-	const saveBackup = (record: Omit<BackupRecord, "id" | "at">): BackupSummary | null => {
+	const saveBackup = (record: Omit<BackupRecord, "id" | "at">, replace?: BackupSummary): BackupSummary | null => {
 		if (!record.summary.length) return null;
 		const dir = backupsDir();
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
-		const at = Date.now();
-		const id = `${at}-${randomBytes(3).toString("hex")}`;
-		const full: BackupRecord = { id, at, ...record };
+		const at = replace?.at ?? Date.now();
+		const id = replace?.id ?? `${at}-${randomBytes(3).toString("hex")}`;
+		const full: BackupRecord = { ...record, id, at };
 		const file = join(dir, `${id}.json`);
 		const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
 		writeFileSync(tmp, JSON.stringify(full), { mode: 0o600 });
@@ -1472,6 +1637,13 @@ export default (pi: any) => {
 			});
 		for (const old of files.slice(MAX_BACKUPS)) rmSync(join(dir, old), { force: true });
 		return { id, at, reason: full.reason, summary: full.summary };
+	};
+	const backupPortable = (reason: "pull" | "restore", portable: FileSet, prior?: BackupSummary | null) => {
+		const record = prior && readBackup(prior.id);
+		if (prior && !record) throw new Error("missing backup before portable write");
+		const summary = [...(record?.summary ?? []), ...Object.keys(portable).map(id => `file:${id}`)];
+		const backup = saveBackup({ ...record, reason, portable, summary }, prior ?? undefined);
+		if (!backup || !readBackup(backup.id)) throw new Error("portable file backup failed");
 	};
 	/**
 	 * This follower's own id, made once and kept next to the peer file: how the primary tells two followers apart and
@@ -1641,7 +1813,7 @@ export default (pi: any) => {
 		if (hasRulesFile()) {
 			// Only upgrade byte-identical generated 0.21 templates. Preserve every custom rule,
 			// including old defaults with UI overrides or explicitly enabled security switches.
-			if (hasClientRulesFile() || s.syncSecrets || s.shareSecrets || s.allowMcpSecretPatterns || s.syncLocalExtensions || LEGACY_SCOPE_KEYS.some(k => k in s)) return;
+			if (hasClientRulesFile() || s.syncSecrets || s.shareSecrets || s.allowMcpSecretPatterns || s.syncPortableFiles || s.portableDevices || s.syncLocalExtensions || LEGACY_SCOPE_KEYS.some(k => k in s)) return;
 			const digest = createHash("sha256").update(readText(rulesFile()) ?? "").digest("hex");
 			if (digest !== "e0580b6f2c89adb83319e07b7bfc1fe0f3cca9ff3b7e9c084890ea280a90456c" &&
 				digest !== "de941cda294a9bfb87ca1dd8847a2839ec6d9990fe50e58675519624b63bb3c1") return;
@@ -1666,10 +1838,10 @@ export default (pi: any) => {
 		const warnings = [...server.warnings, ...client.warnings];
 		const rules = all.slice(0, MAX_RULES_COUNT);
 		if (unreadable || warnings.length || all.length > MAX_RULES_COUNT) {
-			rules.push(...parseSyncRules("secrets/mcp/**").rules);
+			rules.push(...parseSyncRules("secrets/**\nfiles/**").rules);
 			warnings.push({ line: 0, raw: "", message: {
-				ko: "규칙 읽기 오류, 경고 또는 개수 초과로 MCP 인증 정보 공유를 차단했습니다.",
-				en: "MCP credential sharing blocked because of unreadable rules, warnings or too many combined rules.",
+				ko: "규칙 읽기 오류, 경고 또는 개수 초과로 비밀값 및 공유 파일 동기화를 차단했습니다.",
+				en: "MCP credential sharing blocked along with other secrets and portable files: unreadable, invalid or excessive rules.",
 			} });
 		}
 		return { rules, warnings, serverContent, clientContent, server, client };
@@ -2036,7 +2208,7 @@ export default (pi: any) => {
 	 * does not have (yet: its file comes with 스킬·도우미, after the rows) has no switch to flip; then the list is written
 	 * as a whole, directly, so the role starts off once its file arrives.
 	 */
-	const writeDisabledSubagents = async (value: unknown): Promise<"done" | "direct" | { refused: string }> => {
+	const writeDisabledSubagents = async (value: unknown, record: () => void): Promise<"done" | "direct" | { refused: string }> => {
 		const list = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 		let current: string[] = [];
 		try { const raw = withDb((conn) => rawRow(conn, "disabled_subagents")); current = raw === null ? [] : list(JSON.parse(raw)); } catch { /* damaged: start from none */ }
@@ -2049,7 +2221,9 @@ export default (pi: any) => {
 			if (slash < 1 || (scope !== "global" && scope !== "project")) { missing = true; continue; }
 			const res = await own("PUT", `/configuration/subagents/${encodeURIComponent(k.slice(slash + 1))}/enabled`, { scope, enabled: !target.includes(k) });
 			if (res.status === 404) missing = true;
-			else if (!res.ok) return { refused: reason(res) };
+			else if (res.ok) record();
+			else if (res.status >= 500) throw new Error(`could not save disabled_subagents on this server (${res.status})`);
+			else return { refused: reason(res) };
 		}
 		return missing ? "direct" : "done";
 	};
@@ -2058,8 +2232,8 @@ export default (pi: any) => {
 	 * has them. A value a route refuses (a model this server does not have, a folder outside its workspace) is not
 	 * written: this server keeps its own and the key is listed in `refused`, tried again on the next sync.
 	 */
-	const applyRows = async (keys: readonly string[], values: Record<string, unknown>): Promise<{ changed: string[]; refused: { key: string; reason: string }[] }> => {
-		const changed: string[] = [];
+	// Restore passes its journal in so each completed write survives a later failure in this stage.
+	const applyRows = async (keys: readonly string[], values: Record<string, unknown>, changed: string[] = []): Promise<{ changed: string[]; refused: { key: string; reason: string }[] }> => {
 		const refused: { key: string; reason: string }[] = [];
 		const direct: string[] = [];
 		for (const key of keys) {
@@ -2067,9 +2241,10 @@ export default (pi: any) => {
 			if (withDb((conn) => rawRow(conn, key)) === (value === undefined ? null : JSON.stringify(value))) continue;
 			if (!hasApi) { direct.push(key); continue; }
 			if (key === "disabled_subagents") {
-				const r = await writeDisabledSubagents(value);
+				const record = () => { if (!changed.includes(key)) changed.push(key); };
+				const r = await writeDisabledSubagents(value, record);
 				if (r === "direct") direct.push(key);
-				else if (r === "done") changed.push(key);
+				else if (r === "done") record();
 				else refused.push({ key, reason: r.refused });
 				continue;
 			}
@@ -2082,7 +2257,7 @@ export default (pi: any) => {
 			else if (res.status === 400 || res.status === 404 || res.status === 409) refused.push({ key, reason: reason(res) });
 			else throw new Error(`could not save ${key} on this server (${res.status}: ${reason(res)})`);
 		}
-		if (direct.length) changed.push(...withDb((conn) => writeRows(conn, direct, values), { readonly: false }));
+		if (direct.length) withDb((conn) => writeRows(conn, direct, values, changed), { readonly: false });
 		if (refused.length) log(`this server refused: ${refused.map((r) => `${r.key} (${r.reason})`).join(", ")}`);
 		return { changed, refused };
 	};
@@ -2171,6 +2346,8 @@ export default (pi: any) => {
 		if (kind === "asset") return { ko: rest, en: rest };
 		if (kind === "helper") return { ko: `도우미 역할: ${rest}`, en: `Helper role: ${rest}` };
 
+		if (kind === "file") return { ko: `공유 파일: ${rest}`, en: `Portable file: ${rest}` };
+		if (kind === "key" && RESERVED_CREDENTIALS.has(rest)) return { ko: `음성 입력 키: ${rest}`, en: `Voice key: ${rest}` };
 		if (kind === "key") return { ko: `모델 API 키: ${rest}`, en: `Model API key: ${rest}` };
 		if (kind === "provider") return { ko: `모델 연결: ${rest}`, en: `Model provider: ${rest}` };
 		if (kind === "agent-ext") return { ko: `내 확장(~/.agents/extensions): ${rest}`, en: `Own extension (~/.agents/extensions): ${rest}` };
@@ -2291,7 +2468,8 @@ export default (pi: any) => {
 		warnings: SyncRuleWarning[];
 		serverWarnings: SyncRuleWarning[];
 		clientWarnings: SyncRuleWarning[];
-		gates: { syncLocalExtensions: boolean; syncSecrets: boolean; shareSecrets: boolean; allowMcpSecretPatterns: boolean };
+		gates: { syncLocalExtensions: boolean; syncSecrets: boolean; shareSecrets: boolean; allowMcpSecretPatterns: boolean; syncPortableFiles: boolean; portableDeviceCount: number };
+		voice: Record<string, string>;
 		items: DiscoveredSyncItem[];
 		syncedCount: number;
 		ignoredCount: number;
@@ -2309,6 +2487,8 @@ export default (pi: any) => {
 	const UI_TEXTAREA_MAX = 16_000;
 
 	const CATEGORY_META: readonly { ns: string; label: Text }[] = [
+		{ ns: "secrets", label: { ko: "인증 정보", en: "Credentials" } },
+		{ ns: "files", label: { ko: "공유 파일", en: "Portable files" } },
 		{ ns: "settings", label: { ko: "앱 설정", en: "App settings" } },
 		{ ns: "mcp", label: { ko: "MCP 서버", en: "MCP servers" } },
 		{ ns: "icons", label: { ko: "아이콘", en: "Icons" } },
@@ -2736,6 +2916,11 @@ export default (pi: any) => {
 				ko: `이 서버가 받아들이지 않은 항목이 있어 이 서버 값을 그대로 둡니다: ${refusedRows.map((r) => `${keyLabel(r.key).ko} (${r.reason})`).join(", ")}. 기준 서버의 모델 연결 등을 이 서버에도 맞추면 다음 동기화 때 다시 가져옵니다.`,
 				en: `This server did not accept some items and keeps its own: ${refusedRows.map((r) => `${keyLabel(r.key).en} (${r.reason})`).join(", ")}. Once it has what they need (a model connection, say), the next sync takes them.`,
 			} });
+		const pendingPortable = Object.values(lastPortable).filter(v => !["same", "configured", "applied", "local-only"].includes(v)).length;
+		if (token && pendingPortable) children.push({ type: "alert", id: "portable-pending", tone: "warning", text: {
+			ko: `음성 키 또는 공유 파일 ${pendingPortable}건을 반영하지 못했습니다. server_sync 상태에서 기기 허용 목록, 버전, 충돌 여부를 확인하세요.`,
+			en: `${pendingPortable} voice or portable file checks need attention. Check server_sync status for pairing, version and conflict details.`,
+		} });
 		if (token && unlisted.length && extEnabled) children.push({ type: "alert", id: "unlisted", tone: "warning",
 			title: { ko: "마켓플레이스에 없는 확장은 설치하지 않았습니다", en: "Extensions not in the marketplace were not installed" },
 			text: { ko: `${unlisted.join(", ")} — 기준 서버에서 복사하려면 아래 ‘직접 만든 확장도 복사’를 켜세요.`, en: `${unlisted.join(", ")} — to copy them from the primary, turn on ‘Also copy extensions you made yourself’ below.` } });
@@ -2747,6 +2932,7 @@ export default (pi: any) => {
 	const status = (): Status => {
 		const rules = activeRules();
 		return {
+			portable: lastPortable,
 			role: role(),
 			url: cfg().url,
 			intervalSeconds: cfg().interval,
@@ -2821,7 +3007,7 @@ export default (pi: any) => {
 		// Only when the follower asks: most never want them, and they are the bulkiest part.
 		// Secrets of extensions (their own settings file) go only when this server's owner allows it AND the follower asked.
 		if (plain(params) && params.extensions === true) {
-			const withSec = settings().shareSecrets === true && params.secrets === true;
+			const withSec = !local && role() === "primary" && settings().shareSecrets === true && params.secrets === true && !params.diagnostics;
 			const declared = await secretFieldsOf();
 			const all = shareable(await extensionSettings(), withSec, declared);
 			const filtered: Record<string, Record<string, unknown>> = {};
@@ -2833,7 +3019,7 @@ export default (pi: any) => {
 			}
 			snap.extensions = filtered;
 		}
-		const asked = plain(params) && Array.isArray(params.parts) ? params.parts.filter((p): p is Part => typeof p === "string" && p in PARTS) : [];
+		const asked = plain(params) && Array.isArray(params.parts) ? params.parts.filter((p): p is Part => typeof p === "string" && Object.hasOwn(PARTS, p) && (p !== "apiKeys" || (!local && role() === "primary" && !params.diagnostics))) : [];
 		// The code of extensions, for those the follower cannot get from the marketplace: only the ids it names.
 		const codeOf = plain(params) && Array.isArray(params.codeOf)
 			? params.codeOf.filter((x): x is string => typeof x === "string" && EXTENSION_ID.test(x) && x !== SELF_ID && !isIgnoredPath(rules, `extensions/${x}/code`) && !isIgnoredPath(rules, `extensions/${x}/install`)).slice(0, 50)
@@ -2874,6 +3060,211 @@ export default (pi: any) => {
 		return snap;
 	};
 	type PeerCaller = { role: string; device: string | null; extension?: string };
+	// Unlike the public snapshot, these exports require an authenticated, individually
+	// authorized pairing. A follower label, peer-discovery permission or payload ID is never proof.
+	const portableHome = (() => { try { return realpathSync(dataDir()); } catch { return dataDir(); } })();
+	const authorizedDevices = () => portableDevices(settings().portableDevices);
+	const portableCaller = (caller?: PeerCaller) => !gone && hasApi && !endpointBlocked() && role() === "primary" && !isPaused() &&
+		caller?.role === "device" && !!caller.device && caller.extension === undefined && authorizedDevices().includes(caller.device);
+	const slotOccupied = (slot: VoiceSlot) => !!withDb(db => db.query("SELECT 1 FROM credentials WHERE provider_id=?").get(slot.id));
+	const filesOn = () => settings().syncPortableFiles === true;
+	const exportPortable = async (raw: unknown, _ctx: unknown, caller?: PeerCaller) => {
+		const denied = { version: 1, denied: true };
+		if (!portableCaller(caller) || !plain(raw) || raw.version !== 1 || raw.diagnostics || raw.codeOf) return denied;
+		const rules = activeRules();
+		const bindings = raw.op === "pull" && plain(raw.voice) ? raw.voice : {};
+		const slots = VOICE_SLOTS.filter(s => settings().shareSecrets === true && voiceAllowed(rules, s.mode) && typeof bindings[s.mode] === "string");
+		try {
+			const view = slots.length ? await ownRead("/voice") : null;
+			// In particular, a revoked permission while awaiting the API is not a grant.
+			if (!portableCaller(caller)) return denied;
+			const now = activeRules();
+			const roots = filesOn() && Array.isArray(raw.roots) ? portableRoots(now).filter(r => (raw.roots as unknown[]).slice(0, 32).includes(r)) : [];
+			if (raw.op === "index") {
+				const rejected: string[] = [];
+				const files = portableList(portableHome, now, roots, rejected);
+				return { version: 1, roots, rejected, index: Object.fromEntries(Object.entries(files).map(([path, v]) => [path, itemHash(v)])) };
+			}
+			if (raw.op !== "pull") return denied;
+			const files: FileSet = Object.create(null);
+			let total = 0;
+			if (plain(raw.files)) for (const [id, hash] of Object.entries(raw.files).slice(0, FILE_COUNT)) {
+				if (id.length > 190 || !roots.includes(portableRoot(id) ?? "") || !portableFileAllowed(now, id)) continue;
+				const value = readPortable(portableHome, id);
+				if (!value || itemHash(value) !== hash || (total += Buffer.byteLength(value)) > FILE_TOTAL) continue;
+				files[id] = value;
+			}
+			const voice: Record<string, { binding: string; key: string }> = {};
+			if (plain(view) && settings().shareSecrets === true) for (const slot of slots) {
+				const target = slotTarget(slot, view);
+				if (!target || view[slot.present] !== true || !voiceAllowed(now, slot.mode) || bindings[slot.mode] !== target.binding) continue;
+				// The public API deliberately never returns a key. Read only this opted-in row, like
+				// apiKeyRows; require its own pin, never infer an origin from an incoming request.
+				const row = withDb(db => db.query("SELECT data FROM credentials WHERE provider_id=?").get(slot.id)) as { data: string } | null;
+				const v: unknown = row && JSON.parse(row.data);
+				if (plain(v) && v.type === "api_key" && v.origin === target.origin && validVoiceKey(v.key)) voice[slot.mode] = { binding: target.binding, key: v.key };
+			}
+			return { version: 1, files, voice };
+		} catch { return { version: 1, unavailable: true }; } // no credential, file or upstream errors in method logs
+	};
+	pi.registerMethod("portable", exportPortable);
+
+	const requestPortable = async (url: string, token: string, request: Record<string, unknown>) => {
+		const r = await fetch(`${url}/server-extensions/server-sync/methods/portable`, {
+			method: "POST", redirect: "error", signal: AbortSignal.timeout(5_000),
+			headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+			body: JSON.stringify({ version: 1, ...request }),
+		});
+		if (!r.ok || !r.body) { await r.body?.cancel(); throw Error(); }
+		const reader = r.body.getReader(), chunks: Uint8Array[] = [];
+		let size = 0;
+		try {
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				if ((size += value.length) > 3 * FILE_TOTAL) throw Error();
+				chunks.push(value);
+			}
+		} finally { await reader.cancel(); }
+		const result: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"))?.result;
+		if (!plain(result) || result.version !== 1 || result.unavailable) throw Error();
+		return result;
+	};
+	// Code-paired servers predating peerEpoch still need a stable baseline. The digest stays
+	// local; token replacement invalidates both the baseline and any in-flight transfer.
+	const portablePairId = (pair?: Peer | null) => pair?.peerEpoch ?? (pair ? peerIdentity(pair) : undefined);
+	const portablePeer = (url: string, token: string) => {
+		const pair = readPeer();
+		return !gone && hasApi && !endpointBlocked() && role() === "follower" && !isPaused() && !!pair?.code && pair.url === url && peerUrl() === url &&
+			pair.token === token && token.startsWith("hdt_") && privateTransport(url, true) && new URL(url).origin === url;
+	};
+	// Report only local states and publicly scoped paths. No values, URLs or key fingerprints.
+	const voiceState = (slot: VoiceSlot, view: Record<string, unknown>) => !slotTarget(slot, view) ? "no-portable-endpoint"
+		: view[slot.present] === true ? "configured" : slotOccupied(slot) ? "occupied"
+		: role() === "follower" && view.canFillCredential !== true ? "upgrade-required" : "missing";
+	const voiceInventory = async () => {
+		const result: Record<string, string> = {};
+		if (!hasApi) return result;
+		try {
+			const view = await ownRead("/voice");
+			for (const slot of VOICE_SLOTS) {
+				const path = voicePath(slot);
+				result[path] = voiceState(slot, view);
+			}
+		} catch { for (const slot of VOICE_SLOTS) result[voicePath(slot)] = "unavailable"; }
+		return result;
+	};
+	type PortableReport = Record<string, string>;
+
+	const portableSync = async (url: string, token: string, apply: boolean, changed: string[], selected?: Set<string>, pullBackup?: BackupSummary | null, filesOnly = false): Promise<PortableReport> => {
+		const report: PortableReport = {};
+		const rules = activeRules();
+		const roots = filesOn() ? portableRoots(rules).filter(root => !selected || [...selected].some(id => portableRoot(id) === root)) : [];
+		const slots = VOICE_SLOTS.filter(s => !filesOnly && wantSecrets() && voiceAllowed(rules, s.mode) && (!selected || selected.has(voicePath(s))));
+		if (!roots.length && !slots.length) return report;
+		if (isPaused()) return { portable: "paused" };
+		if (!portablePeer(url, token)) return { portable: "secure-pairing-required" };
+		if (slots.length && roots.length) {
+			const voices = await portableSync(url, token, apply, changed, new Set(slots.map(voicePath)));
+			const files = await portableSync(url, token, apply, changed, selected, pullBackup, true);
+			return { ...voices, ...files };
+		}
+		try {
+			const base = readBase(url);
+			const pairId = portablePairId(readPeer());
+			const previous = pairId && base.portable?.pair === pairId && plain(base.portable?.files) ? base.portable.files : {};
+			const synced: FileSet = Object.create(null);
+			// A partial index or a concurrent primary change is not a deletion. Keep the last
+			// confirmed hash so an untouched local copy can still update on the next pull.
+			for (const [id, hash] of Object.entries(previous)) {
+				if (portableFileAllowed(rules, id) && typeof hash === "string" && /^[a-f0-9]{32}$/.test(hash)) synced[id] = hash;
+			}
+			const pending = new Map<string, { before: string | null; hash: string }>();
+			if (roots.length) {
+				const remote = await requestPortable(url, token, { op: "index", roots });
+				if (remote.denied) return { portable: "device-not-allowed" };
+				if (!plain(remote.index) || !Array.isArray(remote.roots) || Object.keys(remote.index).length > FILE_COUNT) throw Error();
+				const shared = roots.filter(root => (remote.roots as unknown[]).includes(root));
+				if (shared.length !== roots.length) report.files = "primary-scope-excluded";
+				const rejected: string[] = [];
+				const mine = portableList(portableHome, rules, shared, rejected);
+				for (const id of Object.keys(mine)) if ((!selected || selected.has(id)) && !Object.hasOwn(remote.index, id)) report[id] = "local-only";
+				if (Array.isArray(remote.rejected)) rejected.push(...remote.rejected.slice(0, FILE_COUNT));
+				for (const id of rejected) {
+					if (typeof id === "string" && id.length <= 190 && (!selected || selected.has(id)) && shared.includes(portableRoot(id) ?? "") && portableFileAllowed(rules, id)) report[id] = "rejected-content";
+				}
+				for (const [id, hash] of Object.entries(remote.index)) {
+					if ((selected && !selected.has(id)) || id.length > 190 || !shared.includes(portableRoot(id) ?? "") || !portableFileAllowed(rules, id) || typeof hash !== "string" || !/^[0-9a-f]{32}$/.test(hash)) continue;
+					const before = readPortable(portableHome, id);
+					if (before === undefined) { report[id] = "unsafe-or-unreadable"; continue; }
+					if (hash === itemHash(before)) { synced[id] = hash; report[id] = "same"; continue; }
+					if (before !== null && previous[id] !== itemHash(before)) { report[id] = "conflict"; continue; }
+					report[id] = before === null ? "missing" : "different";
+					pending.set(id, { before, hash });
+				}
+			}
+			const bindings: FileSet = {};
+			if (slots.length) {
+				const view = await ownRead("/voice");
+				for (const slot of slots) {
+					const target = slotTarget(slot, view);
+					const state = voiceState(slot, view);
+					report[voicePath(slot)] = state;
+					if (state === "missing" && target) bindings[slot.mode] = target.binding;
+				}
+			}
+			const live = () => portablePeer(url, token) && portablePairId(readPeer()) === pairId && stable(activeRules()) === stable(rules)
+				&& (!roots.length || filesOn()) && (!slots.length || wantSecrets());
+			if (!apply) return report;
+			if (!live()) return { portable: "changed-or-excluded" };
+			const files = Object.fromEntries([...pending].map(([id, v]) => [id, v.hash]));
+			if (pending.size || Object.keys(bindings).length) {
+				const result = await requestPortable(url, token, { op: "pull", voice: bindings, files, roots });
+				if (result.denied) return { portable: "device-not-allowed" };
+				if (!plain(result.files) || !plain(result.voice) || !live()) throw Error();
+				const now = activeRules();
+				const batch = new Map<string, { before: string | null; next: string }>();
+				let bytes = 0;
+				for (const [id, { before, hash }] of pending) {
+					const next = portableJson(result.files[id]);
+					if (!filesOn() || !portableFileAllowed(now, id) || !next || itemHash(next) !== hash || readPortable(portableHome, id) !== before) { report[id] = "changed-or-excluded"; continue; }
+					if ((bytes += Buffer.byteLength(next)) > FILE_TOTAL) throw Error();
+					batch.set(id, { before, next });
+				}
+				const previousFiles = Object.fromEntries([...batch].filter(([, v]) => v.before !== null).map(([id, v]) => [id, v.before!]));
+				if (Object.keys(previousFiles).length) backupPortable("pull", previousFiles, pullBackup);
+				for (const [id, { before, next }] of batch) {
+					try {
+						if (!writePortable(portableHome, id, before, next)) { report[id] = "conflict"; continue; }
+					} catch { report[id] = "write-failed"; continue; }
+					changed.push(`file:${id}`);
+					synced[id] = itemHash(next);
+					report[id] = "applied";
+				}
+				for (const slot of slots) {
+					if (!bindings[slot.mode]) continue;
+					const v = result.voice[slot.mode], path = voicePath(slot);
+					if (!plain(v) || v.binding !== bindings[slot.mode] || !validVoiceKey(v.key)) { report[path] = "primary-missing-or-excluded"; continue; }
+					const view = await ownRead("/voice");
+					const target = slotTarget(slot, view);
+					if (!live() || !wantSecrets() || !voiceAllowed(activeRules(), slot.mode) || view.canFillCredential !== true || !target || target.binding !== v.binding || slotOccupied(slot)) {
+						report[path] = "changed-or-excluded"; continue;
+					}
+					const r = await own("POST", "/voice/credential", { mode: slot.mode, endpoint: target.endpoint, key: v.key });
+					if (!r.ok || r.body?.ok !== true) { report[path] = r.status === 409 ? "conflict" : "refused"; continue; }
+					changed.push(`key:${slot.id}`);
+					report[path] = "applied";
+				}
+			}
+			if (roots.length && live() && filesOn()) {
+				const latest = readBase(url);
+				latest.portable = { pair: pairId, files: Object.fromEntries(Object.entries(synced).slice(-1000)) };
+				writeBase(latest);
+			}
+		} catch { report.portable = "unavailable"; }
+		return report;
+	};
+
 	let syncedPeer: ((device: string, from: FollowerInfo) => boolean) | undefined;
 	let recoverPeers: ((url: string, token: string) => void) | undefined;
 	pi.registerMethod("snapshot", async (params: unknown, _ctx: unknown, caller?: PeerCaller) => {
@@ -2974,11 +3365,14 @@ export default (pi: any) => {
 		const origins: Record<string, string> = {};
 		if (settings().shareSecrets !== true) return { keys, origins };
 		const providers = await storedProviders();
-		const rows = withDb((conn) => conn.query("SELECT provider_id, data FROM credentials").all() as { provider_id: string; data: string }[]);
+		const known = hasApi ? new Set((await ownRead("/providers")).providers.filter((p: any) => p.storedCredential === "api_key").map((p: any) => p.id)) : null;
+		const placeholders = [...RESERVED_CREDENTIALS].map(() => "?").join(",");
+		const rows = withDb(conn => conn.query(`SELECT provider_id, data FROM credentials WHERE provider_id NOT IN (${placeholders})`).all(...RESERVED_CREDENTIALS) as { provider_id: string; data: string }[]);
 		for (const r of rows) {
+			if ((known && !known.has(r.provider_id)) || !/^[a-z][a-z0-9_-]{0,63}$/.test(r.provider_id)) continue;
 			try {
 				const v: unknown = JSON.parse(r.data);
-				// the voice-input keys are this server's own microphone services: not model providers, never copied
+				// Voice slots travel only on the dedicated paired channel, never as provider credentials.
 				if (!plain(v) || v.type !== "api_key" || typeof v.key !== "string" || !v.key || RESERVED_CREDENTIALS.has(r.provider_id)) continue;
 				// the address the key is for: its pin, else its connection's. A local service's key, or one whose
 				// address is unknown here, stays: it could not be matched to the right service elsewhere.
@@ -3363,8 +3757,8 @@ export default (pi: any) => {
 		for (const [g, v] of Object.entries(readDevices().shared)) if (allowed(`device/${g}`)) items[`device/${g}`] = v;
 		return items;
 	};
-	const applyAssets = async (entries: Record<string, unknown>, rules: readonly SyncRule[], before: Record<string, unknown>) => {
-		const allowed = assetPolicy(rules), changed: string[] = [];
+	const applyAssets = async (entries: Record<string, unknown>, rules: readonly SyncRule[], before: Record<string, unknown>, changed: string[] = []) => {
+		const allowed = assetPolicy(rules);
 		const valid = Object.entries(entries).filter(([id, value]) => {
 			if (id.length > 300 || !allowed(id) || itemHash(value) === itemHash(before[id])) return false;
 			const group = deviceGroup(id);
@@ -3648,7 +4042,8 @@ export default (pi: any) => {
 	 * (`POST /pairing` -> `POST /pairing/redeem`): it is worth nothing after it expires, and redeeming it mints a
 	 * revocable device token instead of handing out the admin token.
 	 */
-	pi.registerMethod("code", async () => {
+	pi.registerMethod("code", async (_params: unknown, _ctx: unknown, caller?: PeerCaller) => {
+		if (caller && (caller.role !== "admin" || caller.extension !== undefined)) throw new Error("Only an administrator can pair a server");
 		const url = publicUrl();
 		if (!url) throw new Error("this server has no address to share");
 		// An older server is asked at the address it hands out: that is the one known to answer.
@@ -3665,7 +4060,7 @@ export default (pi: any) => {
 	 */
 	const redeemPeerCode = async (url: string, value: string): Promise<string> => {
 		const res = await fetch(`${url}/pairing/redeem`, {
-			method: "POST",
+			method: "POST", redirect: "error",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify({ code: value, name: followerLabel() }),
 			signal: AbortSignal.timeout(5_000),
@@ -3707,6 +4102,7 @@ export default (pi: any) => {
 	 */
 	const syncNow = async (): Promise<string[]> => {
 		const { url, token } = cfg();
+		lastPortable = {};
 		const recover = recoverPeers; // a pull started before a denial or a policy change cannot re-arm the bridge
 		if (!url || !token) throw new Error("set the peer server URL and its admin token first");
 		const rules = activeRules();
@@ -3755,7 +4151,7 @@ export default (pi: any) => {
 		if (wantSecrets() && mayIncludeNamespace(rules, "secrets/providers")) parts.push("apiKeys");
 		if (wantLocalExtensions() && mayIncludeNamespace(rules, "agent-extensions")) parts.push("agentExtensions");
 		const res = await fetch(`${url}/server-extensions/server-sync/methods/snapshot`, {
-			method: "POST",
+			method: "POST", redirect: "error",
 			headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
 			body: JSON.stringify({
 				...(withExtensions ? { extensions: true, ...(wantSecrets() && mayIncludeNamespace(rules, "secrets/extensions") ? { secrets: true } : {}) } : {}),
@@ -3966,7 +4362,7 @@ export default (pi: any) => {
 		if (parts.includes("serverExtensions") && Array.isArray(env.serverExtensions)) {
 			const fetchCode = async (ids: string[]): Promise<InstalledExtension[]> => {
 				const r = await fetch(`${url}/server-extensions/server-sync/methods/snapshot`, {
-					method: "POST",
+					method: "POST", redirect: "error",
 					headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
 					body: JSON.stringify({ codeOf: ids }),
 					signal: AbortSignal.timeout(30_000),
@@ -4071,11 +4467,11 @@ export default (pi: any) => {
 		for (const kind of Object.keys(base.items) as Kind[]) if (!planned.includes(kind)) delete base.items[kind];
 		base.seen = twoWay ? [...planned] : base.seen.filter((k) => planned.includes(k));
 		writeBase(base);
-		if (changed.length) commitBackup("pull", changed, before);
+		const pullBackup = changed.length ? commitBackup("pull", changed, before) : null;
 		// Then what changed here goes up. A failure leaves the history as it was, so the next sync tries again.
 		const sendUp = async (params: Record<string, unknown>): Promise<{ applied: string[]; hashes: Partial<Record<Kind, Record<string, string>>> }> => {
 			const r = await fetch(`${url}/server-extensions/server-sync/methods/push`, {
-				method: "POST",
+				method: "POST", redirect: "error",
 				headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
 				body: JSON.stringify(params),
 				signal: AbortSignal.timeout(30_000),
@@ -4165,6 +4561,9 @@ export default (pi: any) => {
 			}
 			changed.push(...copied);
 		}
+		const pairId = portablePairId(readPeer());
+		const portable = await portableSync(url, token, true, changed, undefined, pullBackup);
+		if (cfg().url === url && cfg().token === token && portablePairId(readPeer()) === pairId) lastPortable = portable;
 		if (recover && recover === recoverPeers && !res.redirected && body.result?.peerReady === true) recover(url, token);
 		return changed;
 	};
@@ -4325,9 +4724,8 @@ export default (pi: any) => {
 	};
 
 	/** The apps' extension list and on/off states, through `/client-settings` so open apps reload them. */
-	const applyClientExtensions = async (theirs: { list?: unknown; states?: unknown }, rules?: readonly SyncRule[]): Promise<string[]> => {
+	const applyClientExtensions = async (theirs: { list?: unknown; states?: unknown }, rules?: readonly SyncRule[], changed: string[] = []): Promise<string[]> => {
 		const current = await clientExtensionRows();
-		const changed: string[] = [];
 		const itemId = (x: unknown): string => (plain(x) && plain(x.manifest) && typeof x.manifest.id === "string" ? x.manifest.id : "");
 		let targetList = theirs.list;
 		let targetStates = theirs.states;
@@ -4396,9 +4794,8 @@ export default (pi: any) => {
 	/** Whether this server holds keys for a connection (its saved key, or key rows listed by `GET /configuration`). */
 	const hasProviderKeys = async (id: string, row: Record<string, unknown>): Promise<boolean> =>
 		(Array.isArray(row.keys) && row.keys.length > 0) || (await storedKeys()).has(id);
-	const applyProviders = async (theirs: Record<string, Record<string, unknown>>): Promise<string[]> => {
+	const applyProviders = async (theirs: Record<string, Record<string, unknown>>, changed: string[] = []): Promise<string[]> => {
 		const mine = await providerRows();
-		const changed: string[] = [];
 		const all = await storedProviders();
 		const rules = activeRules();
 		for (const [id, value] of Object.entries(theirs)) {
@@ -4511,7 +4908,7 @@ export default (pi: any) => {
 	const commitBackup = (reasonKind: BackupReason, changed: readonly string[], before: BackupSnapshot): BackupSummary | null => {
 		const rec: Omit<BackupRecord, "id" | "at"> = { reason: reasonKind, summary: [] };
 		for (const k of changed) {
-			if (k.startsWith("up:") || k.startsWith("srv:") || k.startsWith("key:") || k.startsWith("agent-ext:")) continue;
+			if (k.startsWith("file:") || k.startsWith("up:") || k.startsWith("srv:") || k.startsWith("key:") || k.startsWith("agent-ext:")) continue;
 			if (k.startsWith("ext:")) {
 				const id = k.slice(4);
 				// an extension whose secret fields are unknown is left out of the backup entirely
@@ -4567,107 +4964,133 @@ export default (pi: any) => {
 			providers: !!target.providers,
 		});
 		const restored: string[] = [];
-		if (target.rows && Object.keys(target.rows).length) {
-			// Merged into what is here now, like a pull: this server's secrets, local MCP servers and per-project
-			// parts stay (a backup from before 0.21 may still hold them whole: they are projected first).
-			const rules = activeRules();
-			const now = withDb((conn) => readSettings(conn, Object.keys(target.rows!)));
-			const rowKeys: string[] = [];
-			const vals: Record<string, unknown> = {};
-			for (const [k, raw] of Object.entries(target.rows)) {
-				if (!syncableKey(k) || rowStays(rules, k, now[k])) continue;
-				if (k === "mcp_servers") {
-					const curMap = mcpMap(now[k]);
-					// this machine's own servers, and any server holding this server's own header, stay through a restore
-					const accepted = Object.fromEntries(Object.entries(mcpMap(raw)).filter(([, e]) => !localMcp(e)));
-					const kept = Object.fromEntries(Object.entries(curMap).filter(([n, e]) => localMcp(e) || (mcpHasSecret(e) && !(n in accepted))));
-					const fromBackup = Object.fromEntries(Object.entries(accepted).map(([n, e]) => [n, mcpMerged(e, curMap[n], false)]));
+		const restoreOrdinary = async () => {
+			if (target.rows && Object.keys(target.rows).length) {
+				// Merged into what is here now, like a pull: this server's secrets, local MCP servers and per-project
+				// parts stay (a backup from before 0.21 may still hold them whole: they are projected first).
+				const rules = activeRules();
+				const now = withDb((conn) => readSettings(conn, Object.keys(target.rows!)));
+				const rowKeys: string[] = [];
+				const vals: Record<string, unknown> = {};
+				for (const [k, raw] of Object.entries(target.rows)) {
+					if (!syncableKey(k) || rowStays(rules, k, now[k])) continue;
+					if (k === "mcp_servers") {
+						const curMap = mcpMap(now[k]);
+						// this machine's own servers, and any server holding this server's own header, stay through a restore
+						const accepted = Object.fromEntries(Object.entries(mcpMap(raw)).filter(([, e]) => !localMcp(e)));
+						const kept = Object.fromEntries(Object.entries(curMap).filter(([n, e]) => localMcp(e) || (mcpHasSecret(e) && !(n in accepted))));
+						const fromBackup = Object.fromEntries(Object.entries(accepted).map(([n, e]) => [n, mcpMerged(e, curMap[n], false)]));
+						rowKeys.push(k);
+						vals[k] = mcpArray(now[k], { ...fromBackup, ...kept });
+						continue;
+					}
+					const v = raw === null ? undefined : backupRow(k, raw) ?? undefined;
+					const merged = withLocalParts(k, v, now[k]);
+					if (merged === MALFORMED) continue;
 					rowKeys.push(k);
-					vals[k] = mcpArray(now[k], { ...fromBackup, ...kept });
-					continue;
+					if (merged !== undefined) vals[k] = merged;
 				}
-				const v = raw === null ? undefined : backupRow(k, raw) ?? undefined;
-				const merged = withLocalParts(k, v, now[k]);
-				if (merged === MALFORMED) continue;
-				rowKeys.push(k);
-				if (merged !== undefined) vals[k] = merged;
+				await applyRows(rowKeys, vals, restored);
 			}
-			const res = await applyRows(rowKeys, vals);
-			restored.push(...res.changed);
-		}
-		if (target.extensions) {
-			const all = await extensionSettings();
-			const declared = await secretFieldsOf();
-			for (const [extId, pub] of Object.entries(target.extensions)) {
-				if (extId === SELF_ID || !EXTENSION_ID.test(extId) || !plain(pub) || undeclared(declared, extId)) continue;
-				const current = all[extId];
-				// this server's secrets, machine-bound values and token-bound address stay (as in a pull)
-				const next = extensionMerged(extensionPublic(pub, false, declared[extId]), current, false, declared[extId]);
-				if (sameObject(current, next)) continue;
-				const res = await own("PUT", `/extensions/${extId}/settings`, { settings: next });
-				if (!res.ok) throw new Error(`could not restore the settings of ${extId} (${res.status})`);
-				restored.push(`ext:${extId}`);
+			if (target.extensions) {
+				const all = await extensionSettings();
+				const declared = await secretFieldsOf();
+				for (const [extId, pub] of Object.entries(target.extensions)) {
+					if (extId === SELF_ID || !EXTENSION_ID.test(extId) || !plain(pub) || undeclared(declared, extId)) continue;
+					const current = all[extId];
+					// this server's secrets, machine-bound values and token-bound address stay (as in a pull)
+					const next = extensionMerged(extensionPublic(pub, false, declared[extId]), current, false, declared[extId]);
+					if (sameObject(current, next)) continue;
+					const res = await own("PUT", `/extensions/${extId}/settings`, { settings: next });
+					if (!res.ok) throw new Error(`could not restore the settings of ${extId} (${res.status})`);
+					restored.push(`ext:${extId}`);
+				}
 			}
-		}
-		if (target.clientExtensions) restored.push(...(await applyClientExtensions(target.clientExtensions)));
-		const home = agentsHome();
-		if (target.skills) {
-			const toApply: Record<string, FileSet> = {};
-			for (const [name, files] of Object.entries(target.skills)) {
-				if (!SAFE_NAME.test(name)) continue;
-				if (files === null) {
-					// the skill came with that sync: its synced files go, the folder only if nothing of this machine is left
-					const dir = join(home, ".agents", "skills", name);
-					try {
-						if (existsSync(dir) && !lstatSync(dir).isSymbolicLink()) {
-							if (applyFolders(join(home, ".agents", "skills"), { [name]: {} }, "skill").length) restored.push(`skill:${name}`);
+			if (target.clientExtensions) await applyClientExtensions(target.clientExtensions, undefined, restored);
+			const home = agentsHome();
+			if (target.skills) {
+				const toApply: Record<string, FileSet> = {};
+				for (const [name, files] of Object.entries(target.skills)) {
+					if (!SAFE_NAME.test(name)) continue;
+					if (files === null) {
+						// the skill came with that sync: its synced files go, the folder only if nothing of this machine is left
+						const dir = join(home, ".agents", "skills", name);
+						if (existsSync(dir) && lstatSync(dir).isDirectory()) {
+							applyFolders(join(home, ".agents", "skills"), { [name]: {} }, "skill", undefined, true, restored);
 							if (!readdirSync(dir).length) rmSync(dir, { recursive: true, force: true });
 						}
-					} catch { /* ignore */ }
-				} else if (plain(files)) toApply[name] = files;
+					} else if (plain(files)) toApply[name] = files;
+				}
+				if (Object.keys(toApply).length) applyFolders(join(home, ".agents", "skills"), toApply, "skill", undefined, true, restored);
 			}
-			if (Object.keys(toApply).length) restored.push(...applyFolders(join(home, ".agents", "skills"), toApply, "skill"));
-		}
-		if (target.assets) restored.push(...await applyAssets(target.assets, activeRules(), before.assets));
-		if (target.subagents) {
-			const toApply: FileSet = {};
-			for (const [file, text] of Object.entries(target.subagents)) {
-				if (!SAFE_NAME.test(file) || !/\.md$/.test(file)) continue;
-				if (text === null) {
-					const path = join(home, ".agents", "subagents", file);
-					if (existsSync(path)) { rmSync(path, { force: true }); restored.push(`helper:${file.replace(/\.md$/, "")}`); }
-				} else if (typeof text === "string") toApply[file] = text;
+			if (target.assets) await applyAssets(target.assets, activeRules(), before.assets, restored);
+			if (target.subagents) {
+				const toApply: FileSet = {};
+				for (const [file, text] of Object.entries(target.subagents)) {
+					if (!SAFE_NAME.test(file) || !/\.md$/.test(file)) continue;
+					if (text === null) {
+						const path = join(home, ".agents", "subagents", file);
+						if (existsSync(path)) { rmSync(path, { force: true }); restored.push(`helper:${file.replace(/\.md$/, "")}`); }
+					} else if (typeof text === "string") toApply[file] = text;
+				}
+				if (Object.keys(toApply).length) applyFiles(join(home, ".agents", "subagents"), toApply, /\.md$/, "helper", restored);
 			}
-			if (Object.keys(toApply).length) restored.push(...applyFiles(join(home, ".agents", "subagents"), toApply, /\.md$/, "helper"));
-		}
-		if ("agentsMd" in target) {
-			const path = join(home, ".agents", "AGENTS.md");
-			if (typeof target.agentsMd === "string") restored.push(...applyText(path, target.agentsMd, "agents-md"));
-			else if (target.agentsMd === null && existsSync(path)) { rmSync(path, { force: true }); restored.push("agents-md"); }
-		}
-		if (target.providers) {
-			const toApply: Record<string, Record<string, unknown>> = {};
-			const current = await providerRows();
-			for (const [pid, val] of Object.entries(target.providers)) {
-				if (!/^[a-z][a-z0-9_-]{0,63}$/.test(pid)) continue;
-				if (val === null) {
-					// a connection that has keys now is not removed by a restore: deleting it would delete them
-					if (pid in current && (await hasProviderKeys(pid, (await storedProviders())[pid] ?? {}))) { log(`restore kept ${pid}: it holds keys`); continue; }
-					if (pid in current) {
-						if (hasApi) {
-							const res = await own("DELETE", `/configuration/providers/${pid}`);
-							if (res.ok || res.status === 404) restored.push(`provider:${pid}`);
-						} else {
-							withDb((conn) => { conn.query("DELETE FROM custom_providers WHERE id = ?").run(pid); }, { readonly: false });
-							restored.push(`provider:${pid}`);
+			if ("agentsMd" in target) {
+				const path = join(home, ".agents", "AGENTS.md");
+				if (typeof target.agentsMd === "string") restored.push(...applyText(path, target.agentsMd, "agents-md"));
+				else if (target.agentsMd === null && existsSync(path)) { rmSync(path, { force: true }); restored.push("agents-md"); }
+			}
+			if (target.providers) {
+				const toApply: Record<string, Record<string, unknown>> = {};
+				const current = await providerRows();
+				for (const [pid, val] of Object.entries(target.providers)) {
+					if (!/^[a-z][a-z0-9_-]{0,63}$/.test(pid)) continue;
+					if (val === null) {
+						// a connection that has keys now is not removed by a restore: deleting it would delete them
+						if (pid in current && (await hasProviderKeys(pid, (await storedProviders())[pid] ?? {}))) { log(`restore kept ${pid}: it holds keys`); continue; }
+						if (pid in current) {
+							if (hasApi) {
+								const res = await own("DELETE", `/configuration/providers/${pid}`);
+								if (res.ok || res.status === 404) restored.push(`provider:${pid}`);
+							} else {
+								withDb((conn) => { conn.query("DELETE FROM custom_providers WHERE id = ?").run(pid); }, { readonly: false });
+								restored.push(`provider:${pid}`);
+							}
 						}
-					}
-				} else if (plain(val)) toApply[pid] = val;
+					} else if (plain(val)) toApply[pid] = val;
+				}
+				if (Object.keys(toApply).length) await applyProviders(toApply, restored);
 			}
-			if (Object.keys(toApply).length) restored.push(...(await applyProviders(toApply)));
+		};
+		let undo: BackupSummary | null = null;
+		try { await restoreOrdinary(); }
+		finally { if (restored.length) undo = commitBackup("restore", restored, before); }
+		// A failed file write must never strand settings already restored without an undo.
+		// Save the ordinary changes first, then add all safe file before-images to that record.
+		if (target.portable && filesOn() && role() === "follower") {
+			const rules = activeRules();
+			const current: FileSet = Object.create(null);
+			const next: FileSet = Object.create(null);
+			for (const [id, value] of Object.entries(target.portable)) {
+				if (!portableFileAllowed(rules, id) || portableJson(value) !== value) continue;
+				const here = readPortable(portableHome, id);
+				if (!here || here === value) continue;
+				current[id] = here;
+				next[id] = value;
+			}
+			if (Object.keys(next).length) {
+				backupPortable("restore", current, undo);
+				const failed: string[] = [];
+				for (const [id, value] of Object.entries(next)) {
+					try {
+						if (writePortable(portableHome, id, current[id]!, value)) { restored.push(`file:${id}`); continue; }
+					} catch { /* report a path only, never local exception text */ }
+					failed.push(id);
+				}
+				if (failed.length) throw new Error(`partial restore; undo saved; failed files: ${failed.join(", ")}`);
+			}
 		}
 		if (restored.length) {
-			commitBackup("restore", restored, before);
 			log(`restored from backup ${target.id}: ${restored.join(", ")}`);
 			lastApplied = restored.map((k) => `restore:${k}`);
 			pi.emit(null, "synced", { keys: lastApplied, at: Date.now(), from: "restore" }, { ephemeral: true });
@@ -4758,6 +5181,9 @@ export default (pi: any) => {
 			const a = files === null ? null : { ko: `파일 ${Object.keys(files).length}개`, en: `${Object.keys(files).length} files` };
 			if (JSON.stringify(c) !== JSON.stringify(a)) rows.push({ id: `r${rows.length}`, cells: [keyLabel(`skill:${name}`), c ?? { ko: "(없음)", en: "(none)" }, a ?? { ko: "(없음)", en: "(none)" }] });
 		}
+		if (filesOn() && role() === "follower") for (const [id, v] of Object.entries(target.portable ?? {})) {
+			if (portableFileAllowed(activeRules(), id) && portableJson(v) === v) add(`file:${id}`, itemHash(readPortable(portableHome, id)), itemHash(v));
+		}
 		for (const [id, v] of Object.entries(target.assets ?? {})) add(`asset:${id}`, itemHash(cur.assets[id]) || null, itemHash(v) || null);
 		for (const [file, text] of Object.entries(target.subagents ?? {})) add(`helper:${file.replace(/\.md$/, "")}`, cur.subagents[file] ?? null, text);
 		if ("agentsMd" in target) add("agents-md", cur.agentsMd, target.agentsMd ?? null);
@@ -4785,12 +5211,24 @@ export default (pi: any) => {
 			"home-path": "built-in: folder on this machine", stdio: "built-in: program started on this machine", never: "built-in: this server's own state",
 		};
 		const credentialsOn = role() === "primary" ? settings().shareSecrets === true : wantSecrets();
+		const canPair = role() === "primary" ? authorizedDevices().length > 0 : portablePeer(cfg().url, cfg().token);
+		const voice = await voiceInventory();
 		const bySecretRule = (path: string) => credentialsOn && mcpSecretRule(rules, path.slice("secrets/mcp/".length), allowMcpSecretPatterns()) && !local.has(path.slice("secrets/".length));
 		const evalPath = (path: string): { ignored: boolean; matchedBy: string | null; source: RuleSource | null } => {
 			const cMatch = clientRules.length ? matchSyncPath(clientRules, path) : { ignored: false, matchedBy: null };
 			const sMatch = matchSyncPath(serverRules, path);
 			const bMatch = matchSyncPath(builtinRules, path);
 			const why = local.get(path);
+			if (path.startsWith("secrets/") && warnings.length && matchSyncPath(rules, path).ignored) return { ignored: true, matchedBy: "built-in: check rule warnings", source: "builtin" };
+			if (path.startsWith("secrets/voice/")) {
+				const slot = VOICE_SLOTS.find(s => voicePath(s) === path);
+				if (!slot || !canPair || !credentialsOn || !voiceAllowed(rules, slot.mode) || !["missing", "configured"].includes(voice[path] ?? ""))
+					return { ignored: true, matchedBy: "built-in: needs an authorized pairing, secrets switch, portable voice settings and exact slot rule", source: "builtin" };
+			} else if (path.startsWith("files/") && (!filesOn() || !canPair || !portableFileAllowed(rules, path))) {
+				return { ignored: true, matchedBy: "built-in: requires an authorized pairing, file switch, scoped portable JSON rule and safe path", source: "builtin" };
+			} else if (path.startsWith("secrets/") && (!credentialsOn || !/^secrets\/(providers|extensions|mcp)\//.test(path) || (path.startsWith("secrets/providers/") && RESERVED_CREDENTIALS.has(path.split("/")[2]!)) || path.startsWith(`secrets/extensions/${SELF_ID}/`) || path === `secrets/extensions/${SELF_ID}`)) {
+				return { ignored: true, matchedBy: "built-in: unsupported credential or secrets disabled", source: "builtin" };
+			}
 			if (path.startsWith("secrets/mcp/") && !bySecretRule(path)) {
 				return { ignored: true, matchedBy: "built-in: requires a portable MCP, secrets switch and literal opt-in or enabled MCP pattern", source: "builtin" };
 			}
@@ -4825,6 +5263,12 @@ export default (pi: any) => {
 		let present: string[] = [];
 		try { present = withDb((conn) => (conn.query("SELECT key FROM settings ORDER BY key").all() as { key: string }[]).map((r) => r.key)); } catch { /* none */ }
 		for (const k of present) if (KEY.test(k) && NEVER_SYNCED.has(k)) { local.set(`settings/${k}`, "never"); pushItem(`settings/${k}`); }
+		for (const slot of VOICE_SLOTS) pushItem(voicePath(slot));
+		if (filesOn()) {
+			try {
+				for (const id of Object.keys(portableList(portableHome, rules, portableRoots(rules))).sort()) pushItem(id);
+			} catch { warnings.push({ line: 0, raw: "", message: { ko: "공유 파일의 경로나 크기 제한을 확인하세요.", en: "Check portable file paths and size limits." } }); }
+		}
 		// 2. Individual MCP servers.
 		for (const [name, e] of Object.entries(mcpMap(settingsRows.mcp_servers)).sort(([a], [b]) => a.localeCompare(b))) {
 			if (localMcp(e)) local.set(`mcp/${name}`, e.transport === "stdio" || e.command ? "stdio" : machineBound(e.url) ?? "non-portable MCP");
@@ -4837,7 +5281,18 @@ export default (pi: any) => {
 			for (const e of await installedServerExtensions()) extIds.add(e.id);
 		} catch { /* ignore */ }
 		try {
-			for (const id of Object.keys(shareable(await extensionSettings()))) extIds.add(id);
+			const declared = await secretFieldsOf();
+			for (const [id, values] of Object.entries(await extensionSettings())) {
+				if (id === SELF_ID || !EXTENSION_ID.test(id)) continue;
+				extIds.add(id);
+				if (undeclared(declared, id)) continue;
+				for (const k of new Set([...Object.keys(values), ...(declared[id] ?? [])])) {
+					if (!/^[a-zA-Z][a-zA-Z0-9_-]{0,79}$/.test(k) || !isSecretField(k, declared[id], values[k])) continue;
+					const path = `secrets/extensions/${id}/${k}`;
+					if (isIgnoredPath(rules, `extensions/${id}/settings`) || isIgnoredPath(rules, `secrets/extensions/${id}`) || machineBound(values[k])) local.set(path, "never");
+					pushItem(path);
+				}
+			}
 		} catch { /* ignore */ }
 		try {
 			const c = await clientExtensionRows();
@@ -4908,6 +5363,17 @@ export default (pi: any) => {
 				if (v.icon || imageRefs(v).size) pushItem(`providers/${id}/icons`);
 			}
 		} catch { /* ignore */ }
+		// Discover identifiers only; never treat a new credential type as a model provider by default.
+		try {
+			const ids = withDb(db => db.query("SELECT provider_id FROM credentials ORDER BY provider_id LIMIT 200").all()) as { provider_id: string }[];
+			const catalog = hasApi && ids.length ? (await ownRead("/providers"))?.providers : [];
+			for (const { provider_id: id } of ids) {
+				if (RESERVED_CREDENTIALS.has(id) || !/^[a-z][a-z0-9_-]{0,63}$/.test(id)) continue;
+				const path = `secrets/providers/${id}`;
+				if (local.has(`providers/${id}`) || !Array.isArray(catalog) || !catalog.some(p => p.id === id && p.storedCredential === "api_key")) local.set(path, "never");
+				pushItem(path);
+			}
+		} catch { /* no credential table or catalog */ }
 		// 8. ~/.agents/extensions (local agent extensions).
 		const agentExtDir = join(home, ".agents", "extensions");
 		for (const file of Object.keys(readFiles(agentExtDir, /\.(ts|js|mjs)$/)).sort()) pushItem(`agent-extensions/${file}`);
@@ -4927,11 +5393,13 @@ export default (pi: any) => {
 			warnings,
 			serverWarnings: sParsed.warnings,
 			clientWarnings: cParsed.warnings,
+			voice,
 			gates: {
 				syncLocalExtensions: wantLocalExtensions(),
 				syncSecrets: wantSecrets(),
 				shareSecrets: settings().shareSecrets === true,
 				allowMcpSecretPatterns: allowMcpSecretPatterns(),
+				syncPortableFiles: filesOn(), portableDeviceCount: authorizedDevices().length,
 			},
 			items,
 			syncedCount,
@@ -4991,7 +5459,8 @@ export default (pi: any) => {
 		const paths = plain(params) && Array.isArray(params.paths) ? params.paths.filter((x): x is string => typeof x === "string").slice(0, MAX_KEYS) : undefined;
 		return inspectRules(content !== undefined ? { content, scope } : undefined, paths);
 	});
-	pi.registerMethod("setRules", async (params: unknown) => {
+	pi.registerMethod("setRules", async (params: unknown, _ctx: unknown, caller?: PeerCaller) => {
+		if (caller && (caller.role !== "admin" || caller.extension !== undefined)) throw new Error("Only an administrator can change sync rules");
 		if (!plain(params) || typeof params.content !== "string") throw new Error("content (string) is required");
 		return saveRulesContent(params.content, parseScope(params.scope));
 	});
@@ -5192,7 +5661,7 @@ export default (pi: any) => {
 		operations.unshift({ at: Date.now(), action, result, count });
 		operations.length = Math.min(operations.length, 40);
 	};
-	const safeStatus = () => ({ role: role(), paused: isPaused(), busy, lastSyncAt, lastApplied, failures, peer: peerStatus(),
+	const safeStatus = () => ({ portable: lastPortable, role: role(), paused: isPaused(), busy, lastSyncAt, lastApplied, failures, peer: peerStatus(),
 		lastError: !lastError ? null : /refused the token/.test(lastError) ? "auth-required" : "sync-failed",
 		...(role() === "primary" ? { followers: followerList().map(f => ({ name: f.name, lastSyncAt: f.lastAt, silent: followerSilent(f) })) }
 			: { configured: !!cfg().url && !!cfg().token, intervalSeconds: cfg().interval }) });
@@ -5207,7 +5676,7 @@ export default (pi: any) => {
 		const request = { diagnostics: action, extensions: true, parts: ["assets", "skills", "subagents", "agentsMd", "providers", "serverExtensions", "clientExtensions"] };
 		const here = await snapshot(request, true);
 		const declared = await secretFieldsOf();
-		if (role() === "primary") return { ...safeStatus(), error: "follower-required", icons: here.diagnostics?.icons };
+		if (role() === "primary") return { ...safeStatus(), error: "follower-required", icons: here.diagnostics?.icons, voice: await voiceInventory() };
 		if (!token || !url) return { error: "auth-required" };
 		const offerSkillFiles = Object.entries(here.environment?.skills ?? {}).flatMap(([id, files]) => Object.keys(files).map(rel => `${id}/${rel}`));
 		const paths = [...indexSnapshot(here, rules, new Set(), declared).keys()];
@@ -5265,7 +5734,19 @@ export default (pi: any) => {
 			items.push({ path, primaryHash: blocked ? null : p?.hash ?? null, followerHash: blocked ? null : f?.hash ?? null, reason, repairable,
 				...(action === "diagnose" && path.startsWith("icons/mcp/") ? { primaryCatalog: primary.diagnostics?.icons?.[path] ?? null, followerCatalog: here.diagnostics?.icons?.[path] ?? null } : {}) });
 		}
-		const report = { role: "follower", items, ...(action === "repair" ? { dryRun: !apply, planned: [...plan.keys()] } : {}) };
+		const extra: PortableReport = action === "repair" ? {} : await portableSync(url, token, false, [], selected);
+		if (action !== "repair") {
+			for (const [path, state] of Object.entries(await voiceInventory())) {
+				if ((!selected || selected.has(path)) && !(path in extra)) extra[path] = state;
+			}
+			for (const [path, reason] of Object.entries(extra)) {
+				if ((selected && !selected.has(path)) || (!path.startsWith("files/") && !path.startsWith("secrets/voice/"))) continue;
+				const existing = items.findIndex(i => i.path === path);
+				if (existing !== -1) items.splice(existing, 1);
+				items.push({ path, primaryHash: null, followerHash: null, reason, repairable: false });
+			}
+		}
+		const report = { role: "follower", items, ...(action === "repair" ? { dryRun: !apply, planned: [...plan.keys()] } : { portable: extra }) };
 		if (!apply || !plan.size) return report;
 		return { ...report, ...await repair(plan, local, rules, url, base, hidden) };
 	};
@@ -5371,7 +5852,7 @@ export default (pi: any) => {
 			if (busy) return { error: "busy" };
 			if (action === "sync") {
 				if (role() !== "follower" || isPaused()) return { error: isPaused() ? "paused" : "follower-required" };
-				return { applied: (await manualSync()).applied };
+				return { applied: (await manualSync()).applied, portable: lastPortable };
 			}
 			if (!["compare", "diagnose", "repair"].includes(action)) return { error: "unknown-action" };
 			busy = true;
@@ -5411,6 +5892,7 @@ export default (pi: any) => {
 				"On each server, `extension-data/server-sync/syncignore` (scope='server', default for agent edits) runs first and `syncignore.ui` (scope='client', edited from the app UI) applies on top; last matching rule wins and !pattern re-includes.",
 				"Workflow: 1) Call action='inspect' first to see this server's role, exact file paths, active rules, security gates, and every discovered item's canonical path and synced status. 2) Edit with scope='server' by default (action='add'/'remove' with `patterns` for incremental edits, action='set' with full `content`, action='reset' for defaults, or action='test' to dry-run).",
 				"Namespaces: settings/<key>, mcp/<name>, extensions/<id>[/{install,settings,client,code}], skills/<name>[/<file>], subagents/<name>[/<file>], templates/<name>, icons/{mcp,tools,client,server}/<name>.png, client/{favModels,favSkills}, device/{shortcuts,voice,display,sound,input}, agents-md, providers/<id>[/icons], agent-extensions/<name>, secrets/providers/<id>, secrets/extensions/<id>[/<key>], secrets/mcp/<name> (both secret switches + winning literal !secrets/mcp/<name> on each side; scoped !secrets/mcp/** or name globs additionally require allowMcpSecretPatterns on BOTH sides and matching URLs; never !secrets/**).",
+				"Scoped opt-ins: secrets/voice/{file,realtime} needs a winning literal !rule, voice settings and secrets switches on both sides. files/portable/<folder>/** and files/extension-data/<id>/portable/** need !rules under a literal scope plus syncPortableFiles on both. Both features require a pairing authorized in portableDevices on the primary. Primary to follower only. Never sync tokens, databases or runtime directories as files.",
 				"Security switches (syncLocalExtensions, syncSecrets, shareSecrets, allowMcpSecretPatterns) and NEVER_SYNCED keys cannot be bypassed by ! rules.",
 			].join(" "),
 			parameters: T.Object({
@@ -5471,7 +5953,8 @@ export default (pi: any) => {
 		if (!id) throw new Error("no backup to preview");
 		return previewBackup(id);
 	});
-	pi.registerMethod("restore", async (params: unknown) => {
+	pi.registerMethod("restore", async (params: unknown, _ctx: unknown, caller?: PeerCaller) => {
+		if (caller && (caller.role !== "admin" || caller.extension !== undefined)) throw new Error("Only an administrator can restore a backup");
 		if (busy) throw new Error("sync is busy");
 		busy = true;
 		try { return await manualRestore(params); } finally { busy = false; showStatus(); }
@@ -5679,7 +6162,8 @@ export default (pi: any) => {
 
 	/** What the page's buttons and fields do. */
 	if (hasPanel && typeof pi.ui.onEvent === "function") {
-		pi.ui.onEvent(async (e: { type: string; id: string; value?: unknown; values?: Record<string, unknown> }) => {
+		pi.ui.onEvent(async (e: { type: string; id: string; value?: unknown; values?: Record<string, unknown> }, caller?: PeerCaller) => {
+			if (caller && (caller.role !== "admin" || caller.extension !== undefined) && !(e.type === "action" && e.id === "sync")) throw new Error("Only an administrator can change sync settings");
 			if (await onDeviceEvent(e)) return;
 			if (e.type === "change") {
 				if (e.id === "backup-select" && typeof e.value === "string") {
@@ -5741,6 +6225,7 @@ export default (pi: any) => {
 				writeBase(null);
 				lastSyncAt = null;
 				lastApplied = [];
+				lastPortable = {};
 				lastError = null;
 				confirmRestoreId = null;
 				previewRowsCache = null;
@@ -5855,8 +6340,8 @@ export default (pi: any) => {
 	const endpointFile = join(dirname(peerFile()), "peer-endpoint");
 	const endpoint = () => codeDigest(JSON.stringify([role(), settings().remoteUrl ?? ""]));
 	let lastEndpoint: string | undefined;
-	let endpointWriteFailed = false;
-	const endpointBlocked = () => resetPending || endpointWriteFailed;
+
+	portableReady = true;
 	try { lastEndpoint = readFileSync(endpointFile, "utf8").trim(); }
 	catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") lastEndpoint = ""; }
 	const checkEndpoint = () => {

@@ -3,7 +3,8 @@
 // Each side gets a stand-in for its own server's routes that stores what a real one stores (normalizing like it does).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { linkSync, symlinkSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import factory from "./index.ts";
@@ -178,7 +179,7 @@ const settingsOf = (initial: Record<string, unknown>) => {
 const unloads = new Set<() => void>();
 /** One instance on one side, with `pi.api` and `pi.server` (unless `old`). */
 const boot = (s: Side, initial: Record<string, unknown>, o: { urls?: string[]; panels?: string[]; request?: ReturnType<typeof routes> } = {}) => {
-	let event!: (e: { type: string; id: string; value?: unknown }) => Promise<void>;
+	let event!: (e: { type: string; id: string; value?: unknown }, caller?: { role: string; device: string | null }) => Promise<void>;
 	const methods = new Map<string, (p?: unknown) => unknown>();
 	const { settings, api } = settingsOf(initial);
 	const hooks: (() => void)[] = [];
@@ -541,6 +542,163 @@ describe("the primary lists the followers that pull from it", () => {
 		// a follower never lists anyone
 		expect("followers" in (f.methods.get("status")!() as object)).toBe(false);
 		f.unload();
+	});
+});
+
+describe("private channel", () => {
+	test("a partial restore keeps one undo even if a later route refuses the change", async () => {
+		const a = side("partial-restore");
+		mkdirSync(join(a.data, "extensions"));
+		const current = { auto: true, model: null, thresholdPercent: 90 };
+		setRow(a, "compaction", current);
+		const state = boot(a, { role: "follower" }, { request: async (method, path, body) => {
+			if (path === "/extensions/demo/settings" && method === "PUT") return fail(503, "unavailable");
+			return routes(a)(method, path, body);
+		} });
+		try {
+			const backup = { id: "1-aa", at: 1, reason: "pull", summary: ["compaction", "ext:demo"], rows: { compaction: { ...current, auto: false } }, extensions: { demo: { color: "dark" } } };
+			write(join(state.dataDir, "backups", `${backup.id}.json`), JSON.stringify(backup));
+			await expect(state.methods.get("restore")!({ id: backup.id })).rejects.toThrow("could not restore the settings of demo");
+			expect(row(a, "compaction").auto).toBe(false);
+			await state.methods.get("restore")!({});
+			expect(row(a, "compaction")).toEqual(current);
+		} finally { state.unload(); use(F); }
+	});
+	test.each(["rows", "providers"])("a rejected second write keeps the undo for earlier %s", async (stage) => {
+		const a = side(`partial-${stage}`);
+		mkdirSync(join(a.data, "extensions"));
+		const current = { auto: true, model: null, thresholdPercent: 90 };
+		setRow(a, "compaction", current);
+		const old = { name: "Before", baseUrl: "https://example.org/v1", api: "openai-completions", models: [] };
+		const name = () => JSON.parse(all(a.db, "SELECT data FROM custom_providers WHERE id = 'first'")[0]!.data).name;
+		sql(a.db, "INSERT INTO custom_providers VALUES (?, ?)", "first", JSON.stringify(old));
+		const state = boot(a, { role: "follower" }, { request: async (method, path, body) => {
+			if (method === "PUT" && ["/system-model", "/configuration/providers/second"].includes(path)) return fail(503, "unavailable");
+			return routes(a)(method, path, body);
+		} });
+		try {
+			const target = stage === "rows" ? { rows: { compaction: { ...current, auto: false }, system_model: { model: null } } }
+				: { providers: { first: { ...old, name: "After" }, second: old } };
+			const backup = { id: "1-aa", at: 1, reason: "pull", summary: [stage], ...target };
+			write(join(state.dataDir, "backups", `${backup.id}.json`), JSON.stringify(backup));
+			await expect(state.methods.get("restore")!({ id: backup.id })).rejects.toThrow("could not save");
+			if (stage === "rows") expect(row(a, "compaction").auto).toBe(false);
+			else expect(name()).toBe("After");
+			await state.methods.get("restore")!({});
+			expect(row(a, "compaction")).toEqual(current);
+			expect(name()).toBe("Before");
+		} finally { state.unload(); use(F); }
+	});
+	test.each([503, 404])("a partial role update is reversible when the next role returns %i", async status => {
+		const a = side(`partial-roles-${status}`);
+		mkdirSync(join(a.data, "extensions"));
+		write(join(a.home, ".agents", "subagents", "first.md"), "first");
+		setRow(a, "disabled_subagents", []);
+		const state = boot(a, { role: "follower" }, { request: async (method, path, body) => {
+			if (path === "/configuration/subagents/second/enabled") return fail(status, "late failure");
+			if (path === "/system-model" && method === "PUT") return fail(503, "unavailable");
+			return routes(a)(method, path, body);
+		} });
+		try {
+			const backup = { id: "1-aa", at: 1, reason: "pull", summary: ["disabled_subagents"],
+				rows: { disabled_subagents: ["global/first", "global/second"], ...(status === 404 ? { system_model: { model: null } } : {}) } };
+			write(join(state.dataDir, "backups", `${backup.id}.json`), JSON.stringify(backup));
+			await expect(state.methods.get("restore")!({ id: backup.id })).rejects.toThrow("could not save");
+			expect(row(a, "disabled_subagents")).toEqual(["global/first"]);
+			await state.methods.get("restore")!({});
+			expect(row(a, "disabled_subagents")).toEqual([]);
+		} finally { state.unload(); use(F); }
+	});
+	test.each(["skills", "subagents"])("undo survives a later write error in %s", async stage => {
+		const a = side(`partial-files-${stage}`);
+		mkdirSync(join(a.data, "extensions"));
+		const folder = join(a.home, ".agents", stage, stage === "skills" ? "example" : "");
+		const file = join(folder, "first.md");
+		write(file, "before");
+		mkdirSync(join(folder, "second.md"));
+		const state = boot(a, { role: "follower" });
+		try {
+			const files = { "first.md": "after", "second.md": "cannot replace a directory" };
+			const backup = { id: "1-aa", at: 1, reason: "pull", summary: [stage], [stage]: stage === "skills" ? { example: files } : files };
+			write(join(state.dataDir, "backups", `${backup.id}.json`), JSON.stringify(backup));
+			await expect(state.methods.get("restore")!({ id: backup.id })).rejects.toThrow();
+			expect(readFileSync(file, "utf8")).toBe("after");
+			await state.methods.get("restore")!({});
+			expect(readFileSync(file, "utf8")).toBe("before");
+		} finally { state.unload(); use(F); }
+	});
+	test("paired callers cannot change device groups or restore from the panel", async () => {
+		const a = side("panel-permissions");
+		mkdirSync(join(a.data, "extensions"));
+		const state = boot(a, { role: "primary" }, { panels: [] });
+		try {
+			const caller = { role: "device", device: "0123456789abcdef" };
+			await expect(state.event({ type: "change", id: "devgroup-sound", value: true }, caller)).rejects.toThrow("administrator");
+			await expect(state.event({ type: "action", id: "restore-dev-d1" }, caller)).rejects.toThrow("administrator");
+			await state.event({ type: "action", id: "sync" }, caller);
+		} finally { state.unload(); use(F); }
+	});
+	test("private transfers bind to an authenticated device and exact endpoint; diagnostics never include secrets", async () => {
+		const a = side("portable-boundaries"), device = "0123456789abcdef";
+		mkdirSync(join(a.data, "extensions"));
+		const settings = { enabled: true, baseUrl: "https://stt.example", path: "/speech", model: "a", language: "ko" };
+		const endpoint = `${settings.baseUrl}${settings.path}`;
+		const caller = { role: "device", device };
+		const key = "synthetic-voice-value";
+		const store = (origin: string) => sql(a.db, "INSERT OR REPLACE INTO credentials VALUES (?, ?)", "voice_input", JSON.stringify({ type: "api_key", origin, key }));
+		store(settings.baseUrl);
+		setRow(a, "voice_input", settings);
+		sql(a.db, "INSERT INTO credentials VALUES (?, ?)", "echo", JSON.stringify({ type: "api_key", key: "fake-provider-value" }));
+		let revoke = false;
+		const state = boot(a, { role: "primary", shareSecrets: true, portableDevices: device, syncPortableFiles: true }, { request: async (method, path, body) => {
+			if (method === "GET" && path === "/voice") {
+				if (revoke) state.settings.shareSecrets = false;
+				return { status: 200, body: { settings, endpoint, hasKey: true } };
+			}
+			return routes(a)(method, path, body);
+		} });
+		const permit = "!secrets/voice/file\n!files/portable/demo/**\n";
+		const file = join(state.dataDir, "syncignore");
+		write(file, permit);
+		const call = (name: string, body: object, identity?: object) => (state.methods.get(name) as any)(body, null, identity);
+		const binding = (url: string) => createHash("sha256").update(JSON.stringify(["voice_input", url])).digest("hex").slice(0, 32);
+		const request = { op: "pull", version: 1, device, voice: { file: binding(endpoint) } };
+		try {
+			for (const who of [undefined, { role: "admin", device }, { ...caller, extension: "worker" }, { ...caller, device: "other" }]) expect((await call("portable", request, who)).denied).toBe(true);
+			for (const name of ["code", "restore", "setRules"]) await expect(call(name, { content: "" }, caller)).rejects.toThrow("administrator");
+			const denied = async (extra = {}) => expect(JSON.stringify(await call("portable", { ...request, ...extra }, caller))).not.toContain(key);
+			await denied({ diagnostics: true });
+			await denied({ voice: { file: binding(`${endpoint}/wrong`) } });
+			await denied({ op: "index" });
+			state.settings.portableDevices = `${device},*`;
+			await denied();
+			state.settings.portableDevices = device;
+			for (const veto of ["!secrets/**", "settings/voice_input", "unrecognized/path"]) {
+				write(file, permit + veto);
+				await denied();
+			}
+			write(file, permit);
+			store("https://old.example");
+			await denied();
+			store(settings.baseUrl);
+			const snapshot = await call("snapshot", { ...request, diagnostics: "compare", parts: ["apiKeys"], secrets: true, extensions: true }, caller);
+			expect(JSON.stringify(snapshot)).not.toContain(key);
+			expect(JSON.stringify(snapshot)).not.toContain("fake-provider-value");
+			expect((await call("portable", request, caller)).voice.file.key).toBe(key);
+			revoke = true;
+			await denied();
+			state.settings.shareSecrets = true;
+			const dir = join(a.data, "portable", "demo");
+			write(join(dir, "valid.json"), '{"n":2}');
+			write(join(dir, "invalid.json"), '{"privateKey":"fixture"}');
+			write(join(dir, "bad.json"), "not json");
+			linkSync(join(dir, "valid.json"), join(dir, "linked.json"));
+			write(join(dir, "plain.json"), '{"a":3}');
+			symlinkSync(a.home, join(dir, "other"), process.platform === "win32" ? "junction" : "dir");
+			write(join(a.home, "escaped.json"), '{"n":4}');
+			const index = await call("portable", { op: "index", version: 1, roots: ["files/portable/demo"] }, caller);
+			expect(Object.keys(index.index)).toEqual(["files/portable/demo/plain.json"]);
+		} finally { state.unload(); use(F); }
 	});
 });
 

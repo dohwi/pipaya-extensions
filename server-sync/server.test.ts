@@ -381,6 +381,97 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		expect(await sync()).not.toContain("mcp_servers");
 	});
 
+	test("scoped files and voice slots require an approved pairing, preserve local edits and never push", async () => {
+		const method = async (s: Server, name: string, data: object = {}) => {
+			const response = await api(s, "POST", `/server-extensions/server-sync/methods/${name}`, data);
+			expect(response.status).toBe(200);
+			return response.json.result;
+		};
+		const set = async (s: Server, settings: object) => {
+			expect((await api(s, "PUT", "/extensions/server-sync/settings", { settings, keys: Object.keys(settings) })).status).toBe(200);
+		};
+		const rules = async (s: Server, content: string) => method(s, "setRules", { scope: "client", content });
+		const devices = (await api(P, "GET", "/devices/tokens")).json.tokens;
+		expect(devices).toHaveLength(1);
+		const folder = (s: Server) => join(root, s === P ? "primary" : "follower", "data", "portable", "demo");
+		const file = (s: Server) => join(folder(s), "prefs.json");
+		const write = (s: Server, n: number) => writeFileSync(file(s), JSON.stringify({ n }));
+		const read = (s: Server) => JSON.parse(readFileSync(file(s), "utf8")).n;
+		const saved = (await api(P, "GET", "/voice")).json.settings;
+		const settings = { ...saved, realtime: { ...saved.realtime, url: "wss://rt.example/live" } };
+		// This disposable pairing models an upgrade from a server without peerEpoch.
+		const pairing = join(root, "follower", "data", "extension-data", "server-sync", "peer.json");
+		const syntheticPair = JSON.parse(readFileSync(pairing, "utf8"));
+		delete syntheticPair.peerEpoch;
+		writeFileSync(pairing, JSON.stringify(syntheticPair));
+		const permissions = "!secrets/mcp/**\n!secrets/voice/file\n!secrets/voice/realtime\n!files/portable/demo/**";
+		const caps = (await api(F, "GET", "/voice")).json.canFillCredential === true;
+		const name = "files/portable/demo/prefs.json";
+		try {
+			for (const s of [P, F]) {
+				await set(s, { syncPortableFiles: true, [s === P ? "shareSecrets" : "syncSecrets"]: true });
+				await rules(s, permissions);
+				const key = s === P ? "voice-fixture" : "";
+				expect((await api(s, "PUT", "/voice", { settings, apiKey: key, realtimeApiKey: key })).status).toBe(200);
+			}
+			mkdirSync(folder(P), { recursive: true });
+			write(P, 1);
+			await sync();
+			expect(existsSync(file(F))).toBe(false);
+			expect((await api(F, "GET", "/voice")).json.hasKey).toBe(false);
+			expect((await method(F, "status")).portable.portable).toBe("device-not-allowed");
+			await set(P, { portableDevices: devices[0].id });
+			await rules(F, `${permissions}\n!secrets/**\nfiles/portable/demo/prefs.json`);
+			await sync();
+			expect(existsSync(file(F))).toBe(false);
+			expect((await api(F, "GET", "/voice")).json.hasKey).toBe(false);
+			await rules(F, permissions);
+			const preview = await method(F, "diagnose");
+			expect(preview.portable[name]).toBe("missing");
+			expect(existsSync(file(F))).toBe(false);
+			expect((await api(F, "GET", "/voice")).json.hasKey).toBe(false);
+			await sync();
+			expect(read(F)).toBe(1);
+			expect((await api(F, "GET", "/voice")).json).toMatchObject({ hasKey: caps, hasRealtimeKey: caps, settings });
+			expect((await method(F, "rules")).voice["secrets/voice/file"]).toBe(caps ? "configured" : "upgrade-required");
+			expect((await sync()).filter(k => k.startsWith("file:") || k.startsWith("key:voice"))).toEqual([]);
+			for (const response of [preview, await method(F, "history"), await method(F, "diagnose"), await method(P, "snapshot", { diagnostics: "compare", parts: ["apiKeys"], secrets: true, extensions: true })]) {
+				expect(JSON.stringify(response)).not.toContain("voice-fixture");
+			}
+			writeFileSync(file(P), "{partial");
+			await sync();
+			expect((await method(F, "status")).portable[name]).toBe("rejected-content");
+			expect(read(F)).toBe(1);
+			write(P, 2);
+			const previous = (await api(F, "GET", "/voice")).json.settings;
+			await api(P, "PUT", "/voice", { settings: { ...previous, model: "new-model" } });
+			await sync();
+			expect(read(F)).toBe(2);
+			const backup = (await method(F, "backups")).backups.find((b: any) => b.summary.includes(`file:${name}`));
+			expect(backup.summary).toContain("voice_input");
+			write(F, 3);
+			write(P, 4);
+			await sync();
+			expect(read(F)).toBe(3);
+			expect(read(P)).toBe(4);
+			expect((await method(F, "compare", { paths: [name] })).items[0].reason).toBe("conflict");
+			await method(F, "restore", { id: backup.id });
+			expect(read(F)).toBe(1);
+			expect((await api(F, "GET", "/voice")).json.settings).toEqual(previous);
+			const latest = (await method(F, "backups")).backups[0];
+			expect(latest.summary).toContain("voice_input");
+			expect(latest.summary).toContain(`file:${name}`);
+			await method(F, "restore");
+			expect(read(F)).toBe(3);
+			expect((await api(F, "GET", "/voice")).json.settings.model).toBe("new-model");
+		} finally {
+			for (const s of [P, F]) {
+				await rules(s, "!secrets/mcp/**");
+				await set(s, { syncPortableFiles: false, portableDevices: "" });
+			}
+		}
+	}, 20_000);
+
 	// ---- app settings of devices ----
 	const device = (s: Server, id: string, values: Record<string, unknown>, combo = "Mod+N") => {
 		const state = { values: { uiScale: 100, ...values } as Record<string, unknown>, combo, stop: false };
