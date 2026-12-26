@@ -301,7 +301,7 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		};
 		const state = async (s: Server) => (await api(s, "POST", "/server-extensions/server-sync/methods/status", {})).json.result.peer;
 		const waitForState = async (s: Server, stateName: string) => {
-			for (let i = 0; i < 50; i++) {
+			for (let i = 0; i < 105; i++) {
 				if ((await state(s))?.state === stateName) return;
 				await Bun.sleep(100);
 			}
@@ -309,7 +309,7 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		};
 		// A follower can be enabled before the primary finishes switching from manual to auto.
 		await enable(P, { peerAllowlist: "other=unrelated" });
-		await enable(F, { followerName: "laptop" });
+		await enable(F, { followerName: "laptop", peerManage: true, peerCreate: true, peerRead: true });
 		await waitForState(F, "denied");
 		await sync();
 		expect(await state(F)).toMatchObject({ registered: false, state: "denied" });
@@ -346,8 +346,8 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		// Replacing the primary registration loses all leases. Polls alone cannot restore them.
 		expect((await api(P, "POST", "/server-extensions/reload", {})).status).toBe(200);
 		await waitForState(F, "waiting-for-sync");
+		// A fresh normal pull should be brought forward automatically. Do not force sync here.
 		expect(await primary.peer({ action: "servers" })).toContain("No other");
-		await sync();
 		await waitForState(F, "polled");
 		expect(await primary.peer({ action: "servers" })).toBe(alias);
 		// v0.12.7 predates tagged rejections. An untagged not-found error MUST stay uncertain;
@@ -358,10 +358,32 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 			expect(failure).toContain(tagged ? "Not delivered. Peer session not found" : "delivery uncertain");
 			expect(failure).not.toMatch(tagged ? /sessions:|delivery uncertain/ : /sessions:|no-such-session|Not delivered/);
 		}
+		// Check a burst while the destination is otherwise idle, across real HTTP and host tool boundaries.
+		const started = performance.now();
+		for (let n = 0; n < 4; n++) expect(await primary.peer({ action: "list", server: alias })).toContain(`@${follower.name}`);
+		const elapsed = performance.now() - started;
+		console.info(`Four peer round trips: ${Math.round(elapsed)} ms`);
+		expect(elapsed).toBeLessThan(4400);
+		// Newer hosts can verify where a remote session was actually created.
+		if (readFileSync(join(SERVER!, "src/peers.ts"), "utf8").includes("workDir: workDirOf(peer)")) {
+			const cwd = join(root, "follower", "work", "remote-project");
+			mkdirSync(cwd);
+			if (readFileSync(join(SERVER!, "src/extensions/types.ts"), "utf8").includes('PeerRejection = "invalid" | "workdir"')) {
+				const refused = await primary.peer({ action: "create", server: alias, cwd: "absent-project", provider: "echo", model: ECHO.id, message: "not delivered" });
+				expect(refused).toContain("Remote working folder unavailable");
+				expect(refused).not.toContain("absent-project");
+			}
+			const created = await primary.peer({ action: "create", server: alias, cwd: "remote-project", provider: "echo", model: ECHO.id, message: "verify remote workdir" });
+			expect(created).toContain(JSON.stringify(cwd));
+			const name = /^Created @([^.]+)\./.exec(created)?.[1];
+			expect(name).toBeTruthy();
+			expect(JSON.parse(await primary.peer({ action: "get", server: alias, name }))).toMatchObject({ cwd, workDir: cwd });
+		}
 		await primary.peer({ action: "send", to: `${alias}/${follower.name}`, message: "hello across servers" });
 		const received = JSON.stringify(await follower.messages());
 		expect(received).toContain(`[from @primary/${primary.name}, another session via peer network;`);
 		expect(received).toContain("hello across servers");
+		expect(await primary.peer({ action: "read", name: `${alias}/${follower.name}`, count: 2 })).toContain("hello across servers");
 	}, 30_000);
 
 	test("scoped MCP credentials fill on real routes without exposing them through diagnostics", async () => {

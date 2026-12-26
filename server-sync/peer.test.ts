@@ -251,6 +251,9 @@ describe("connecting by address alone", () => {
 			process.env.PIPAYA_DB = db;
 			process.env.PIPAYA_DATA_DIR = data;
 			let ready = true, redirect = false;
+			let transient = denial === 401, park = false, interrupted = false;
+			const parked = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
 			const calls: string[] = [];
 			let onPull: (() => Promise<void>) | undefined;
 			const remote = Bun.serve({
@@ -262,9 +265,16 @@ describe("connecting by address alone", () => {
 						await onPull?.();
 						return Response.json({ result: { keys: [], settings: {}, peerReady: ready } });
 					}
-					const { op } = await req.json() as { op: string };
+					const { op, wait } = await req.json() as { op: string; wait?: boolean };
+					if (op === "poll" && transient) { transient = false; return new Response("offline", { status: 503 }); }
+					if (op === "poll" && park && wait) {
+						req.signal.addEventListener("abort", () => { interrupted = true; finish.resolve(); }, { once: true });
+						parked.resolve();
+						await finish.promise;
+						return Response.json({ result: { available: true } });
+					}
 					calls.push(op);
-					if (op === "poll") return Response.json({ result: {} });
+					if (op === "poll") return Response.json({ result: park ? { ready: true } : {} });
 					return denial === "denied" ? Response.json({ result: { denied: true } }) : new Response("private diagnostic", { status: denial });
 				},
 			});
@@ -295,6 +305,11 @@ describe("connecting by address alone", () => {
 					for (let i = 0; i < 100 && state().state !== "polled"; i++) await Bun.sleep(5);
 					expect(state()).toEqual({ state: "polled", registered: true });
 				};
+				if (denial === 401) {
+					for (let n = 0; n < 100 && state().state !== "relay-unavailable"; n++) await Bun.sleep(5);
+					expect(state().state).toBe("relay-unavailable");
+					await sync(); // a successful snapshot should wake us before the 1.5s backoff ends
+				}
 				await polled();
 				const stale = bridges[0]!;
 				// A pull begun before the denial cannot revive a disconnected generation.
@@ -313,8 +328,10 @@ describe("connecting by address alone", () => {
 				await expect(sync()).rejects.toThrow(); // do not forward the pairing or request to a redirect
 				expect(state()).toEqual(blocked);
 				redirect = false;
+				if (denial === 401) park = true;
 				await sync();
 				await polled();
+				if (park) await parked.promise;
 				expect(bridges).toHaveLength(2);
 				await expect(stale(send)).rejects.toThrow("inactive");
 				expect(calls).toEqual(["poll", "request", "poll"]);
@@ -324,11 +341,16 @@ describe("connecting by address alone", () => {
 					else writeFileSync(path, JSON.stringify({ url, token: "hdt_changed", peerGrant })); // re-paired during pull
 				};
 				await expect(bridges[1]!(send)).rejects.toThrow();
+				if (park) {
+					for (let n = 0; n < 100 && !interrupted; n++) await Bun.sleep(5);
+					expect(interrupted).toBe(true);
+				}
 				await sync();
 				expect(state()).toEqual({ state: denial === 401 ? "paused" : denial === 403 ? "off" : "consent-required", registered: false });
 				expect(bridges).toHaveLength(2);
 				expect(calls).toEqual(["poll", "request", "poll", "request"]);
 			} finally {
+				finish.resolve();
 				for (const stop of unload) stop();
 				remote.stop(true);
 			}
