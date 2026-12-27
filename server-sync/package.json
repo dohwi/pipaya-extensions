@@ -26,7 +26,8 @@
             "value": "follower",
             "label": "팔로워"
           }
-        ]
+        ],
+        "tab": "연결"
       },
       {
         "key": "paused",
@@ -36,52 +37,15 @@
         "description": "자동 동기화와 동기화 요청 응답을 멈춥니다."
       },
       {
-        "key": "editorSection",
-        "type": "select",
-        "label": "설정 항목",
-        "default": "basic",
-        "description": "저장하면 다른 항목의 변경도 함께 적용됩니다.",
-        "options": [
-          {
-            "value": "basic",
-            "label": "기본"
-          },
-          {
-            "value": "connection",
-            "label": "연결"
-          },
-          {
-            "value": "export",
-            "label": "내보내기"
-          },
-          {
-            "value": "import",
-            "label": "가져오기"
-          },
-          {
-            "value": "common",
-            "label": "파일·MCP"
-          },
-          {
-            "value": "peers",
-            "label": "세션"
-          },
-          {
-            "value": "directory",
-            "label": "팔로워 관리"
-          }
-        ],
-        "presentation": "tabs"
-      },
-      {
         "key": "shareCode",
         "type": "string",
         "label": "연결 링크",
         "description": "역할을 팔로워로 선택한 뒤 기준 서버의 일회용 링크를 2분 안에 저장하세요. 서버를 바꿀 때는 이전 주소를 지우세요.",
         "default": "",
+        "tab": "연결",
         "when": {
-          "key": "editorSection",
-          "equals": "connection"
+          "key": "role",
+          "equals": "follower"
         }
       },
       {
@@ -91,9 +55,10 @@
         "description": "연결 링크를 사용하면 주소가 자동으로 채워집니다. 코드만 입력할 때는 주소도 입력하세요.",
         "default": "",
         "placeholder": "http://100.x.x.x:8787",
+        "tab": "연결",
         "when": {
-          "key": "editorSection",
-          "equals": "connection"
+          "key": "role",
+          "equals": "follower"
         }
       },
       {
@@ -103,9 +68,10 @@
         "description": "기준 서버의 기기 탭에 이 이름으로 표시됩니다. 비우면 이 PC 이름과 주소를 씁니다.",
         "default": "",
         "placeholder": "예: 집 데스크톱",
+        "tab": "연결",
         "when": {
-          "key": "editorSection",
-          "equals": "connection"
+          "key": "role",
+          "equals": "follower"
         }
       },
       {
@@ -113,44 +79,48 @@
         "type": "boolean",
         "label": "비밀값 내보내기 허용",
         "default": false,
+        "description": "기준 서버 전용 · 연결된 모든 기기를 신뢰할 때만 켜세요. syncignore에서 허용한 키·토큰만 내보내며 로그인 계정은 제외합니다.",
+        "tab": "공유",
         "when": {
-          "key": "editorSection",
-          "equals": "export"
-        },
-        "description": "기준 서버 전용 · 연결된 모든 기기를 신뢰할 때만 켜세요. syncignore에서 허용한 키·토큰만 내보내며 로그인 계정은 제외합니다."
+          "key": "role",
+          "equals": "primary"
+        }
       },
       {
         "key": "portableDevices",
         "type": "string",
         "label": "음성 키·파일 수신 허용 기기",
         "default": "",
+        "description": "기준 서버 전용 · 선택한 기기에만 음성 키와 공유 파일을 보냅니다. 직접 입력할 때는 16자리 기기 ID를 쉼표로 구분하세요.",
+        "tab": "공유",
         "when": {
-          "key": "editorSection",
-          "equals": "export"
-        },
-        "description": "기준 서버 전용 · 선택한 기기에만 음성 키와 공유 파일을 보냅니다. 직접 입력할 때는 16자리 기기 ID를 쉼표로 구분하세요."
+          "key": "role",
+          "equals": "primary"
+        }
       },
       {
         "key": "syncLocalExtensions",
         "type": "boolean",
         "label": "직접 만든 확장도 복사",
         "default": false,
+        "description": "팔로워 전용 · 마켓플레이스 외 확장(직접 만들었거나 ~/.agents/extensions에 둔 것) 중 동기화 규칙에서 허용한 항목의 코드를 그대로 복사합니다. 이 서버 안에서 실행되는 코드이니 기준 서버를 믿을 때만 켜세요.",
+        "tab": "공유",
         "when": {
-          "key": "editorSection",
-          "equals": "import"
-        },
-        "description": "팔로워 전용 · 마켓플레이스 외 확장(직접 만들었거나 ~/.agents/extensions에 둔 것) 중 동기화 규칙에서 허용한 항목의 코드를 그대로 복사합니다. 이 서버 안에서 실행되는 코드이니 기준 서버를 믿을 때만 켜세요."
+          "key": "role",
+          "equals": "follower"
+        }
       },
       {
         "key": "syncSecrets",
         "type": "boolean",
         "label": "API 키·토큰도 가져오기",
         "default": false,
+        "description": "팔로워 전용 · 기준 서버가 허용한 키·토큰 중 양쪽 syncignore에서 허용한 항목만 가져옵니다. 기존 값은 유지합니다.",
+        "tab": "공유",
         "when": {
-          "key": "editorSection",
-          "equals": "import"
-        },
-        "description": "팔로워 전용 · 기준 서버가 허용한 키·토큰 중 양쪽 syncignore에서 허용한 항목만 가져옵니다. 기존 값은 유지합니다."
+          "key": "role",
+          "equals": "follower"
+        }
       },
       {
         "key": "syncPortableFiles",
@@ -158,10 +128,7 @@
         "label": "공유 파일 동기화",
         "default": false,
         "description": "양쪽에서 켜면 syncignore에서 허용한 공유 파일만 기준 서버에서 선택한 기기로 보냅니다.",
-        "when": {
-          "key": "editorSection",
-          "equals": "common"
-        }
+        "tab": "공유"
       },
       {
         "key": "allowMcpSecretPatterns",
@@ -169,10 +136,7 @@
         "label": "MCP 비밀값 패턴 허용",
         "default": false,
         "description": "양쪽 서버에서 비밀값 공유와 이 옵션을 켜면 !secrets/mcp/** 같은 규칙으로 새 HTTP MCP의 인증 정보도 공유할 수 있습니다. 같은 URL에서 누락된 값만 채웁니다. 연결된 모든 기기를 신뢰할 때만 켜세요.",
-        "when": {
-          "key": "editorSection",
-          "equals": "common"
-        }
+        "tab": "공유"
       },
       {
         "key": "peerEnabled",
@@ -180,10 +144,7 @@
         "label": "서버 간 세션 연결",
         "description": "먼저 연결을 저장한 뒤 양쪽 서버에서 켜세요. 다시 페어링하면 꺼집니다. 허용한 서버끼리 세션 목록을 보고 메시지를 보낼 수 있으며, 메시지를 받으면 에이전트가 실행될 수 있습니다.",
         "default": false,
-        "when": {
-          "key": "editorSection",
-          "equals": "peers"
-        }
+        "tab": "세션"
       },
       {
         "key": "peerRead",
@@ -191,9 +152,10 @@
         "label": "다른 서버에서 대화 읽기 허용",
         "description": "허용한 서버에서 이 서버의 최근 대화 내용을 읽을 수 있습니다. 대화에 민감한 정보가 포함될 수 있습니다.",
         "default": false,
+        "tab": "세션",
         "when": {
-          "key": "editorSection",
-          "equals": "peers"
+          "key": "peerEnabled",
+          "equals": true
         }
       },
       {
@@ -202,9 +164,10 @@
         "label": "다른 서버에서 세션 만들기 허용",
         "description": "허용한 서버에서 이 서버의 기본 설정으로 새 세션을 시작할 수 있습니다. 세션 관리도 허용하면 작업 폴더와 모델 등을 지정할 수 있습니다.",
         "default": false,
+        "tab": "세션",
         "when": {
-          "key": "editorSection",
-          "equals": "peers"
+          "key": "peerEnabled",
+          "equals": true
         }
       },
       {
@@ -213,9 +176,10 @@
         "label": "다른 서버에서 세션 관리 허용",
         "description": "허용한 서버가 여기 있는 세션을 닫거나 실행을 중단하고 설정을 바꿀 수 있습니다. 삭제는 요청한 세션이 직접 만든 세션만 가능합니다. 기준 서버에서 자동 연결을 켜면 페어링한 모든 기기에 이 권한이 부여됩니다.",
         "default": false,
+        "tab": "세션",
         "when": {
-          "key": "editorSection",
-          "equals": "peers"
+          "key": "peerEnabled",
+          "equals": true
         }
       },
       {
@@ -224,9 +188,10 @@
         "label": "기준 서버 별칭",
         "description": "기준 서버 전용 · 다른 서버에서 이 서버를 부를 이름입니다. 글자, 숫자, 밑줄, 하이픈만 사용하세요(최대 30자).",
         "default": "primary",
+        "tab": "세션",
         "when": {
-          "key": "editorSection",
-          "equals": "directory"
+          "key": "role",
+          "equals": "primary"
         }
       },
       {
@@ -235,9 +200,10 @@
         "label": "동기화 팔로워 자동 연결",
         "description": "기준 서버 전용 · 모든 페어링 기기를 신뢰할 때만 켜세요. 일반 기기 토큰으로도 동기화와 폴링을 흉내 내 세션을 보고 메시지로 에이전트를 실행할 수 있습니다. 허용할 팔로워 목록은 비워 두세요.",
         "default": false,
+        "tab": "세션",
         "when": {
-          "key": "editorSection",
-          "equals": "directory"
+          "key": "role",
+          "equals": "primary"
         }
       },
       {
@@ -246,9 +212,10 @@
         "label": "허용할 팔로워",
         "description": "기준 서버 전용 · 별칭=기기ID 형식으로 쉼표로 구분하세요. 예: desktop=기기ID,맥북=다른기기ID. 토큰은 입력하지 마세요. 자동 연결이 꺼져 있으면 빈 목록은 모두 차단합니다.",
         "default": "",
+        "tab": "세션",
         "when": {
-          "key": "editorSection",
-          "equals": "directory"
+          "key": "role",
+          "equals": "primary"
         }
       }
     ],
@@ -257,7 +224,6 @@
         "역할": "Role",
         "기준 서버": "Primary",
         "팔로워": "Follower",
-        "팔로워 관리": "Followers",
         "기준 서버 주소": "Primary server address",
         "연결 링크를 사용하면 주소가 자동으로 채워집니다. 코드만 입력할 때는 주소도 입력하세요.": "A connection link fills this in automatically. If you only have a code, enter the address too.",
         "연결 링크": "Connection link",
@@ -284,16 +250,10 @@
         "허용한 서버에서 이 서버의 기본 설정으로 새 세션을 시작할 수 있습니다. 세션 관리도 허용하면 작업 폴더와 모델 등을 지정할 수 있습니다.": "Allowed servers can start sessions here with this server’s defaults. If management is also allowed, they can specify a working directory, model and other options.",
         "다른 서버에서 세션 관리 허용": "Allow remote session management",
         "허용한 서버가 여기 있는 세션을 닫거나 실행을 중단하고 설정을 바꿀 수 있습니다. 삭제는 요청한 세션이 직접 만든 세션만 가능합니다. 기준 서버에서 자동 연결을 켜면 페어링한 모든 기기에 이 권한이 부여됩니다.": "Allowed servers can close, stop and change sessions here. They can delete only sessions created by the same calling session. Automatic discovery on the primary extends this permission to every paired device.",
-        "설정 항목": "Settings section",
         "양쪽에서 같은 항목을 바꾸면 기준 서버의 값을 사용합니다.": "The primary wins if both servers change the same item.",
         "자동 동기화와 동기화 요청 응답을 멈춥니다.": "Pause automatic sync and responses to sync requests.",
         "역할을 팔로워로 선택한 뒤 기준 서버의 일회용 링크를 2분 안에 저장하세요. 서버를 바꿀 때는 이전 주소를 지우세요.": "Select Follower and save the single-use link within 2 minutes. Clear the previous address when switching servers.",
-        "저장하면 다른 항목의 변경도 함께 적용됩니다.": "Saving applies edits across all sections.",
-        "기본": "General",
-        "연결": "Connect",
-        "내보내기": "Export",
-        "가져오기": "Import",
-        "파일·MCP": "Files & MCP",
+        "연결": "Connection",
         "세션": "Sessions",
         "기준 서버 전용 · 연결된 모든 기기를 신뢰할 때만 켜세요. syncignore에서 허용한 키·토큰만 내보내며 로그인 계정은 제외합니다.": "Primary only · Enable only if you trust every paired device. Only credentials allowed by syncignore are exported, never login accounts.",
         "기준 서버 전용 · 선택한 기기에만 음성 키와 공유 파일을 보냅니다. 직접 입력할 때는 16자리 기기 ID를 쉼표로 구분하세요.": "Primary only · Only selected devices receive voice keys and shared files. For manual entry, separate 16-character device IDs with commas.",
@@ -301,7 +261,8 @@
         "팔로워 전용 · 기준 서버가 허용한 키·토큰 중 양쪽 syncignore에서 허용한 항목만 가져옵니다. 기존 값은 유지합니다.": "Followers only · Import only credentials allowed by the primary and both syncignore files. Existing values are kept.",
         "기준 서버 전용 · 다른 서버에서 이 서버를 부를 이름입니다. 글자, 숫자, 밑줄, 하이픈만 사용하세요(최대 30자).": "Primary only · How other servers address this one. Use letters, digits, underscores or hyphens (up to 30 characters).",
         "기준 서버 전용 · 모든 페어링 기기를 신뢰할 때만 켜세요. 일반 기기 토큰으로도 동기화와 폴링을 흉내 내 세션을 보고 메시지로 에이전트를 실행할 수 있습니다. 허용할 팔로워 목록은 비워 두세요.": "Primary only · Only enable if you trust every paired device. Even an ordinary device token can mimic sync and polling to list sessions and send messages that start agents. Leave Allowed followers empty.",
-        "기준 서버 전용 · 별칭=기기ID 형식으로 쉼표로 구분하세요. 예: desktop=기기ID,맥북=다른기기ID. 토큰은 입력하지 마세요. 자동 연결이 꺼져 있으면 빈 목록은 모두 차단합니다.": "Primary only · Enter comma-separated alias=deviceID pairs, e.g. desktop=deviceID,laptop=otherID. Never enter a token. An empty list blocks everyone unless automatic connection is on."
+        "기준 서버 전용 · 별칭=기기ID 형식으로 쉼표로 구분하세요. 예: desktop=기기ID,맥북=다른기기ID. 토큰은 입력하지 마세요. 자동 연결이 꺼져 있으면 빈 목록은 모두 차단합니다.": "Primary only · Enter comma-separated alias=deviceID pairs, e.g. desktop=deviceID,laptop=otherID. Never enter a token. An empty list blocks everyone unless automatic connection is on.",
+        "공유": "Sharing"
       }
     },
     "components": {

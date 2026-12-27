@@ -307,22 +307,23 @@ describe("this extension's own settings", () => {
 });
 
 describe("standard editor without trusted UI", () => {
-	test("a configured primary still opens with three rows; every other setting has one reachable section", async () => {
+	test("three local tabs, with the same role and session dependencies on older hosts", async () => {
 		const { pipaya } = await Bun.file(join(import.meta.dir, "package.json")).json();
 		const fields = pipaya.settings;
-		const selector = fields.find((field: any) => field.key === "editorSection");
-		expect(selector.default).toBe("basic");
-		expect(selector.presentation).toBe("tabs");
-		const sections = new Set(selector.options.map((option: any) => option.value));
-		const always = fields.filter((field: any) => !field.when).map((field: any) => field.key);
-		expect(always).toEqual(["role", "paused", "editorSection"]);
-		expect(fields).toHaveLength(19);
-		for (const field of fields.filter((field: any) => field.when)) {
-			expect(field.when.key).toBe(selector.key);
-			expect(field.when.equals).not.toBe(selector.default);
-			expect(sections.has(field.when.equals)).toBe(true);
-			if (field.type === "boolean") expect(field.default).toBe(false);
-		}
+		expect(fields).toHaveLength(18);
+		expect(fields.map((f: any) => f.key)).not.toContain("editorSection");
+		const rows = (tab: string | undefined, role: string, peerEnabled = false) => {
+			const values: Record<string, unknown> = { role, peerEnabled };
+			return fields.filter((f: any) => f.tab === tab && (!f.when || values[f.when.key] === f.when.equals)).map((f: any) => f.key);
+		};
+		expect(rows(undefined, "primary")).toEqual(["paused"]);
+		expect(rows("연결", "primary")).toEqual(["role"]);
+		expect(rows("연결", "follower")).toEqual(["role", "shareCode", "remoteUrl", "followerName"]);
+		expect(rows("공유", "primary")).toEqual(["shareSecrets", "portableDevices", "syncPortableFiles", "allowMcpSecretPatterns"]);
+		expect(rows("공유", "follower")).toEqual(["syncLocalExtensions", "syncSecrets", "syncPortableFiles", "allowMcpSecretPatterns"]);
+		expect(rows("세션", "follower")).toEqual(["peerEnabled"]);
+		expect(rows("세션", "primary", true)).toEqual(["peerEnabled", "peerRead", "peerCreate", "peerManage", "peerPrimary", "peerAuto", "peerAllowlist"]);
+		for (const field of fields) if (field.type === "boolean") expect(field.default).toBe(false);
 	});
 });
 

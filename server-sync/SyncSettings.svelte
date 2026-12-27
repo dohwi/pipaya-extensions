@@ -21,24 +21,13 @@
 	let devices = $state.raw(undefined);
 	let manual = $state(false);
 	const locked = $derived(disabled || sending);
-	// The host form can only test one earlier field. Its section selector is a presentation
-	// preference, not a grant. The compact editor still follows role and peer dependencies.
-	const editorFields = $derived(fields.filter(f => f.key !== 'editorSection').map(f => {
-		if (f.when?.key !== 'editorSection') return f;
-		const section = f.when.equals;
-		let when;
-		if (section === 'connection' || section === 'import') when = { key: 'role', equals: 'follower' };
-		if (section === 'export' || section === 'directory') when = { key: 'role', equals: 'primary' };
-		if (section === 'peers' && f.key !== 'peerEnabled') when = { key: 'peerEnabled', equals: true };
-		return { ...f, when };
-	}));
-	const stored = $derived(Object.fromEntries(editorFields.map(f => [f.key, settings?.[f.key] ?? f.default])));
+	const stored = $derived(Object.fromEntries(fields.map(f => [f.key, settings?.[f.key] ?? f.default])));
 	const values = $derived({ ...stored, ...edits });
 	const dirty = $derived(Object.keys(edits));
 	const stale = $derived(dirty.some(k => !visible.some(f => f.key === k) || (original[k] !== stored[k] && edits[k] !== stored[k])));
 	const showDevices = $derived(!manual && active === 'access' && values.role === 'primary' && stored.role === 'primary');
-	const visible = $derived(editorFields.filter(f => !f.when || values[f.when.key] === f.when.equals));
-	const compatible = $derived(editorFields.length === 18 && editorFields.every(f => f.key === 'paused' || groups.some(g => g.keys.includes(f.key))));
+	const visible = $derived(fields.filter(f => !f.when || values[f.when.key] === f.when.equals));
+	const compatible = $derived(fields.length === 18 && fields.every(f => f.key === 'paused' || groups.some(g => g.keys.includes(f.key))));
 
 	const tabs = $derived(groups.map(group => ({
 		id: group.id,
@@ -50,7 +39,7 @@
 	function edit(key, value) {
 		if (locked) return;
 		// A hidden draft must never grant access after changing roles or disabling peers.
-		for (const f of editorFields) {
+		for (const f of fields) {
 			if (f.when?.key === key && f.when.equals !== value) {
 				delete edits[f.key];
 				delete original[f.key];
