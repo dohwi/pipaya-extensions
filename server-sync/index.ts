@@ -366,6 +366,7 @@ interface InstalledExtension { id: string; version: string; /** The code itself,
 type FileSet = Record<string, string>;
 /** What a primary sends besides settings rows. Never a secret: see each reader. */
 interface Environment {
+	modelInstructions?: boolean;
 	assets?: Record<string, unknown>;
 	ignoredSkillFiles?: string[];
 	missingAssets?: string[];
@@ -777,6 +778,8 @@ const imageOK = (b: Buffer, path: string, icon: boolean): boolean => {
 	return /\.jpe?g$/i.test(path) && b.toString("hex", 0, 3) === "ffd8ff";
 };
 const safeAssetName = (s: string) => SAFE_NAME.test(s) && !/[. ]$/.test(s) && !/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(s) && !localDir(s) && !localFile(s);
+const modelAsset = (id: string) => id.startsWith("models/");
+const modelDir = [".agents", "models"];
 function assetFile(home: string, id: string) {
 	const parts = id.split("/");
 	if (id.length > 300 || parts.length > 10 || !parts.every(safeAssetName)) return;
@@ -792,6 +795,15 @@ function assetFile(home: string, id: string) {
 			rel = ["extensions", ext, "icon.png"];
 		} else if (["mcp", "tools", "client"].includes(name)) rel = parts;
 		else return;
+	} else if (ns === "models") {
+		if (tail.length || !name.endsWith(".md")) return;
+		// Missing is eligible for creation. A link, special file or unreadable path is not absence.
+		try {
+			if (plainDirectory(home, modelDir)) {
+				const st = lstatSync(join(home, ...rel));
+				if (!st.isFile() || st.nlink !== 1 || st.size > FOLDER_LIMITS.file || realpathSync(join(home, ...rel)) !== join(realpathSync(home), ...rel)) return;
+			}
+		} catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") return; }
 	} else if (ns === "templates") {
 		if (tail.length || name.length > 67 || !/^[a-z0-9]+(-[a-z0-9]+)*\.md$/.test(name)) return;
 	} else if (ns === "skills" || ns === "subagents") {
@@ -824,7 +836,7 @@ function assetOwner(id: string): string | undefined {
 	if (ns === "subagents" && !file && group?.endsWith(".png")) return `subagents/${group.slice(0, -4)}`;
 	if (ns === "templates" && group?.endsWith(".md")) return `templates/${group.slice(0, -3)}`;
 }
-function assetIds(home: string): string[] {
+function assetIds(home: string, models = true): string[] {
 	const out: string[] = [];
 	const walk = (root: string, parts: string[], prefix: string, depth: number) => {
 		if (linkedOnTheWay(root, parts)) return;
@@ -838,6 +850,7 @@ function assetIds(home: string): string[] {
 		}
 	};
 	for (const ns of ["skills", "subagents", "templates"]) walk(home, [".agents", ns], ns, ns === "templates" ? 0 : 8);
+	if (models) walk(home, modelDir, "models", 0);
 	for (const group of ["mcp", "tools", "client"]) walk(dataDir(), ["icons", group], `icons/${group}`, 0);
 	const dir = join(dataDir(), "extensions");
 	if (existsSync(dir) && !linkedOnTheWay(dataDir(), ["extensions"])) for (const e of readdirSync(dir, { withFileTypes: true })) {
@@ -996,7 +1009,7 @@ const providerHash = (row: Record<string, unknown> | undefined) => itemHash(row 
 
 /** Known top-level namespaces in `syncignore` (used only for typo warnings; unknown ones still compile). */
 export const SYNC_NAMESPACES = new Set([
-	"files", "icons", "templates", "client", "device", "settings", "mcp", "extensions", "skills", "subagents", "agents-md", "providers", "agent-extensions", "secrets",
+	"files", "icons", "templates", "models", "client", "device", "settings", "mcp", "extensions", "skills", "subagents", "agents-md", "providers", "agent-extensions", "secrets",
 ]);
 const MAX_RULES_BYTES = 64 * 1024;
 const MAX_RULES_COUNT = 500;
@@ -1285,7 +1298,7 @@ export function defaultRulesText(role: "primary" | "follower", legacySettings?: 
 			lines.push("extensions/*", "agent-extensions/*");
 		}
 		if (s.syncAgent !== true) {
-			lines.push("skills/*", "subagents/*", "agents-md", "templates/*");
+			lines.push("skills/*", "subagents/*", "agents-md", "templates/*", "models/*");
 		}
 		if (s.syncProviders !== true) {
 			lines.push("providers/*");
@@ -1423,24 +1436,29 @@ function plainDirectory(root: string, parts: string[], create = false): boolean 
 	if (realpathSync(at) !== join(realpathSync(root), ...parts)) throw Error();
 	return true;
 }
-function readPortable(root: string, id: string): string | null | undefined {
+function readRegular(root: string, parts: string[], name: string, limit: number): Buffer | null | undefined {
 	try {
-		const parts = id.split("/").slice(1), name = parts.pop()!;
 		if (!plainDirectory(root, parts)) return null;
 		const path = join(root, ...parts, name);
 		let st;
 		try { st = lstatSync(path); } catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined; }
-		if (!st.isFile() || st.nlink !== 1 || st.size > FILE_LIMIT) return;
+		if (!st.isFile() || st.nlink !== 1 || st.size > limit) return;
 		const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
 		try {
 			const opened = fstatSync(fd);
 			if (!opened.isFile() || opened.ino !== st.ino || opened.dev !== st.dev || opened.nlink !== 1 || opened.size !== st.size || !plainDirectory(root, parts)) return;
 			const b = Buffer.alloc(st.size + 1);
 			if (readSync(fd, b, 0, b.length, 0) !== st.size) return;
-			const text = new TextDecoder("utf-8", { fatal: true }).decode(b.subarray(0, st.size));
-			return portableJson(text);
+			return b.subarray(0, st.size);
 		} finally { closeSync(fd); }
 	} catch { return; }
+}
+function readPortable(root: string, id: string): string | null | undefined {
+	const parts = id.split("/").slice(1), name = parts.pop()!;
+	const b = readRegular(root, parts, name, FILE_LIMIT);
+	if (b == null) return b;
+	try { return portableJson(new TextDecoder("utf-8", { fatal: true }).decode(b)); }
+	catch { return; }
 }
 function portableList(root: string, rules: readonly SyncRule[], scopes: string[], rejected?: string[]) {
 	const files: FileSet = Object.create(null);
@@ -2495,6 +2513,7 @@ export default (pi: any) => {
 		{ ns: "settings", label: { ko: "앱 설정", en: "App settings" } },
 		{ ns: "mcp", label: { ko: "MCP 서버", en: "MCP servers" } },
 		{ ns: "icons", label: { ko: "아이콘", en: "Icons" } },
+		{ ns: "models", label: { ko: "전역 모델별 지침", en: "Global model instructions" } },
 		{ ns: "templates", label: { ko: "프롬프트 템플릿", en: "Prompt templates" } },
 		{ ns: "client", label: { ko: "즐겨찾기", en: "Favorites" } },
 		{ ns: "device", label: { ko: "기기 설정", en: "Device settings" } },
@@ -3027,7 +3046,9 @@ export default (pi: any) => {
 		const codeOf = plain(params) && Array.isArray(params.codeOf)
 			? params.codeOf.filter((x): x is string => typeof x === "string" && EXTENSION_ID.test(x) && x !== SELF_ID && !isIgnoredPath(rules, `extensions/${x}/code`) && !isIgnoredPath(rules, `extensions/${x}/install`)).slice(0, 50)
 			: [];
-		if (asked.length) snap.environment = await readEnvironment(asked, rules);
+		// Older peers understand assets but not the models namespace or its exclusions.
+		const models = plain(params) && params.modelInstructions === true;
+		if (asked.length) snap.environment = await readEnvironment(asked, rules, models);
 		if (snap.environment?.skills && plain(params) && Array.isArray(params.offerSkillFiles)) {
 			// Only exchange names already known to the other side. An ignored file is not a deletion.
 			snap.environment.ignoredSkillFiles = params.offerSkillFiles.filter((id): id is string =>
@@ -3038,7 +3059,7 @@ export default (pi: any) => {
 		if (snap.environment?.assets && plain(params) && Array.isArray(params.offerAssets)) {
 			const allowed = assetPolicy(rules);
 			snap.environment.missingAssets = params.offerAssets.slice(0, 2000).filter((id): id is string => {
-				if (typeof id !== "string" || id.length > 300 || !allowed(id) || Object.hasOwn(snap.environment!.assets!, id)) return false;
+				if (typeof id !== "string" || id.length > 300 || (!models && modelAsset(id)) || !allowed(id) || Object.hasOwn(snap.environment!.assets!, id)) return false;
 				if (storedItem(id)) return true;
 				const file = assetFile(agentsHome(), id);
 				return !!file && !existsSync(file.path);
@@ -3282,13 +3303,14 @@ export default (pi: any) => {
 	});
 
 	/** This server's environment parts, as a follower asked for them (filtered by this server's sync rules). */
-	const readEnvironment = async (parts: readonly Part[], rules: readonly SyncRule[] = activeRules()): Promise<Environment> => {
+	const readEnvironment = async (parts: readonly Part[], rules: readonly SyncRule[], models: boolean): Promise<Environment> => {
 		const env: Environment = {};
 		const home = typeof pi.home === "string" && pi.home ? pi.home : homedir();
 		for (const part of parts) {
 			try {
 				if (part === "assets") {
-					env.assets = await readAssets(rules);
+					env.assets = await readAssets(rules, models);
+					if (models) env.modelInstructions = true;
 				} else if (part === "serverExtensions") {
 					env.serverExtensions = (await installedServerExtensions()).filter((e) => !isIgnoredPath(rules, `extensions/${e.id}/install`));
 				} else if (part === "clientExtensions") {
@@ -3737,17 +3759,18 @@ export default (pi: any) => {
 		}
 		return true;
 	};
-	const readAssets = async (rules: readonly SyncRule[]) => {
+	const readAssets = async (rules: readonly SyncRule[], models = true) => {
 		const allowed = assetPolicy(rules), home = agentsHome();
 		const items: Record<string, unknown> = {};
 		let size = 0, count = 0;
-		for (const id of assetIds(home)) {
+		for (const id of assetIds(home, models)) {
 			if (!allowed(id)) continue;
 			const file = assetFile(home, id);
 			if (!file) continue;
 			const st = lstatSync(file.path);
 			if (!st.isFile() || st.size > FOLDER_LIMITS.file) continue;
-			const b = readFileSync(file.path);
+			const b = modelAsset(id) ? readRegular(home, modelDir, id.slice("models/".length), FOLDER_LIMITS.file) : readFileSync(file.path);
+			if (!b) continue;
 			const value = b.toString(file.binary ? "base64" : "utf8");
 			if (!assetBytes(file, value)?.equals(b)) continue;
 			size += b.length;
@@ -3793,7 +3816,9 @@ export default (pi: any) => {
 				if (!f || (existsSync(f.path) && !Object.hasOwn(before, id))) continue;
 				if (Object.hasOwn(before, id)) {
 					const was = assetBytes(f, before[id]);
-					if (!was || !existsSync(f.path) || !lstatSync(f.path).isFile() || !readFileSync(f.path).equals(was)) continue;
+					if (!was || !existsSync(f.path) || !lstatSync(f.path).isFile()) continue;
+					const current = modelAsset(id) ? readRegular(agentsHome(), modelDir, id.slice("models/".length), FOLDER_LIMITS.file) : readFileSync(f.path);
+					if (!current?.equals(was)) continue;
 				}
 				if (value === null) {
 					if (!Object.hasOwn(before, id)) continue;
@@ -3801,7 +3826,8 @@ export default (pi: any) => {
 				} else {
 					const bytes = assetBytes(f, value);
 					if (!bytes) continue;
-					mkdirSync(dirname(f.path), { recursive: true });
+					if (modelAsset(id)) plainDirectory(agentsHome(), modelDir, true);
+					else mkdirSync(dirname(f.path), { recursive: true });
 					const tmp = `${f.path}.${randomBytes(8).toString("hex")}.tmp`;
 					writeFileSync(tmp, bytes, { flag: "wx", mode: 0o600 });
 					renameSync(tmp, f.path);
@@ -3985,7 +4011,7 @@ export default (pi: any) => {
 		if (plain(params.assets)) {
 			// Compare-and-swap: a concurrent edit on the primary always wins, including a create or delete.
 			const updates = Object.fromEntries(Object.entries(params.assets).filter(([id]) =>
-				plain(params.expectedAssets) && params.expectedAssets[id] === itemHash(before.assets[id])));
+				(!modelAsset(id) || params.modelInstructions === true) && plain(params.expectedAssets) && params.expectedAssets[id] === itemHash(before.assets[id])));
 			changed.push(...await applyAssets(updates, rules, before.assets));
 		}
 		if (plain(params.subagents)) {
@@ -4016,7 +4042,7 @@ export default (pi: any) => {
 			mcp: [...new Set(pushedMcpNames)],
 			ext: Object.keys(plain(params.extensions) ? params.extensions : {}),
 			skill: Object.keys(plain(params.skills) ? params.skills : {}),
-			asset: Object.keys(plain(params.assets) ? params.assets : {}),
+			asset: Object.keys(plain(params.assets) ? params.assets : {}).filter(id => !modelAsset(id) || params.modelInstructions === true),
 			helper: Object.keys(plain(params.subagents) ? params.subagents : {}),
 			agentsMd: typeof params.agentsMd === "string" ? ["AGENTS.md"] : [],
 			provider: Object.keys(plain(params.providers) ? params.providers : {}),
@@ -4165,7 +4191,7 @@ export default (pi: any) => {
 				...(parts.length ? { parts } : {}),
 				// the rows this server holds, so one the primary lacks is mirrored too (it goes up); key names only
 				offer: allowedKeys(keys(), rules),
-				offerAssets: Object.keys(offeredAssets),
+				modelInstructions: true, offerAssets: Object.keys(offeredAssets),
 				offerMcp: offeredMcp,
 				offerSkillFiles,
 				// who is pulling, for the primary's page: never the token or anything secret
@@ -4425,7 +4451,7 @@ export default (pi: any) => {
 		if (parts.includes("assets") && plain(env.assets) && Array.isArray(env.missingAssets)) {
 			const allowed = assetPolicy(rules);
 			const eligible = (id: string) => {
-				if (id.length > 300 || !allowed(id)) return false;
+				if (id.length > 300 || (modelAsset(id) && env.modelInstructions !== true) || !allowed(id)) return false;
 				if (storedItem(id) || Object.hasOwn(offeredAssets, id)) return true;
 				const f = assetFile(home, id);
 				return !!f && !existsSync(f.path);
@@ -4510,14 +4536,14 @@ export default (pi: any) => {
 					const v = mine[id] ?? null;
 					const bytes = Buffer.byteLength(JSON.stringify(v)) + id.length;
 					if (size && size + bytes > 800000) {
-						batches.push({ assets: batch, expectedAssets });
+						batches.push({ assets: batch, expectedAssets, modelInstructions: true });
 						batch = {}; expectedAssets = {}; size = 0;
 					}
 					batch[id] = v; size += bytes;
 					const old = base.items.asset?.[id];
 					expectedAssets[id] = old && old !== "local" ? old.p : "";
 				}
-				batches.push({ assets: batch, expectedAssets });
+				batches.push({ assets: batch, expectedAssets, modelInstructions: true });
 			}
 			else if (kind === "helper") main.subagents = pick(mine, ids);
 			else if (kind === "agentsMd") { if (typeof mine["AGENTS.md"] === "string") main.agentsMd = mine["AGENTS.md"]; }
@@ -5642,7 +5668,7 @@ export default (pi: any) => {
 			}
 		}
 		const env = snap.environment ?? {};
-		for (const [id, v] of Object.entries(env.assets ?? {})) put("asset", id, id, v);
+		for (const [id, v] of Object.entries(env.assets ?? {})) if (!modelAsset(id) || env.modelInstructions === true) put("asset", id, id, v);
 		for (const [id, v] of Object.entries(env.subagents ?? {})) if (SAFE_NAME.test(id) && /\.md$/.test(id)) put("helper", id, `subagents/${id.slice(0, -3)}`, v);
 		put("agentsMd", "AGENTS.md", "agents-md", env.agentsMd);
 		for (const [id, files] of Object.entries(filterFoldersByRules(rules, "skills", env.skills ?? {}))) {
@@ -5680,7 +5706,7 @@ export default (pi: any) => {
 		const rules = activeRules();
 		const { url, token } = cfg();
 		if (apply && (role() !== "follower" || isPaused())) return { error: isPaused() ? "paused" : "follower-required" };
-		const request = { diagnostics: action, extensions: true, parts: ["assets", "skills", "subagents", "agentsMd", "providers", "serverExtensions", "clientExtensions"] };
+		const request = { diagnostics: action, modelInstructions: true, extensions: true, parts: ["assets", "skills", "subagents", "agentsMd", "providers", "serverExtensions", "clientExtensions"] };
 		const here = await snapshot(request, true);
 		const declared = await secretFieldsOf();
 		if (role() === "primary") return { ...safeStatus(), error: "follower-required", icons: here.diagnostics?.icons, voice: await voiceInventory() };
@@ -5894,11 +5920,11 @@ export default (pi: any) => {
 			label: "Server Sync Rules",
 			description: [
 				"Manage this server's .gitignore-style server-sync rules (`syncignore` / `syncignore.ui`).",
-				"Call this tool FIRST (instead of searching ~/.pipaya or ~/.agents for sync files) whenever the user asks to view, include, exclude, or debug what server-sync synchronizes (settings, MCP servers, extensions, skills, subagents, AGENTS.md, providers, secrets).",
+				"Call this tool FIRST (instead of searching ~/.pipaya or ~/.agents for sync files) whenever the user asks to view, include, exclude, or debug what server-sync synchronizes (settings, MCP servers, extensions, skills, subagents, AGENTS.md, model instructions, providers, secrets).",
 				"Both sides evaluate independently and rule files are never synced: an item syncs only when allowed by BOTH the primary and the follower (excluded on either side = not synced). Exclude on the primary to hide an item from all followers; exclude on a follower to keep it local to that machine only (!pattern on a follower cannot override a primary exclusion).",
 				"On each server, `extension-data/server-sync/syncignore` (scope='server', default for agent edits) runs first and `syncignore.ui` (scope='client', edited from the app UI) applies on top; last matching rule wins and !pattern re-includes.",
 				"Workflow: 1) Call action='inspect' first to see this server's role, exact file paths, active rules, security gates, and every discovered item's canonical path and synced status. 2) Edit with scope='server' by default (action='add'/'remove' with `patterns` for incremental edits, action='set' with full `content`, action='reset' for defaults, or action='test' to dry-run).",
-				"Namespaces: settings/<key>, mcp/<name>, extensions/<id>[/{install,settings,client,code}], skills/<name>[/<file>], subagents/<name>[/<file>], templates/<name>, icons/{mcp,tools,client,server}/<name>.png, client/{favModels,favSkills}, device/{shortcuts,voice,display,sound,input}, agents-md, providers/<id>[/icons], agent-extensions/<name>, secrets/providers/<id>, secrets/extensions/<id>[/<key>], secrets/mcp/<name> (both secret switches + winning literal !secrets/mcp/<name> on each side; scoped !secrets/mcp/** or name globs additionally require allowMcpSecretPatterns on BOTH sides and matching URLs; never !secrets/**).",
+				"Namespaces: settings/<key>, mcp/<name>, extensions/<id>[/{install,settings,client,code}], skills/<name>[/<file>], subagents/<name>[/<file>], templates/<name>, models/<filename>.md (global model instructions), icons/{mcp,tools,client,server}/<name>.png, client/{favModels,favSkills}, device/{shortcuts,voice,display,sound,input}, agents-md, providers/<id>[/icons], agent-extensions/<name>, secrets/providers/<id>, secrets/extensions/<id>[/<key>], secrets/mcp/<name> (both secret switches + winning literal !secrets/mcp/<name> on each side; scoped !secrets/mcp/** or name globs additionally require allowMcpSecretPatterns on BOTH sides and matching URLs; never !secrets/**).",
 				"Scoped opt-ins: secrets/voice/{file,realtime} needs a winning literal !rule, voice settings and secrets switches on both sides. files/portable/<folder>/** and files/extension-data/<id>/portable/** need !rules under a literal scope plus syncPortableFiles on both. Both features require a pairing authorized in portableDevices on the primary. Primary to follower only. Never sync tokens, databases or runtime directories as files.",
 				"Security switches (syncLocalExtensions, syncSecrets, shareSecrets, allowMcpSecretPatterns) and NEVER_SYNCED keys cannot be bypassed by ! rules.",
 			].join(" "),
