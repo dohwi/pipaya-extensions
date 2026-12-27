@@ -1,6 +1,6 @@
 {
   "name": "pipaya-extension-server-sync",
-  "version": "0.24.2-canary.6",
+  "version": "0.24.2-canary.7",
   "description": "Keeps two pipaya servers in step, both ways, with .gitignore-style file-based sync rules (`syncignore`). The primary wins a conflict. Secrets and local code only when explicitly allowed.",
   "license": "MIT",
   "author": "dohwi",
@@ -15,24 +15,36 @@
         "key": "role",
         "type": "select",
         "label": "역할",
-        "description": "기준: 팔로워와 설정을 맞추고, 양쪽에서 같은 항목을 바꾸면 이 서버 값이 이깁니다. 팔로워: 동기화 규칙(syncignore)에 따라 기준 서버와 양방향으로 맞춥니다.",
+        "description": "동기화할 항목은 syncignore에서 선택합니다. 양쪽에서 같은 항목을 바꾸면 기준 서버의 값을 사용합니다.",
         "default": "primary",
         "options": [
           {
             "value": "primary",
-            "label": "기준 (설정을 건네줌)"
+            "label": "기준 서버"
           },
           {
             "value": "follower",
-            "label": "팔로워 (설정을 받아옴)"
+            "label": "팔로워"
           }
         ]
       },
       {
-        "key": "remoteUrl",
+        "key": "shareCode",
         "type": "string",
-        "label": "상대 서버 주소",
-        "description": "기준 서버 주소. 아래에 연결 링크를 붙여넣으면 비워 둬도 됩니다.",
+        "label": "연결 링크",
+        "description": "기준 서버의 기기 탭에서 복사한 일회용 링크를 2분 안에 저장하세요. 서버를 바꿀 때는 ‘연결 세부 정보’에서 이전 주소를 지우세요.",
+        "default": "",
+        "when": {
+          "key": "role",
+          "equals": "follower"
+        }
+      },
+      {
+        "key": "remoteUrl",
+        "section": "연결 세부 정보",
+        "type": "string",
+        "label": "기준 서버 주소",
+        "description": "연결 링크를 사용하면 주소가 자동으로 채워집니다. 코드만 입력할 때는 주소도 입력하세요.",
         "default": "",
         "placeholder": "http://100.x.x.x:8787",
         "when": {
@@ -41,18 +53,8 @@
         }
       },
       {
-        "key": "shareCode",
-        "type": "string",
-        "label": "연결 링크",
-        "description": "기준 서버의 기기 탭 → [연결 링크 복사]로 받은 링크를 붙여넣고 저장하세요. 2분간 유효, 1회용.",
-        "default": "",
-        "when": {
-          "key": "role",
-          "equals": "follower"
-        }
-      },
-      {
         "key": "followerName",
+        "section": "연결 세부 정보",
         "type": "string",
         "label": "기준 서버에 보일 이름",
         "description": "기준 서버의 기기 탭에 이 이름으로 표시됩니다. 비우면 이 PC 이름과 주소를 씁니다.",
@@ -64,7 +66,15 @@
         }
       },
       {
+        "key": "paused",
+        "type": "boolean",
+        "label": "동기화 일시 중지",
+        "default": false,
+        "description": "켜면 자동 동기화(팔로워)와 동기화 응답(기준 서버)을 멈춥니다. 백업을 복원한 뒤 다시 덮어쓰이는 것을 막을 때 쓰세요."
+      },
+      {
         "key": "syncLocalExtensions",
+        "section": "동기화 권한",
         "type": "boolean",
         "label": "직접 만든 확장도 복사",
         "default": false,
@@ -76,6 +86,7 @@
       },
       {
         "key": "syncSecrets",
+        "section": "동기화 권한",
         "type": "boolean",
         "label": "API 키·토큰도 가져오기",
         "default": false,
@@ -83,10 +94,11 @@
           "key": "role",
           "equals": "follower"
         },
-        "description": "규칙에서 허용한 모델 API 키, 확장 토큰, MCP 인증 정보를 가져옵니다. 음성 키는 양쪽 서버에 정확한 규칙을 두고 기준 서버의 ‘음성 키·파일 수신 허용 기기’에 이 기기가 있을 때만 옵니다. 이 서버에 이미 있는 값은 바꾸지 않습니다. 기준 서버에서도 ‘비밀값 내보내기 허용’이 켜져 있어야 합니다."
+        "description": "기준 서버가 허용한 키·토큰 중 양쪽 syncignore에서 허용한 항목만 가져옵니다. 기존 값은 유지합니다."
       },
       {
         "key": "shareSecrets",
+        "section": "동기화 권한",
         "type": "boolean",
         "label": "비밀값 내보내기 허용",
         "default": false,
@@ -94,10 +106,11 @@
           "key": "role",
           "equals": "primary"
         },
-        "description": "켜면 팔로워가 요청할 때 규칙에서 허용한 모델 API 키, 확장 토큰, MCP 인증 정보를 건네줍니다(로그인으로 연결한 계정은 제외). 음성 키도 양쪽 서버에 정확한 규칙이 있고 요청한 기기가 ‘음성 키·파일 수신 허용 기기’에 있을 때만 건네줍니다. 팔로워가 내 서버일 때만 켜세요. 끄면 비밀값은 절대 나가지 않습니다."
+        "description": "연결된 모든 기기를 신뢰할 때만 켜세요. syncignore에서 허용한 키·토큰만 내보내며 로그인 계정은 제외합니다."
       },
       {
         "key": "allowMcpSecretPatterns",
+        "section": "동기화 권한",
         "type": "boolean",
         "label": "MCP 비밀값 패턴 허용",
         "default": false,
@@ -105,13 +118,16 @@
       },
       {
         "key": "syncPortableFiles",
+        "section": "동기화 권한",
         "type": "boolean",
         "label": "공유 파일 동기화",
         "default": false,
-        "description": "켜면 규칙에서 허용한 files/portable/<폴더>/** 와 files/extension-data/<id>/portable/** 만 기준 서버에서 팔로워로 복사합니다. 기준 서버에서는 ‘음성 키·파일 수신 허용 기기’에 있는 기기에만 보냅니다. 그 밖의 파일은 각 서버에 그대로 둡니다."
+        "description": "양쪽에서 켜면 syncignore에서 허용한 공유 파일만 기준 서버에서 선택한 기기로 보냅니다."
       },
       {
         "key": "portableDevices",
+        "section": "동기화 권한",
+        "picker": "paired-devices",
         "type": "string",
         "label": "음성 키·파일 수신 허용 기기",
         "default": "",
@@ -119,24 +135,19 @@
           "key": "role",
           "equals": "primary"
         },
-        "description": "새 음성 키와 공유 파일을 내보낼 팔로워 기기 ID를 쉼표로 구분해 적습니다. 별칭이나 토큰은 쓰지 마세요. 여기 있는 기기만 새 음성 키와 규칙에서 허용한 공유 파일(files/portable/<폴더>/**, files/extension-data/<id>/portable/**)을 받습니다."
-      },
-      {
-        "key": "paused",
-        "type": "boolean",
-        "label": "동기화 일시 중지",
-        "default": false,
-        "description": "켜면 자동 동기화(팔로워)와 동기화 응답(기준 서버)을 멈춥니다. 백업을 복원한 뒤 다시 덮어쓰이는 것을 막을 때 쓰세요."
+        "description": "선택한 기기에만 음성 키와 공유 파일을 보냅니다. 이름이 같으면 기기 ID를 확인하세요."
       },
       {
         "key": "peerEnabled",
+        "section": "세션 연결 권한",
         "type": "boolean",
         "label": "서버 간 세션 연결",
-        "description": "허용한 서버끼리 세션 목록을 보고 메시지를 보낼 수 있습니다. 메시지를 받으면 에이전트가 실행될 수 있습니다. 연결 후 각 서버에서 켜세요.",
+        "description": "먼저 연결을 저장한 뒤 양쪽 서버에서 켜세요. 다시 페어링하면 꺼집니다. 허용한 서버끼리 세션 목록을 보고 메시지를 보낼 수 있으며, 메시지를 받으면 에이전트가 실행될 수 있습니다.",
         "default": false
       },
       {
         "key": "peerPrimary",
+        "section": "세션 연결 권한",
         "type": "string",
         "label": "기준 서버 별칭",
         "description": "다른 서버에서 이 서버를 부를 이름입니다. 글자, 숫자, 밑줄, 하이픈만 사용하세요(최대 30자).",
@@ -148,6 +159,7 @@
       },
       {
         "key": "peerAuto",
+        "section": "세션 연결 권한",
         "type": "boolean",
         "label": "동기화 팔로워 자동 연결",
         "description": "모든 페어링 기기를 신뢰할 때만 켜세요. 일반 기기 토큰으로도 동기화와 폴링을 흉내 내 세션을 보고 메시지로 에이전트를 실행할 수 있습니다. 허용할 팔로워 목록은 비워 두세요.",
@@ -159,6 +171,7 @@
       },
       {
         "key": "peerAllowlist",
+        "section": "세션 연결 권한",
         "type": "string",
         "label": "허용할 팔로워",
         "description": "별칭=기기ID 형식으로 쉼표로 구분하세요. 예: desktop=기기ID,맥북=다른기기ID. 토큰은 입력하지 마세요. 자동 연결이 꺼져 있으면 빈 목록은 모두 차단합니다.",
@@ -170,6 +183,7 @@
       },
       {
         "key": "peerRead",
+        "section": "세션 연결 권한",
         "type": "boolean",
         "label": "다른 서버에서 대화 읽기 허용",
         "description": "허용한 서버에서 이 서버의 최근 대화 내용을 읽을 수 있습니다. 대화에 민감한 정보가 포함될 수 있습니다.",
@@ -181,6 +195,7 @@
       },
       {
         "key": "peerCreate",
+        "section": "세션 연결 권한",
         "type": "boolean",
         "label": "다른 서버에서 세션 만들기 허용",
         "description": "허용한 서버에서 이 서버의 기본 설정으로 새 세션을 시작할 수 있습니다. 세션 관리도 허용하면 작업 폴더와 모델 등을 지정할 수 있습니다.",
@@ -192,6 +207,7 @@
       },
       {
         "key": "peerManage",
+        "section": "세션 연결 권한",
         "type": "boolean",
         "label": "다른 서버에서 세션 관리 허용",
         "description": "허용한 서버가 여기 있는 세션을 닫거나 실행을 중단하고 설정을 바꿀 수 있습니다. 삭제는 요청한 세션이 직접 만든 세션만 가능합니다. 기준 서버에서 자동 연결을 켜면 페어링한 모든 기기에 이 권한이 부여됩니다.",
@@ -204,33 +220,33 @@
     ],
     "translations": {
       "en": {
+        "동기화 권한": "Sync permissions",
+        "연결 세부 정보": "Connection details",
         "역할": "Role",
-        "기준 (설정을 건네줌)": "Primary (hands out settings)",
-        "팔로워 (설정을 받아옴)": "Follower (pulls settings)",
-        "상대 서버 주소": "Primary server address",
-        "기준 서버 주소. 아래에 연결 링크를 붙여넣으면 비워 둬도 됩니다.": "The primary's address. Leave it empty when you paste a connection link below.",
+        "기준 서버": "Primary",
+        "팔로워": "Follower",
+        "기준 서버 주소": "Primary server address",
+        "연결 링크를 사용하면 주소가 자동으로 채워집니다. 코드만 입력할 때는 주소도 입력하세요.": "A connection link fills this in automatically. If you only have a code, enter the address too.",
         "연결 링크": "Connection link",
-        "기준 서버의 기기 탭 → [연결 링크 복사]로 받은 링크를 붙여넣고 저장하세요. 2분간 유효, 1회용.": "Paste the link from the primary's Devices tab → [Copy connection link], then save. Valid for 2 minutes, once.",
+        "기준 서버의 기기 탭에서 복사한 일회용 링크를 2분 안에 저장하세요. 서버를 바꿀 때는 ‘연결 세부 정보’에서 이전 주소를 지우세요.": "Save the single-use link from Devices on the primary within 2 minutes. When switching servers, clear the old address in Connection details.",
         "기준 서버에 보일 이름": "Name shown on the primary",
         "예: 집 데스크톱": "e.g. Home desktop",
         "기준 서버의 기기 탭에 이 이름으로 표시됩니다. 비우면 이 PC 이름과 주소를 씁니다.": "How the primary's Devices tab lists this server. Empty: this computer's name and address.",
         "직접 만든 확장도 복사": "Also copy extensions you made yourself",
         "마켓플레이스 외 확장(직접 만들었거나 ~/.agents/extensions에 둔 것) 중 동기화 규칙에서 허용한 항목의 코드를 그대로 복사합니다. 이 서버 안에서 실행되는 코드이니 기준 서버를 믿을 때만 켜세요.": "Copies code for extensions not in the marketplace (your own, or in ~/.agents/extensions) when allowed by your sync rules. It runs inside this server: turn it on only for a primary you trust.",
         "API 키·토큰도 가져오기": "Also pull API keys and tokens",
-        "규칙에서 허용한 모델 API 키, 확장 토큰, MCP 인증 정보를 가져옵니다. 음성 키는 양쪽 서버에 정확한 규칙을 두고 기준 서버의 ‘음성 키·파일 수신 허용 기기’에 이 기기가 있을 때만 옵니다. 이 서버에 이미 있는 값은 바꾸지 않습니다. 기준 서버에서도 ‘비밀값 내보내기 허용’이 켜져 있어야 합니다.": "Pulls model API keys, extension tokens and MCP credentials permitted by the rules. A voice key comes only when both servers carry the exact rule and this device is in the primary’s ‘Allowed voice and file recipients’. A value already on this server is never replaced. The primary must also have ‘Allow secrets to leave’ on.",
+        "기준 서버가 허용한 키·토큰 중 양쪽 syncignore에서 허용한 항목만 가져옵니다. 기존 값은 유지합니다.": "Import only credentials allowed by the primary and both syncignore files. Existing values are kept.",
         "비밀값 내보내기 허용": "Allow secrets to leave",
-        "켜면 팔로워가 요청할 때 규칙에서 허용한 모델 API 키, 확장 토큰, MCP 인증 정보를 건네줍니다(로그인으로 연결한 계정은 제외). 음성 키도 양쪽 서버에 정확한 규칙이 있고 요청한 기기가 ‘음성 키·파일 수신 허용 기기’에 있을 때만 건네줍니다. 팔로워가 내 서버일 때만 켜세요. 끄면 비밀값은 절대 나가지 않습니다.": "When on, this server hands permitted model API keys, extension tokens and MCP credentials to a follower that asks (accounts connected by login are excluded). A voice key goes only when both servers carry the exact rule and the asking device is in ‘Allowed voice and file recipients’. Turn it on only when the follower is your own server. Off: no secret ever leaves.",
+        "연결된 모든 기기를 신뢰할 때만 켜세요. syncignore에서 허용한 키·토큰만 내보내며 로그인 계정은 제외합니다.": "Enable only if you trust every paired device. Only credentials allowed by syncignore are exported, never login accounts.",
         "MCP 비밀값 패턴 허용": "Allow MCP credential patterns",
         "양쪽 서버에서 비밀값 공유와 이 옵션을 켜면 !secrets/mcp/** 같은 규칙으로 새 HTTP MCP의 인증 정보도 공유할 수 있습니다. 같은 URL에서 누락된 값만 채웁니다. 연결된 모든 기기를 신뢰할 때만 켜세요.": "With secret sharing and this option on at both ends, rules like !secrets/mcp/** can share credentials even for new HTTP MCP servers. Only missing values at identical URLs are filled. Enable only if you trust every paired device.",
         "공유 파일 동기화": "Sync portable files",
-        "켜면 규칙에서 허용한 files/portable/<폴더>/** 와 files/extension-data/<id>/portable/** 만 기준 서버에서 팔로워로 복사합니다. 기준 서버에서는 ‘음성 키·파일 수신 허용 기기’에 있는 기기에만 보냅니다. 그 밖의 파일은 각 서버에 그대로 둡니다.": "When on, only files the rules allow under files/portable/<folder>/** and files/extension-data/<id>/portable/** travel from the primary to followers. The primary sends them only to devices listed in ‘Allowed voice and file recipients’. Every other file stays on its own server.",
+        "양쪽에서 켜면 syncignore에서 허용한 공유 파일만 기준 서버에서 선택한 기기로 보냅니다.": "Enable on both servers to send shared files allowed by syncignore from the primary to selected devices.",
         "음성 키·파일 수신 허용 기기": "Allowed voice and file recipients",
-        "새 음성 키와 공유 파일을 내보낼 팔로워 기기 ID를 쉼표로 구분해 적습니다. 별칭이나 토큰은 쓰지 마세요. 여기 있는 기기만 새 음성 키와 규칙에서 허용한 공유 파일(files/portable/<폴더>/**, files/extension-data/<id>/portable/**)을 받습니다.": "Comma-separated IDs of the follower devices that may receive new voice keys and portable files. Do not use aliases or tokens. Only devices listed here get a new voice credential or files the rules allow under files/portable/<folder>/** and files/extension-data/<id>/portable/**.",
         "동기화 일시 중지": "Pause sync",
         "켜면 자동 동기화(팔로워)와 동기화 응답(기준 서버)을 멈춥니다. 백업을 복원한 뒤 다시 덮어쓰이는 것을 막을 때 쓰세요.": "Pauses automatic sync (follower) and sync responses (primary). Useful after restoring a backup so changes are not overwritten again.",
-        "기준: 팔로워와 설정을 맞추고, 양쪽에서 같은 항목을 바꾸면 이 서버 값이 이깁니다. 팔로워: 동기화 규칙(syncignore)에 따라 기준 서버와 양방향으로 맞춥니다.": "Primary: keeps followers in step; when both changed the same item, this server wins. Follower: keeps this server in step with the primary both ways according to your sync rules (syncignore).",
         "서버 간 세션 연결": "Connect sessions across servers",
-        "허용한 서버끼리 세션 목록을 보고 메시지를 보낼 수 있습니다. 메시지를 받으면 에이전트가 실행될 수 있습니다. 연결 후 각 서버에서 켜세요.": "Allowed servers can list sessions and send messages that may start an agent run. Turn this on separately on each server after pairing.",
+        "먼저 연결을 저장한 뒤 양쪽 서버에서 켜세요. 다시 페어링하면 꺼집니다. 허용한 서버끼리 세션 목록을 보고 메시지를 보낼 수 있으며, 메시지를 받으면 에이전트가 실행될 수 있습니다.": "Save the pairing first, then enable on both servers. Pairing again turns this off. Allowed servers can list sessions and send messages that may start an agent run.",
         "기준 서버 별칭": "Primary alias",
         "다른 서버에서 이 서버를 부를 이름입니다. 글자, 숫자, 밑줄, 하이픈만 사용하세요(최대 30자).": "How other servers address this one. Use letters, digits, underscores or hyphens (up to 30 characters).",
         "동기화 팔로워 자동 연결": "Automatically connect syncing followers",
@@ -242,7 +258,10 @@
         "다른 서버에서 세션 만들기 허용": "Allow remote session creation",
         "허용한 서버에서 이 서버의 기본 설정으로 새 세션을 시작할 수 있습니다. 세션 관리도 허용하면 작업 폴더와 모델 등을 지정할 수 있습니다.": "Allowed servers can start sessions here with this server’s defaults. If management is also allowed, they can specify a working directory, model and other options.",
         "다른 서버에서 세션 관리 허용": "Allow remote session management",
-        "허용한 서버가 여기 있는 세션을 닫거나 실행을 중단하고 설정을 바꿀 수 있습니다. 삭제는 요청한 세션이 직접 만든 세션만 가능합니다. 기준 서버에서 자동 연결을 켜면 페어링한 모든 기기에 이 권한이 부여됩니다.": "Allowed servers can close, stop and change sessions here. They can delete only sessions created by the same calling session. Automatic discovery on the primary extends this permission to every paired device."
+        "허용한 서버가 여기 있는 세션을 닫거나 실행을 중단하고 설정을 바꿀 수 있습니다. 삭제는 요청한 세션이 직접 만든 세션만 가능합니다. 기준 서버에서 자동 연결을 켜면 페어링한 모든 기기에 이 권한이 부여됩니다.": "Allowed servers can close, stop and change sessions here. They can delete only sessions created by the same calling session. Automatic discovery on the primary extends this permission to every paired device.",
+        "동기화할 항목은 syncignore에서 선택합니다. 양쪽에서 같은 항목을 바꾸면 기준 서버의 값을 사용합니다.": "Choose what to sync in syncignore. If both sides change the same item, the primary wins.",
+        "선택한 기기에만 음성 키와 공유 파일을 보냅니다. 이름이 같으면 기기 ID를 확인하세요.": "Only selected devices receive voice keys and shared files. Check the ID if names match.",
+        "세션 연결 권한": "Cross-server sessions and permissions"
       }
     }
   },

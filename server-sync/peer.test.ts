@@ -205,6 +205,11 @@ describe("connecting by address alone", () => {
 			expect(await list()).toContain("No other");
 			await poll(); expect(await list()).toMatch(/^laptop-/);
 			expect(status()).toEqual({ state: "listening", registered: true, recentPulls: 2, recentPolls: 1 });
+			// SettingsForm posts defaults for previously absent fields even on an unrelated edit.
+			Object.assign(settings, { peerPrimary: "primary", peerRead: false, peerCreate: false, peerManage: false });
+			change();
+			expect(status()).toMatchObject({ recentPulls: 2, recentPolls: 1 });
+			expect(await list()).toMatch(/^laptop-/);
 			const pending = pull(params, null, caller);
 			settings.paused = true; change();
 			expect(poll).toThrow("inactive");
@@ -225,10 +230,12 @@ describe("connecting by address alone", () => {
 			const settings = { role: "follower", remoteUrl: url, peerEnabled: true };
 			const unload: (() => void)[] = [];
 			let released = 0;
+			let panel = "";
 			const start = peerPolls;
 			factory({
 				dataDir: data, home: data, log: () => {}, emit: () => {},
 				settings: { get: () => settings, set: (next: object) => Object.assign(settings, next), onChange: () => {} },
+				ui: { setPanel: (node: unknown) => { panel = JSON.stringify(node); } },
 				registerMethod: () => {}, localPeer: async () => "ok",
 				registerPeerNetwork: () => {
 					if (conflict) throw Error("another extension");
@@ -239,6 +246,9 @@ describe("connecting by address alone", () => {
 			try {
 				for (let i = 0; i < (conflict ? 2 : 100) && !released; i++) await Bun.sleep(5);
 				expect(peerPolls - start).toBe(conflict ? 0 : 1);
+				const summary = peerSummary({ state: conflict ? "bridge-conflict" : "denied", registered: false });
+				expect(panel).toContain(summary.en);
+				expect(panel).toContain(summary.ko);
 				expect(released).toBe(conflict ? 0 : 1);
 			} finally { for (const stop of unload) stop(); }
 			expect(released).toBe(conflict ? 0 : 1);
@@ -367,12 +377,14 @@ describe("connecting by address alone", () => {
 		writeFileSync(path, JSON.stringify(pair));
 		const settings = { role: "follower", remoteUrl: url, peerEnabled: true, paused: false };
 		let change!: () => void;
+		let panel = "";
 		let handle!: (req: unknown) => Promise<string>;
 		const unload: (() => void)[] = [];
 		const methods = new Map<string, (...args: unknown[]) => unknown>();
 		factory({
 			dataDir: data, home: data, log: () => {}, emit: () => {},
 			settings: { get: () => settings, set: (next: object) => Object.assign(settings, next), onChange: (fn: () => void) => { change = fn; } },
+			ui: { setPanel: (node: unknown) => { panel = JSON.stringify(node); } },
 			registerMethod: (name: string, fn: (...args: unknown[]) => unknown) => methods.set(name, fn),
 			registerPeerNetwork: (fn: typeof handle) => { handle = fn; return () => {}; }, localPeer: async () => "ok",
 			on: (event: string, fn: () => void) => { if (event === "extension_unload") unload.push(fn); },
@@ -400,13 +412,52 @@ describe("connecting by address alone", () => {
 				writeFileSync(path, JSON.stringify(saved));
 				settings.paused = false; change();
 				writeFileSync(path, JSON.stringify({ ...saved, ...replacement }));
+				panel = "";
 				await expect(handle(request)).rejects.toThrow("Pair this follower");
+				const state = "url" in replacement ? "pairing-required" : "consent-required";
+				const summary = peerSummary({ state, registered: false });
+				expect(panel).toContain(summary.en);
+				expect(panel).toContain(summary.ko);
 				await expect(handle(request)).rejects.toThrow("inactive");
 				settings.paused = true; change();
 			}
 			writeFileSync(path, JSON.stringify(saved));
 			settings.paused = true; settings.peerEnabled = false; change();
 			expect(JSON.parse(readFileSync(path, "utf8")).peerGrant).toBeUndefined();
+		} finally { for (const stop of unload) stop(); }
+	});
+
+	test("device checks publish failures and recovery immediately but ignore retired registrations", async () => {
+		const data = ownData();
+		const settings = { role: "primary", peerEnabled: true, peerAllowlist: "laptop=one", paused: false };
+		let panel = "";
+		let change!: () => void;
+		let relay!: (...args: unknown[]) => Promise<unknown>;
+		let status = 503;
+		const unload: (() => void)[] = [];
+		factory({
+			dataDir: data, home: data, log: () => {}, emit: () => {},
+			settings: { get: () => settings, set: (next: object) => Object.assign(settings, next), onChange: (fn: () => void) => { change = fn; } },
+			ui: { setPanel: (node: unknown) => { panel = JSON.stringify(node); } },
+			api: { request: async () => ({ status, body: { tokens: [{ id: "one" }] } }) },
+			registerMethod: (name: string, fn: typeof relay) => { if (name === "peerRelay") relay = fn; },
+			registerPeerNetwork: () => () => {}, localPeer: async () => "ok",
+			on: (event: string, fn: () => void) => { if (event === "extension_unload") unload.push(fn); },
+		});
+		const poll = () => relay({ op: "poll" }, null, { role: "device", device: "one" });
+		try {
+			await expect(poll()).rejects.toThrow("Cannot verify peer devices");
+			const failure = peerSummary({ state: "device-check-failed", registered: true });
+			expect(panel).toContain(failure.en);
+			expect(panel).toContain(failure.ko);
+			status = 200;
+			await poll();
+			expect(panel).toContain(peerSummary({ state: "listening", registered: true }).en);
+			status = 503;
+			const retired = poll();
+			settings.paused = true; change();
+			await expect(retired).rejects.toThrow("Cannot verify peer devices");
+			expect(panel).toContain(peerSummary({ state: "paused", registered: false }).en);
 		} finally { for (const stop of unload) stop(); }
 	});
 

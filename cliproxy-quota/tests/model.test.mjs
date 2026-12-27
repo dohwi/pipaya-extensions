@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { accountsFromSnapshot, budgetAmount, pollDelay, providerLabel, observedAt, MAX_ACCOUNTS } from '../src/model.mjs';
 
 const snap = (accounts, extra = {}) => ({ configured: true, snapshot_complete: true, accounts, ...extra });
@@ -221,4 +222,89 @@ test('plan labels are scoped to the reporting provider and preserve other plans'
     { provider: 'codex', plan_type: 'pro_200' }, { provider: 'mistral', plan_type: 'pro' }
   ]));
   assert.deepEqual(accounts.map(a => a.plan), ['AI Pro', 'standard', 'Student', 'Student', 'edu', 'ultra', 'pro_200', 'pro']);
+});
+
+// ---- status lines and settings form (the two things a reader sees outside the strip's own drawing) ----
+const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+const HANGUL = /[가-힣]/;
+
+test('every status line exists in both languages and fills its placeholder', async () => {
+  const { MESSAGE_KEYS, setLanguage, t } = await import('../src/i18n.mjs');
+  assert.ok(MESSAGE_KEYS.length >= 6);
+  const seen = {};
+  for (const lang of ['ko', 'en']) {
+    setLanguage(lang, 'en');
+    for (const key of MESSAGE_KEYS) {
+      const line = t(key, { status: 500 });
+      assert.ok(line.startsWith('CLIProxy '), `${lang}.${key} names the extension`);
+      assert.ok(line.length <= 120, `${lang}.${key} fits the status strip`);
+      assert.ok(!/\{\w+\}/.test(line), `${lang}.${key} has no unfilled placeholder`);
+      (seen[key] ??= []).push(line);
+    }
+  }
+  // the same sentence, not the same string: each language has its own words
+  for (const [key, [ko, en]] of Object.entries(seen)) {
+    assert.ok(HANGUL.test(ko), `ko.${key} is Korean`);
+    assert.ok(!HANGUL.test(en), `en.${key} is English`);
+    assert.notEqual(ko, en, `${key} is translated`);
+  }
+  // a missing variable leaves the placeholder alone rather than writing "undefined"
+  setLanguage('en', 'en');
+  assert.match(t('serverError'), /\{status\}/);
+  assert.equal(t('no-such-key'), '');
+  assert.equal(t('constructor'), '');
+});
+
+test('a failed send (no answer at all) asks about the address, not the reply', async () => {
+  const { setLanguage, t } = await import('../src/i18n.mjs');
+  for (const [lang, words] of [['ko', [/주소/, /접속/]], ['en', [/address/i, /connection/i]]]) {
+    setLanguage(lang, 'en');
+    const line = t('cannotConnect');
+    assert.ok(line.startsWith('CLIProxy '), `${lang} names the extension`);
+    assert.ok(line.length <= 120, `${lang} fits the status strip`);
+    for (const w of words) assert.match(line, w, `${lang} points at the address and the connection`);
+    // a transport failure is not a bad answer: it must not read like cannotRead
+    assert.notEqual(line, t('cannotRead'), `${lang} stays apart from cannotRead`);
+  }
+});
+
+test('the language setting wins; auto follows the app and anything but Korean reads English', async () => {
+  const { setLanguage, t } = await import('../src/i18n.mjs');
+  assert.equal(setLanguage('auto', 'ko-KR'), 'ko');
+  assert.equal(setLanguage('auto', 'KO'), 'ko');
+  assert.equal(setLanguage('auto', 'fr'), 'en');
+  assert.equal(setLanguage('auto', ''), 'en');
+  assert.equal(setLanguage('ko', 'en'), 'ko');
+  assert.equal(setLanguage('en', 'ko'), 'en');
+  assert.equal(setLanguage(undefined, 'ko'), 'ko');
+  assert.equal(setLanguage('de', 'ko'), 'ko', 'an unknown setting is not a pin');
+  setLanguage('ko', 'en');
+  assert.match(t('needKey'), /관리 키/);
+});
+
+test('the settings form is translated, asks for what it needs and never defaults a secret', () => {
+  const fields = manifest.settings;
+  assert.deepEqual(fields.map(f => f.key), ['httpOrigin', 'httpToken', 'language', 'pollSeconds']);
+  assert.equal(manifest.settingsScope, 'server');
+  const ko = manifest.translations.ko;
+  // `description` is the fallback for every other language, so it is the English one
+  assert.equal(manifest.descriptions.en, manifest.description);
+  assert.ok(HANGUL.test(manifest.descriptions.ko) && !HANGUL.test(manifest.descriptions.en));
+  for (const f of fields) {
+    // every label and description a person reads has its Korean
+    for (const text of [f.label, f.description].filter(Boolean)) {
+      assert.equal(typeof ko[text], 'string', `translations.ko covers ${JSON.stringify(text.slice(0, 40))}`);
+      assert.ok(HANGUL.test(ko[text]), `translations.ko for ${JSON.stringify(text.slice(0, 40))} is Korean`);
+    }
+    if (f.secret) assert.ok(!('default' in f), 'a secret field starts empty');
+  }
+  // used to match nothing once a label changed: every entry still shows
+  const shown = new Set(fields.flatMap(f => [f.label, f.description, f.placeholder, ...(f.options ?? []).map(o => o.label)].filter(Boolean)));
+  for (const key of Object.keys(ko)) assert.ok(shown.has(key), `translations.ko entry ${JSON.stringify(key.slice(0, 40))} is still shown`);
+  const byKey = Object.fromEntries(fields.map(f => [f.key, f]));
+  assert.equal(byKey.httpOrigin.format, 'origin', 'the form rejects a path or credentials');
+  assert.ok(!byKey.httpToken.required, 'the user can clear a stored key');
+  assert.equal(byKey.httpToken.secret, true);
+  assert.deepEqual([byKey.pollSeconds.min, byKey.pollSeconds.max], [10, 900], 'the range the worker clamps to');
+  assert.equal(byKey.language.default, 'auto');
 });

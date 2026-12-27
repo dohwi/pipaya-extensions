@@ -2,7 +2,7 @@
 
 An extension that keeps one pipaya server (the **follower**) and another (the **primary**) in step, both ways: its settings and, box by box, what is installed there — extensions, their settings, skill files, helper roles, global AGENTS.md, global model instructions and model providers — so two servers you use behave the same without configuring each by hand.
 
-The settings form is available in English and Korean.
+The settings form is available in English and Korean. On clients with collapsible settings, the primary shows role and pause; a follower also shows the connection link. Expand **Connection details** for a separate address or device name, **Sync permissions** for export controls and recipients, or **Cross-server sessions and permissions** for peer access. Choose items in `syncignore`, not in the permission controls. On a follower, **Disconnect** cancels a pending snapshot, including an automatic one. Once changes are being applied, the action is locked until the sync finishes so it cannot leave a partial write without its baseline. Wait for the button to become available and then disconnect. A short poll skips intermediate progress updates; the final status is still shown.
 
 One file on purpose (`index.ts`): a server from before 0.8.4 busts the module cache for the entry file alone, so a
 folder extension kept running its old helper after a reload and failed with "Export named X not found".
@@ -282,7 +282,7 @@ Enter the final server URL; peer requests do not follow redirects. Pairing, disc
 
 These use a separate, **primary → follower only** channel. Update both extensions first. The follower also needs the pipaya server with `GET /voice` → `canFillCredential: true` to import a voice key. Older servers still sync public settings; they never fall back to replacing a key. A matching settings hash or `connectionChecked: null` does not tell you whether the microphone can transcribe.
 
-1. Use a trusted pairing made with a connection code, not a pasted admin token. On the primary, put the intended pairing's 16-character lowercase **device ID** from `GET /devices/tokens` in **Allowed voice and file recipients** (`portableDevices`). Separate multiple IDs with commas. Empty or malformed lists deny all. This list is independent of session management, auto discovery, old provider/extension/MCP grants and app instance IDs. Re-pairing needs a new ID. All listed devices can ask for every permitted export; trust the remote software. Never paste a token or a key into rules or an agent prompt. Protect the server link with HTTPS or Tailscale (numeric 100.64/10 address; loopback also works for local server tests); do not expose it to the public network.
+1. Use a trusted pairing made with a connection code, not a pasted admin token. On the primary, select the intended paired followers under **Allowed voice and file recipients** (`portableDevices`) and save. Check the displayed ID when names overlap. Older clients use comma-separated 16-character lowercase device IDs. Empty or malformed lists deny all. This list is independent of session management, auto discovery, old provider/extension/MCP grants and app instance IDs. Re-pairing needs a new ID. All listed devices can ask for every permitted export; trust the remote software. Never paste a token or a key into rules or an agent prompt. Protect the server link with HTTPS or Tailscale (numeric 100.64/10 address; loopback also works for local server tests); do not expose it to the public network.
 2. For voice, enable **Allow secrets to leave** on the primary and **Also pull API keys and tokens** on the follower. Keep `secrets/**` excluded and append only the needed exact line on **both** servers, after broader rules. Keep `settings/voice_input` eligible. Both sides must resolve the same endpoint, including path and realtime model query. Use HTTPS/WSS or numeric Tailscale HTTP/WS. Local addresses, embedded credentials and non-model queries are refused. The primary key must be pinned to this origin.
 3. For files, turn on **Sync portable files** on both servers and add matching rules below a literal scope. This does not require the secret switches. For example, choose only the relevant lines below:
 
@@ -403,9 +403,9 @@ Both sides install this same extension; only the role differs. The follower hold
 ## Setup
 
 1. Install the extension on both servers (Settings → Extensions → Marketplace, or `dohwi/pipaya-extensions`, folder `server-sync`).
-2. **Primary** (`기준`): nothing to fill in. `POST .../methods/code` returns this server's address and a one-time
-   **연결 코드** (a pairing code, the app's own `POST /pairing`), valid for two minutes.
-3. **Follower** (`팔로워`): put the primary's address in `상대 서버 주소` and the code in `연결 코드`, then save. The
+2. **Primary** (`기준 서버`): choose Devices → Copy connection link. The link works once within two minutes.
+3. **Follower** (`팔로워`): paste the link into **Connection link** (`연결 링크`) and save. If you instead use
+   `POST .../methods/code`, enter its code in the same field and its address in **Primary server address** (`기준 서버 주소`). The
    follower redeems the code at `POST /pairing/redeem` and stores the **device token** it gets back — revocable on the
    primary (`DELETE /devices/tokens/:id`), never the primary's admin token. The code is cleared once used.
    A code the primary turns down (wrong, expired or already used) is tried
@@ -413,8 +413,7 @@ Both sides install this same extension; only the role differs. The follower hold
 4. The first pull follows the redeemed code at once; `POST /server-extensions/server-sync/methods/sync` forces one
    any time and returns what changed.
 
-The form follows the role: a **primary** shows only the role; a **follower** also shows the address, the link field
-and what to pull. The app's link (Devices tab → [연결 링크 복사], app 0.8.7+; or Add phone → [링크 복사])
+The connection fields appear only for a **follower**. The app's link (Devices tab → [연결 링크 복사], app 0.8.7+; or Add phone → [링크 복사])
 (`pipaya://connect?u=…&c=…` or `pipaya-canary://connect?u=…&c=…`) carries the address. Leave the address field
 empty or match it to the link, including the port. A mismatch stops redemption, not an existing sync.
 The **Peer sessions** line reports the relay separately from settings sync. Listening alone does not mean a follower

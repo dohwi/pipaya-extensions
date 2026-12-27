@@ -300,7 +300,8 @@ describe("this extension's own settings", () => {
 });
 
 describe("the page (pi.ui, app 0.8.8+)", () => {
-	const bootWithUi = (settings: Record<string, unknown>) => {
+	const bootWithUi = (settings: Record<string, unknown>, api?: unknown) => {
+		const dataDir = mkdtempSync(join(dir, "ui-"));
 		const methods = new Map<string, (p?: unknown) => unknown>();
 		const panels: unknown[] = [];
 		let handler: ((e: { type: string; id: string }) => Promise<void> | void) | undefined;
@@ -312,13 +313,13 @@ describe("the page (pi.ui, app 0.8.8+)", () => {
 				set: (next: Record<string, unknown>) => { for (const k of Object.keys(settings)) delete settings[k]; Object.assign(settings, next); onChange?.(); return settings; },
 				onChange: (fn: () => void) => { onChange = fn; return () => {}; },
 			},
-			dataDir: mkdtempSync(join(dir, "ui-")),
+			dataDir, api, home: dataDir,
 			ui: { setPanel: (node: unknown) => void panels.push(node), onEvent: (fn: typeof handler) => { handler = fn; } },
 			log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => void methods.set(n, f), emit: () => {},
 			on: (ev: string, fn: () => void) => { if (ev === "extension_unload") hooks.push(fn); },
 		});
 		const last = () => JSON.stringify(panels.at(-1));
-		return { methods, panels, last, click: (id: string) => handler!({ type: "action", id }), unload: () => hooks.forEach((f) => f()) };
+		return { methods, panels, last, change: () => onChange!(), dataDir, click: (id: string) => handler!({ type: "action", id }), unload: () => hooks.forEach((f) => f()) };
 	};
 
 	test("the status goes to the page, not into the settings, and an old status field is dropped", () => {
@@ -344,8 +345,112 @@ describe("the page (pi.ui, app 0.8.8+)", () => {
 		expect(flat).toContain("연결 실패");
 		expect(flat).toContain("\"type\":\"alert\"");
 		expect(flat).toContain("\"id\":\"sync\"");
+		expect(flat).toContain("재시도");
+		expect(flat).toContain("retry in");
+		expect(flat.indexOf('"id":"error"')).toBeLessThan(flat.indexOf('"id":"actions"'));
 		expect(flat).not.toContain("동기화 중");
 		failing.unload();
+	});
+
+	test("connect serializes its first pull with restore, sync and disconnect", async () => {
+		seed({});
+		const real = globalThis.fetch;
+		const reply = Promise.withResolvers<Response>();
+		const started = Promise.withResolvers<void>();
+		globalThis.fetch = (async input => {
+			if (!String(input).endsWith("/methods/snapshot")) return Response.json({});
+			started.resolve();
+			return reply.promise;
+		}) as typeof fetch;
+		const h = bootWithUi({ role: "primary" });
+		try {
+			const task = Promise.resolve(h.methods.get("connect")!({ url: "https://primary.invalid", token: "t" }));
+			await started.promise;
+			for (const method of ["restore", "sync"]) await expect(Promise.resolve(h.methods.get(method)!())).rejects.toThrow("busy");
+			await expect(Promise.resolve(h.click("disconnect"))).rejects.toThrow("busy");
+			reply.resolve(Response.json({ result: { keys: [], settings: {} } }));
+			await task;
+			await h.click("disconnect");
+			expect(h.last()).toContain("연결 안 됨");
+		} finally { h.unload(); globalThis.fetch = real; }
+	});
+
+	for (const method of ["sync", "connect"]) test(`a code saved during ${method} is processed once after the pull`, async () => {
+		seed({});
+		const real = globalThis.fetch;
+		const response = Promise.withResolvers<Response>();
+		const started = Promise.withResolvers<void>();
+		let redemptions = 0;
+		globalThis.fetch = (async input => {
+			if (String(input).endsWith("/pairing/redeem")) { redemptions++; return new Response(null, { status: 403 }); }
+			if (!String(input).endsWith("/methods/snapshot")) return Response.json({});
+			started.resolve();
+			return response.promise;
+		}) as typeof fetch;
+		const settings = { role: "follower", remoteUrl: "https://primary.invalid", remoteToken: "t", shareCode: "" };
+		const h = bootWithUi(settings);
+		try {
+			const task = Promise.resolve(h.methods.get(method)!({ url: settings.remoteUrl, token: "t" }));
+			await started.promise;
+			settings.shareCode = "123456";
+			h.change(); h.change();
+			expect(redemptions).toBe(0);
+			response.resolve(Response.json({ result: { keys: [], settings: {} } }));
+			await task;
+			expect(redemptions).toBe(1);
+		} finally { h.unload(); globalThis.fetch = real; }
+	});
+
+	test("disconnect aborts the snapshot and ignores a late response without restoring sync history", async () => {
+		seed({});
+		const real = globalThis.fetch;
+		const started = Promise.withResolvers<AbortSignal>();
+		const reply = Promise.withResolvers<Response>();
+		globalThis.fetch = (async (input, init) => {
+			if (!String(input).endsWith("/methods/snapshot")) return Response.json({});
+			started.resolve(init!.signal!);
+			return reply.promise; // even a transport ignoring abort cannot apply its response
+		}) as typeof fetch;
+		const h = bootWithUi({ role: "follower", remoteUrl: "https://primary.invalid", remoteToken: "t" });
+		try {
+			const task = Promise.resolve(h.methods.get("sync")!());
+			const signal = await started.promise;
+			await h.click("disconnect");
+			expect(signal.aborted).toBe(true);
+			reply.resolve(Response.json({ result: { keys: ["retention"], settings: { retention: { days: 7 } } } }));
+			await expect(task).rejects.toThrow("cancelled by disconnect");
+			expect(h.methods.get("status")!()).toMatchObject({ url: "", lastSyncAt: null, lastError: null });
+			expect(existsSync(join(h.dataDir, "sync-base.json"))).toBe(false);
+			const db = new Database(file);
+			try { expect(db.query("SELECT key FROM settings WHERE key = 'retention'").get()).toBeNull(); }
+			finally { db.close(); }
+		} finally { h.unload(); globalThis.fetch = real; }
+	});
+
+	test("disconnect cannot tear down a pairing mid-write; it works after the write completes", async () => {
+		seed({});
+		const real = globalThis.fetch;
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		globalThis.fetch = (async () => Response.json({ result: { keys: ["retention"], settings: { retention: { enabled: true, days: 7 } } } })) as typeof fetch;
+		const h = bootWithUi({ role: "follower", remoteUrl: "https://primary.invalid", remoteToken: "t" }, {
+			request: async (method: string, path: string) => {
+				if (method === "PUT" && path === "/retention") { started.resolve(); await finish.promise; }
+				return { status: 200, body: {} };
+			},
+		});
+		try {
+			const task = Promise.resolve(h.methods.get("sync")!());
+			await Promise.race([started.promise, task.then(() => { throw new Error("write never started"); })]);
+			await Bun.sleep(180);
+			expect(h.last()).toContain("Applying changes");
+			await expect(Promise.resolve(h.click("disconnect"))).rejects.toThrow("busy");
+			finish.resolve();
+			await task;
+			expect(existsSync(join(h.dataDir, "sync-base.json"))).toBe(true);
+			await h.click("disconnect");
+			expect(existsSync(join(h.dataDir, "sync-base.json"))).toBe(false);
+		} finally { finish.resolve(); h.unload(); globalThis.fetch = real; }
 	});
 
 	test("disconnect forgets the address and the token", async () => {

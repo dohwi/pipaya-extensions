@@ -30,15 +30,16 @@ function fingerprint(origin, key) {
 const originOf = value => (typeof value?.httpOrigin === 'string' ? value.httpOrigin.trim() : '');
 const hasKey = value => typeof value?.httpToken === 'string' && value.httpToken.trim() !== '';
 
-let problem = '';
+let problem = null;
 let shown = '';
-async function showProblem(text) {
-  problem = text;
+async function showProblem(key, vars) {
+  problem = key ? { key, vars } : null;
+  const text = key ? t(key, vars) : '';
   if (text === shown) return;
-  shown = text;
   try {
     if (text) await sdk.status.set('problem', text);
     else await sdk.status.remove('problem');
+    shown = text;
   } catch { /* a status line is a courtesy; the accounts are what matters */ }
 }
 
@@ -46,10 +47,16 @@ async function showProblem(text) {
 let accounts = [];
 /** Which server (origin + key fingerprint) `accounts` came from: a failed read keeps them only for that same server. */
 let accountsFrom = null;
+// Normalized accounts have a stable field order. Skip repeated Worker messages and host redraws,
+// but only remember a delivery after the host accepts it (including clears).
+let delivered;
 async function publish(next, from) {
+  const payload = JSON.stringify(next);
+  if (delivered === payload) return;
+  await limits.set(next);
+  delivered = payload;
   accounts = next;
   accountsFrom = next.length ? from : null;
-  if (typeof limits?.set === 'function') await limits.set(accounts);
 }
 /** Another server or key than the shown accounts came from: drop them before anything else can fail. */
 async function forgetOther(from) {
@@ -58,27 +65,38 @@ async function forgetOther(from) {
 
 let pending = null;
 let timer;
+/** When `timer` fires; 0 when nothing is scheduled. A scheduled timer is never pushed back. */
+let timerAt = 0;
 let lastAttempt = 0;
 let failures = 0;
+/** A run finished while a read was in flight: read once more soon after that read. */
 let followUp = false;
+/** Earliest time the next read may start: the failure backoff, which run-finished events cannot shorten. */
+let notBefore = 0;
 
 function schedule(delay) {
+  // Keep an earlier timer (a waiting poll, a failure backoff) where it is: restarting the clock on every event would
+  // push a real poll back for as long as runs keep finishing, so a burst coalesces into the first timer instead.
+  const at = Math.max(Date.now() + delay, notBefore);
+  if (timerAt !== 0 && timerAt <= at) return;
   clearTimeout(timer);
-  timer = setTimeout(() => { void refresh(); }, delay);
+  timer = setTimeout(() => { timerAt = 0; void refresh(); }, at - Date.now());
+  timerAt = at;
 }
 
 function refresh() {
   if (pending) return pending;
-  // Run-finished events and timers cannot create a request burst.
-  if (Date.now() - lastAttempt < 2000) {
-    schedule(2000);
+  // Run-finished events and timers cannot create a request burst, nor skip a failure backoff.
+  const wait = Math.max(notBefore - Date.now(), lastAttempt + 2000 - Date.now());
+  if (wait > 0) {
+    schedule(wait);
     return Promise.resolve();
   }
   lastAttempt = Date.now();
   pending = (async () => {
     let delay = 60000;
     try {
-      if (typeof limits?.set !== 'function') throw Object.assign(new Error(t('needApp')), { authBlocked: true });
+      if (typeof limits?.set !== 'function') throw Object.assign(new Error(), { problem: 'needApp', authBlocked: true });
       // Re-read the (local, free) settings so a corrected key or interval applies without a reload.
       settings = await sdk.settings.get();
       setLanguage(settings?.language, appLanguage);
@@ -86,26 +104,32 @@ function refresh() {
       if (!origin || !hasKey(settings)) {
         // nothing (or half) configured: no accounts, and no nagging beyond what the form asks for
         await publish([], null);
-        await showProblem(origin ? t('needKey') : '');
+        await showProblem(origin ? 'needKey' : '');
         delay = 15000;
         return;
       }
-      const from = fingerprint(origin, settings.httpToken.trim());
+      if (/\s/.test(settings.httpToken) || settings.httpToken.length > 2000) {
+        await publish([], '');
+        throw Object.assign(new Error(), { problem: 'badKey', authBlocked: true });
+      }
+      const from = fingerprint(origin, settings.httpToken);
       await forgetOther(from);
-      if (from === rejected) throw Object.assign(new Error(t('badKey')), { authBlocked: true });
-      const response = await sdk.http.requestJson({ path: QUOTA_PATH });
+      if (from === rejected) throw Object.assign(new Error(), { problem: 'badKey', authBlocked: true });
+      let response;
+      try { response = await sdk.http.requestJson({ path: QUOTA_PATH }); }
+      catch { throw Object.assign(new Error(), { problem: 'cannotConnect' }); }
       if (response.status === 401 || response.status === 403) {
         rejected = from;
-        throw Object.assign(new Error(t('badKey')), { authBlocked: true });
+        throw Object.assign(new Error(), { problem: 'badKey', authBlocked: true });
       }
-      if (response.status < 200 || response.status >= 300) throw new Error(t('serverError', { status: response.status }));
+      if (response.status < 200 || response.status >= 300) throw Object.assign(new Error(), { problem: 'serverError', vars: { status: response.status } });
       const snapshot = response.body;
       delay = pollDelay(snapshot, settings);
       let next;
       try { next = accountsFromSnapshot(snapshot); }
       catch (error) {
         if (error?.code === 'waiting') { delay = 2000; return; } // first collection still running: keep what is shown
-        throw Object.assign(new Error(t(error?.code === 'checkConfig' ? 'checkConfig' : 'cannotRead')), { code: error?.code });
+        throw Object.assign(new Error(), { problem: error?.code === 'checkConfig' ? 'checkConfig' : 'cannotRead' });
       }
       // A later poll can serve an older observation. Keep only the newer measurement,
       // not old membership or routing flags. forgetOther already scoped accounts to this source.
@@ -124,11 +148,14 @@ function refresh() {
     } catch (error) {
       failures += 1;
       // Keep the last accounts: never turn a failed or unconfigured read into 0%.
-      await showProblem(String(error?.message || t('cannotRead')).slice(0, 120));
+      await showProblem(error?.problem || 'cannotRead', error?.vars);
       // Auth problems cost nothing locally, so re-check the settings every 15 s; never hit the server.
       delay = error?.authBlocked ? 15000 : Math.min(300000, 10000 * 2 ** Math.min(failures - 1, 5));
+      // A run that finished meanwhile may ask for a quick follow-up, but never before this backoff ends.
+      notBefore = Date.now() + delay;
     } finally {
       pending = null;
+      // A run finished while this read was in flight: read again soon, yet never past a failure backoff.
       schedule(followUp ? Math.min(delay, 2500) : delay);
       followUp = false;
     }
@@ -140,8 +167,8 @@ await sdk.events.on(event => {
   if (event.type === 'language_changed') {
     void readAppLanguage().then(() => {
       setLanguage(settings?.language, appLanguage);
-      // the status line says the same thing in the new language on the next read; redo it now if there is one
-      if (problem) { shown = ''; return refresh(); }
+      // Relocalize without a request, even during backoff.
+      if (problem) return showProblem(problem.key, problem.vars);
     }).catch(() => {});
     return;
   }

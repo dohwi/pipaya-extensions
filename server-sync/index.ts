@@ -423,7 +423,9 @@ export function peerSummary(peer: Status["peer"]): Text {
 		case "consent-required": return line("이 서버에서 세션 연결을 다시 승인하세요", "Renew peer consent on this server");
 		case "waiting-for-sync": return line("기준 서버와 동기화 대기 중", "Waiting for a sync with the primary");
 		case "relay-unavailable": return line("응답 없음 · 자동 재연결 중", "Relay unavailable; retrying automatically");
-		case "denied": case "empty-allowlist": case "invalid-policy": return line("기준 서버의 허용 목록을 확인하세요", "Check the primary's allowlist");
+		case "denied": return line("기준 서버의 허용 목록에서 이 기기 ID를 확인하세요", "Check this device ID in the primary's allowlist");
+		case "empty-allowlist": return line("허용할 팔로워에 별칭=기기ID를 입력하세요", "Enter alias=deviceID in Allowed followers");
+		case "invalid-policy": return line("별칭과 허용 목록을 확인하세요. 자동 연결 시 목록은 비워 두세요", "Check aliases and allowed followers. Leave the list empty for automatic discovery");
 		case "grant-write-failed": return line("권한 저장 실패", "Could not save consent");
 		case "device-check-failed": return line("기기 확인 실패", "Device check failed");
 		case "bridge-conflict": return line("다른 확장이 연결을 사용 중입니다", "Peer bridge registration failed");
@@ -1202,27 +1204,33 @@ export function parseSyncRules(text: string): ParsedSyncRules {
 
 const ruleMatches = (rule: SyncRule, path: string): boolean => {
 	if (rule.matchAll) return true;
-	const segs = path.split("/");
-	if (!rule.anchored) return segs.some((seg) => globMatch(rule.pattern, seg));
-	let prefix = "";
-	for (let i = 0; i < segs.length; i++) {
-		prefix = i === 0 ? segs[0]! : `${prefix}/${segs[i]!}`;
-		if (globMatch(rule.pattern, prefix)) return true;
+	const pat = rule.pattern;
+	if (!rule.anchored) {
+		const segments = path.split("/");
+		return /[*?]/.test(pat) ? segments.some((seg) => globMatch(pat, seg)) : segments.includes(pat);
 	}
-	return false;
+	// Most rules are literal paths or namespace globs. Reject unrelated paths before allocating glob DP tables.
+	const star = pat.indexOf("*");
+	const question = pat.indexOf("?");
+	const wildcard = question < 0 ? star : star < 0 ? question : Math.min(star, question);
+	if (wildcard < 0) return path.startsWith(pat) && (path.length === pat.length || path[pat.length] === "/");
+	if (wildcard && !path.startsWith(pat.slice(0, wildcard))) return false;
+	// A final star consumes through the next segment boundary; descendants also match.
+	if (question < 0 && (star === pat.length - 1 || (star === pat.length - 2 && pat.endsWith("**")))) return true;
+	// A rule also matches descendants of a matched directory.
+	for (let end = path.indexOf("/", wildcard); end !== -1; end = path.indexOf("/", end + 1)) {
+		if (globMatch(pat, path.slice(0, end))) return true;
+	}
+	return globMatch(pat, path);
 };
 
 /** Evaluate `.gitignore`-style rules against a canonical sync path (last match wins). */
 export function matchSyncPath(rules: readonly SyncRule[], path: string): { ignored: boolean; matchedBy: SyncRule | null } {
-	let ignored = false;
-	let matchedBy: SyncRule | null = null;
-	for (const rule of rules) {
-		if (ruleMatches(rule, path)) {
-			ignored = !rule.negate;
-			matchedBy = rule;
-		}
+	for (let i = rules.length - 1; i >= 0; i--) {
+		const rule = rules[i]!;
+		if (ruleMatches(rule, path)) return { ignored: !rule.negate, matchedBy: rule };
 	}
-	return { ignored, matchedBy };
+	return { ignored: false, matchedBy: null };
 }
 
 /** Only the winning rule can authorize a credential, never a parent or cross-namespace glob. */
@@ -2419,7 +2427,19 @@ export default (pi: any) => {
 
 	/** A manual pull from the page is running: its button shows that. */
 	let pulling = false;
-	let activePulls = 0;
+	// Disconnect can cancel the read phase. Once writes start, finish the transaction
+	// (including its backup and baseline) before allowing the pairing to be removed.
+	let reading: AbortController | undefined;
+	let applying = false;
+	let progressTimer: ReturnType<typeof setTimeout> | undefined;
+	// Most polls finish before a user can see progress. Avoid rebuilding the entire
+	// panel twice per short poll, while still reporting a slow read or write.
+	const showProgress = () => {
+		if (!hasPanel || progressTimer) return;
+		progressTimer = setTimeout(() => { progressTimer = undefined; showStatus(); }, 150);
+	};
+	let connecting = false;
+	const disconnectLocked = () => applying || connecting || fetching || (busy && !reading);
 
 	let selectedBackupId = "";
 	let confirmRestoreId: string | null = null;
@@ -2820,7 +2840,9 @@ export default (pi: any) => {
 	/** The extension's page (`pi.ui`): the state, the numbers that matter and what can be done now. */
 	const panel = () => {
 		const problem = pairingProblem(settings());
-		const peerLine = { type: "text", id: "peer-status", size: "small", tone: "neutral", text: peerSummary(peerStatus()) };
+		const peer = peerStatus();
+		const tone = ["off", "paused", "listening", "polling", "polled", "waiting-for-sync"].includes(peer.state) ? "neutral" : "warning";
+		const peerLine = { type: "text", id: "peer-status", size: "small", tone, text: peerSummary(peer) };
 		const backups = listBackups();
 		const restoreCard = restoreCardNodes(backups);
 		const rulesCard = rulesCardNodes();
@@ -2892,7 +2914,9 @@ export default (pi: any) => {
 		const next = timer && nextPullAt > Date.now() ? until(nextPullAt) : null;
 		// The same list as the primary's page: this machine, then the server it follows with the connection's state.
 		const facts = { ko: [] as string[], en: [] as string[] };
-		if (token && !isPaused() && !lastError) {
+		if (token && !isPaused() && lastError && next && !busy) {
+			facts.ko.push(`${next.ko} 재시도`); facts.en.push(`retry ${next.en}`);
+		} else if (token && !isPaused() && !lastError) {
 			if (pulling || busy) { facts.ko.push("동기화 중…"); facts.en.push("syncing…"); }
 			else if (next) { facts.ko.push(`다음 ${next.ko}`); facts.en.push(`next ${next.en}`); }
 		}
@@ -2916,7 +2940,8 @@ export default (pi: any) => {
 			{ type: "list", id: "this-device", items: machines.slice(0, 1) },
 			...(machines.length > 1 ? [{ type: "list", id: "machines", items: machines.slice(1) }] : []),
 			peerLine,
-			...(problem ? [{ type: "alert", id: "link-error", tone: "danger", text: problem }] : []),
+			...(problem ? [{ type: "alert", id: "link-error", tone: "danger", text: problem }]
+				: lastError ? [{ type: "alert", id: "error", tone: "danger", title: errorTitle(lastError), text: lastError }] : []),
 		];
 		if (!token) {
 			children.push({ type: "text", id: "how", size: "small", tone: "neutral", text: { ko: "기준 서버의 기기 탭 → [연결 링크 복사]로 받은 링크를 아래 ‘연결 링크’에 붙여넣고 저장하세요.", en: "Paste the link from the primary's Devices tab → [Copy connection link] into ‘Connection link’ below, then save." } });
@@ -2934,14 +2959,15 @@ export default (pi: any) => {
 				isPaused()
 					? { type: "button", id: "resume-sync", variant: "primary", disabled: pulling || busy, label: { ko: "동기화 다시 시작", en: "Resume sync" } }
 					: { type: "button", id: "sync", variant: "primary", disabled: pulling || busy, label: pulling ? { ko: "동기화 중…", en: "Syncing…" } : { ko: "지금 동기화", en: "Sync now" } },
-				{ type: "button", id: "disconnect", variant: "secondary", disabled: pulling, label: { ko: "연결 해제", en: "Disconnect" } },
+				{ type: "button", id: "disconnect", variant: "secondary", disabled: disconnectLocked(), label: applying
+					? { ko: "변경 반영 중…", en: "Applying changes…" }
+					: { ko: "연결 해제", en: "Disconnect" } },
 			] });
 		}
 		children.push(...devicesCard());
 		children.push(...rulesListNodes(rules, editingRules || confirming, ruleActions));
 		children.push(...rulesCard);
 		children.push(...restoreCard);
-		if (lastError) children.push({ type: "alert", id: "error", tone: "danger", title: errorTitle(lastError), text: lastError });
 		if (token && needsInput.length && extEnabled) {
 			// The alert carries the sentence; the list under it names each extension and what it lacks (an alert's text
 			// is one paragraph, so a list inside it would run together).
@@ -3768,7 +3794,7 @@ export default (pi: any) => {
 	const agentsHome = () => (typeof pi.home === "string" && pi.home ? pi.home : homedir());
 	// Recheck paths on both sides, including the owning server/extension and machine-local MCPs.
 	const assetPolicy = (rules: readonly SyncRule[]) => {
-		const servers = mcpMap(withDb(conn => readSettings(conn, ["mcp_servers"])).mcp_servers);
+		let servers: ReturnType<typeof mcpMap> | undefined;
 		return (id: string) => {
 			if (isIgnoredPath(rules, id)) return false;
 			if (storedItem(id)) return true;
@@ -3776,6 +3802,7 @@ export default (pi: any) => {
 			if (owner && isIgnoredPath(rules, owner)) return false;
 			if (owner?.startsWith("mcp/")) {
 				const name = owner.slice(4);
+				servers ??= mcpMap(withDb(conn => readSettings(conn, ["mcp_servers"])).mcp_servers);
 				if (!Object.hasOwn(servers, name) || mcpStays(rules, name, servers[name])) return false;
 			}
 			return !!assetFile(agentsHome(), id);
@@ -4151,13 +4178,23 @@ export default (pi: any) => {
 		const problem = pairingProblem({ role: "follower", remoteUrl: url, shareCode: given });
 		if (!typed && problem) throw new Error(problem.en);
 		const code = pairingLink(given)?.code ?? given;
-		const token = typed || (code ? await redeemPeerCode(url, code) : "");
-		if (!token) throw new Error("a peer address and its code are required");
-		if (!resetPermissions()) throw new Error("Could not reset peer permissions");
-		writePeer({ url, token, peerEpoch: randomBytes(16).toString("hex"), code: code && !typed ? codeDigest(code) : "" });
-		pi.settings.set({ ...withoutToken(settings()), ...peerOff, role: "follower", remoteUrl: url, shareCode: "" });
-		const applied = await pull();
-		return { applied, ...status() };
+		if (busy || reading || applying || connecting || fetching) throw new Error("sync is busy");
+		connecting = busy = true;
+		showStatus();
+		try {
+			const token = typed || (code ? await redeemPeerCode(url, code) : "");
+			if (!token) throw new Error("a peer address and its code are required");
+			if (!resetPermissions()) throw new Error("Could not reset peer permissions");
+			writePeer({ url, token, peerEpoch: randomBytes(16).toString("hex"), code: code && !typed ? codeDigest(code) : "" });
+			pi.settings.set({ ...withoutToken(settings()), ...peerOff, role: "follower", remoteUrl: url, shareCode: "" });
+			const applied = await pull();
+			return { applied, ...status() };
+		} finally {
+			connecting = busy = false;
+			resumePairing();
+			arm();
+			showStatus();
+		}
 	});
 
 	/**
@@ -4165,7 +4202,7 @@ export default (pi: any) => {
 	 * The primary decides which keys are mirrored: its list is what both sides use, so a row missing on the peer
 	 * really means "deleted there" and not "this side happens to mirror one more key".
 	 */
-	const syncNow = async (): Promise<string[]> => {
+	const syncNow = async (signal: AbortSignal): Promise<string[]> => {
 		const { url, token } = cfg();
 		lastPortable = {};
 		const recover = recoverPeers; // a pull started before a denial or a policy change cannot re-arm the bridge
@@ -4215,6 +4252,7 @@ export default (pi: any) => {
 		if (mayIncludeNamespace(rules, "providers")) parts.push("providers");
 		if (wantSecrets() && mayIncludeNamespace(rules, "secrets/providers")) parts.push("apiKeys");
 		if (wantLocalExtensions() && mayIncludeNamespace(rules, "agent-extensions")) parts.push("agentExtensions");
+		signal.throwIfAborted();
 		const res = await fetch(`${url}/server-extensions/server-sync/methods/snapshot`, {
 			method: "POST", redirect: "error",
 			headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -4232,11 +4270,12 @@ export default (pi: any) => {
 				// who is pulling, for the primary's page: never the token or anything secret
 				from: { id: selfId(), name: followerLabel(), url: publicUrl(), interval: cfg().interval },
 			}),
-			signal: AbortSignal.timeout(10_000),
+			signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
 		});
 		if (res.status === 401 || res.status === 403) throw new Error(`the peer refused the token (${res.status})`);
 		if (!res.ok) throw new Error(`the peer answered ${res.status}`);
 		const body = (await res.json()) as { result?: { keys?: unknown; settings?: unknown; ignoredMcp?: unknown; extensions?: unknown; environment?: unknown; push?: unknown; peerReady?: unknown } };
+		signal.throwIfAborted();
 		const peer = body.result?.settings;
 		if (!peer || typeof peer !== "object" || Array.isArray(peer)) throw new Error("the peer returned no settings");
 		const allAllowed = allowedKeys(mirrorKeys(body.result?.keys, keys()), rules);
@@ -4353,6 +4392,10 @@ export default (pi: any) => {
 			agentsMd: parts.includes("agentsMd") && "agentsMd" in env,
 			providers: parts.includes("providers") && plain(env.providers),
 		});
+		signal.throwIfAborted();
+		reading = undefined;
+		applying = true;
+		showProgress();
 		// A value this server's route refuses (a model it does not have) is not taken and not settled: it is tried again
 		// on the next sync, and this server keeps its own until then.
 		// with this server's own per-project parts put back (see `portableRow`), read again now: a project switch flipped
@@ -4496,7 +4539,7 @@ export default (pi: any) => {
 			for (const id of Object.keys(base.items.asset ?? {})) if (!ids.has(id)) delete base.items.asset![id];
 			const r = await plan("asset", theirs, [...ids]);
 			const updates = Object.fromEntries(r.pull.map(id => [id, theirs[id] ?? null]));
-			const applied = await applyAssets(updates, rules, before.assets);
+			const applied = r.pull.length ? await applyAssets(updates, rules, before.assets) : [];
 			changed.push(...applied);
 			await settle("asset", applied.map(k => k.slice(6)), r.p);
 			up.push({ kind: "asset", ids: r.push, mine: r.mine });
@@ -4523,7 +4566,7 @@ export default (pi: any) => {
 			for (const [id, v] of Object.entries(theirs)) if (isIgnoredPath(rules, `providers/${id}/icons`)) theirs[id] = providerTransfer(id, v, rules);
 			for (const id of Object.keys(base.items.provider ?? {})) if (isIgnoredPath(rules, `providers/${id}`)) delete base.items.provider![id];
 			const r = await plan("provider", theirs);
-			changed.push(...(await applyProviders(pick(theirs, r.pull))));
+			if (r.pull.length) changed.push(...(await applyProviders(pick(theirs, r.pull))));
 			await settle("provider", r.pull, r.p);
 			up.push({ kind: "provider", ids: r.push, mine: r.mine });
 		}
@@ -5632,7 +5675,7 @@ export default (pi: any) => {
 			note: action === "migrate_mcp" ? "Only remove an unintentional search-only allowlist. Other portable MCPs (including future and peer-only entries) may sync both ways; UI and security gates still apply. Effects are local eligibility, not peer state." : "Local only. Migrate other servers separately; old peers can recreate legacy files." };
 		if (apply === undefined) return { ...plan, dryRun: true };
 		if (!previewId || apply !== previewId) throw new Error("Missing, conflicting or stale migration preview; preview again");
-		if (busy || pulling || activePulls) throw new Error("Sync busy; retry later");
+		if (busy || pulling || reading || applying || connecting || fetching) throw new Error("Sync busy; retry later");
 		const backup = join(data, `migration-${Date.now()}-${randomBytes(8).toString("hex")}`);
 		const create = (file: string, text: string) => writeFileSync(file, file.endsWith(".png") ? Buffer.from(text, "base64") : text, { flag: "wx", mode: 0o600 });
 		mkdirSync(backup, { mode: 0o700 });
@@ -6040,9 +6083,12 @@ export default (pi: any) => {
 
 	/** One pull, with the status and the client event updated either way. Shared by the timer and the method. */
 	const pull = async (): Promise<string[]> => {
-		activePulls++;
+		if (reading || applying) throw new Error("sync is busy");
+		const controller = new AbortController();
+		reading = controller;
+		showProgress();
 		try {
-			const changed = await syncNow();
+			const changed = await syncNow(controller.signal);
 			failures = 0;
 			lastError = null;
 			lastSyncAt = Date.now();
@@ -6054,19 +6100,26 @@ export default (pi: any) => {
 			}
 			return changed;
 		} catch (e) {
+			if (controller.signal.aborted) throw controller.signal.reason;
 			failures++;
 			recordOperation("sync", "failed");
 			lastError = e instanceof Error ? e.message : String(e);
 			log(`sync failed: ${lastError}`);
 			throw e;
 		} finally {
-			activePulls--;
-			showStatus();
-			void refreshInspection();
+			if (progressTimer) clearTimeout(progressTimer);
+			progressTimer = undefined;
+			reading = undefined;
+			applying = false;
+			resumePairing();
+			// The caller refreshes the panel after releasing busy/connecting. The periodic
+			// inspection still picks up local edits even when the peer has no changes.
+			if (lastError || lastApplied.length) void refreshInspection();
 		}
 	};
 
 	const manualSync = async () => {
+		if (connecting || fetching) throw new Error("sync is busy");
 		if (role() !== "follower") throw new Error("this server is the primary; set the role to follower to pull");
 		if (busy) throw new Error("sync is busy");
 		busy = true;
@@ -6095,7 +6148,7 @@ export default (pi: any) => {
 		if (role() !== "follower" || !url || !token || isPaused()) return;
 		const tick = () => {
 			timer = undefined;
-			if (busy) return schedule();
+			if (busy || reading || applying || connecting || fetching) return schedule();
 			busy = true;
 			pull()
 				.catch(() => { /* already logged and recorded in the status */ })
@@ -6129,13 +6182,20 @@ export default (pi: any) => {
 	 * it. The code is cleared once used, so it never lingers in the settings file.
 	 */
 	let fetching = false;
+	let pairingDeferred = false;
+	const resumePairing = () => {
+		if (!pairingDeferred || gone || connecting) return;
+		pairingDeferred = false;
+		void fillPeerToken();
+	};
 	/**
 	 * The code the peer last turned down, and when it may be tried again. Every settings write (the status line included)
 	 * calls back here, so without this one dead code was sent again and again until the peer throttled this server.
 	 */
 	let rejected: { key: string; until: number } | null = null;
 	const fillPeerToken = async () => {
-		if (fetching || role() !== "follower") return;
+		if (gone || fetching || role() !== "follower") return;
+		if (connecting || reading || applying) { pairingDeferred = true; return; }
 		const s = settings();
 		const raw = String(s.shareCode ?? "").trim();
 		// The app's "연결 링크 복사" / "링크 복사" link carries the address and the code together: either is enough to paste.
@@ -6301,14 +6361,16 @@ export default (pi: any) => {
 			}
 			if (e.type !== "action") return;
 			if (e.id === "sync") {
-				if (pulling || busy || role() !== "follower") return;
+				if (pulling || busy || connecting || fetching || role() !== "follower") return;
 				pulling = busy = true;
 				showStatus();
 				// The timer keeps running (and keeps its back-off): a manual pull does not reset it.
 				try { await pull(); } catch { /* shown on the page */ } finally { pulling = busy = false; arm(); showStatus(); }
 			} else if (e.id === "disconnect") {
+				if (disconnectLocked()) throw new Error("Sync busy; retry later");
 				// Forget the token and the address; the primary can revoke the token in its Devices tab.
 				if (!resetPermissions()) throw new Error("Could not reset peer permissions");
+				reading?.abort(new Error("Sync cancelled by disconnect"));
 				writePeer(null);
 				writeBase(null);
 				lastSyncAt = null;
@@ -6465,12 +6527,18 @@ export default (pi: any) => {
 		let lifetime = new AbortController();
 		let registration = 0;
 		let state: PeerState = "off";
+		// Publish transitions immediately, not on every idle heartbeat or only at the 30 s page refresh.
+		const reportState = (next: PeerState) => {
+			if (state === next) return;
+			state = next;
+			showStatus();
+		};
 		const checkPair = () => {
 			try { return authorizedPair(); }
 			catch (err) {
 				stopPeers?.();
 				const pair = readPeer();
-				state = pair?.token.startsWith("hdt_") && pair.url === peerUrl() ? "consent-required" : "pairing-required";
+				reportState(pair?.token.startsWith("hdt_") && pair.url === peerUrl() ? "consent-required" : "pairing-required");
 				throw err;
 			}
 		};
@@ -6478,7 +6546,7 @@ export default (pi: any) => {
 		// pairing and an explicit eligibility hint may start a new bridge. Never retry a call.
 		const suspend = (reason: "denied" | "auth-required", pair: Peer) => {
 			stopPeers?.();
-			state = reason;
+			reportState(reason);
 			const grant = pair.peerGrant;
 			recoverPeers = (url, token) => {
 				if (gone || release || role() !== "follower" || isPaused() || settings().peerEnabled !== true ||
@@ -6500,11 +6568,11 @@ export default (pi: any) => {
 				try {
 					const res = await own("GET", "/devices/tokens");
 					if (res.ok && Array.isArray(res.body?.tokens) && res.body.tokens.every((t: unknown) => plain(t) && typeof t.id === "string")) {
-						if (current === registration) state = "listening";
+						if (current === registration) reportState("listening");
 						return res.body.tokens.map((t: { id: string }) => t.id);
 					}
 				} catch { /* never return local API errors to the caller */ }
-				if (current === registration) state = "device-check-failed";
+				if (current === registration) reportState("device-check-failed");
 				throw new Error("Cannot verify peer devices");
 			},
 			remote: async params => {
@@ -6597,7 +6665,7 @@ export default (pi: any) => {
 				// Establish presence promptly. Only subsequent, idle receives may wait.
 				const wait = !firstPoll;
 				let dispatched = false;
-				const live = () => { firstPoll = false; state = "polled"; cadence.connected(); };
+				const live = () => { firstPoll = false; reportState("polled"); cadence.connected(); };
 				void peers.poll(() => {
 					// Reopen the receive lane before executing the job, not after its reply.
 					if (current !== registration) return;
@@ -6608,14 +6676,14 @@ export default (pi: any) => {
 					if (current !== registration || dispatched) return;
 					if (result === "waiting-for-sync") {
 						firstPoll = true;
-						state = result;
+						reportState(result);
 						cadence.waiting(lastSyncAt, advancePull);
 					} else live();
 					// Old primaries ignore wait. Keep their old cadence instead of spinning.
 					schedulePoll(result === "waited" || result === "ready" ? 0 : 1500);
 				}, () => {
 					if (current !== registration || dispatched) return;
-					state = "relay-unavailable";
+					reportState("relay-unavailable");
 					firstPoll = true;
 					schedulePoll(cadence.failed());
 				});
@@ -6632,7 +6700,11 @@ export default (pi: any) => {
 	}
 	const peerPolicy = () => {
 		const s = settings();
-		return JSON.stringify([endpointBlocked(), role(), s.paused, s.remoteUrl, s.peerEnabled, s.peerPrimary, s.peerAuto, s.peerAllowlist, s.peerRead, s.peerCreate, s.peerManage]);
+		// SettingsForm materializes absent defaults on save. Re-registering for those
+		// no-op changes would drop live discovery leases, parked polls and pending jobs.
+		return JSON.stringify([endpointBlocked(), role(), isPaused(), s.remoteUrl ?? "", s.peerEnabled === true,
+			s.peerPrimary || "primary", s.peerAuto === true, s.peerAllowlist ?? "",
+			s.peerRead === true, s.peerCreate === true, s.peerManage === true]);
 	};
 	let lastPolicy = peerPolicy();
 	let optedIn = settings().peerEnabled === true;
@@ -6661,7 +6733,9 @@ export default (pi: any) => {
 	});
 	pi.on("extension_unload", () => {
 		gone = true;
+		reading?.abort(new Error("Sync cancelled by unload"));
 		if (timer) clearTimeout(timer);
+		if (progressTimer) clearTimeout(progressTimer);
 		timer = undefined;
 	});
 };
@@ -6690,7 +6764,7 @@ function pairingProblem(s: Record<string, unknown>): Text | undefined {
 	const link = pairingLink(raw);
 	const configured = pairingAddress(s.remoteUrl);
 	if (link && configured && configured !== link.url) return {
-		ko: "저장된 주소와 링크의 서버가 다릅니다. 상대 서버 주소를 비우거나 해당 서버의 링크를 복사하세요.",
+		ko: "저장된 주소와 링크의 서버가 다릅니다. 기준 서버 주소를 비우거나 해당 서버의 링크를 복사하세요.",
 		en: "Connection link address mismatch. Clear the server address or copy a link from that server.",
 	};
 	if (!link && /[:/?#]/.test(raw)) return {
