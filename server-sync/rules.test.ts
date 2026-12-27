@@ -738,6 +738,26 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 		expect(clientStates).toEqual({ "local-only": true, "quota-monitor": true, "shared-client": true });
 	});
 
+	test("a follower restart cannot erase the primary's hand-made project icon", async () => {
+		const { p, f } = resetBoth();
+		const icons = { "manual:primary": { image: "img:0123456789abcdef" } };
+		setRow(P.db, "sidebar_icons", icons);
+		await f.sync();
+		// A server without this project discards the unrecognized ID on startup.
+		setRow(F.db, "sidebar_icons", {});
+		await f.sync();
+		expect(row(P.db, "sidebar_icons")).toEqual(icons);
+		const local = { "manual:local": { text: "L" } };
+		setRow(F.db, "sidebar_icons", local);
+		for (const side of [P, F]) writeFileSync(join(side.extData, "syncignore"), "!settings/sidebar_icons\n");
+		const snapshot = await p.call("snapshot", { offer: ["sidebar_icons"] });
+		expect(snapshot.keys).not.toContain("sidebar_icons");
+		expect(snapshot.settings).not.toHaveProperty("sidebar_icons");
+		await f.sync();
+		expect(row(P.db, "sidebar_icons")).toEqual(icons);
+		expect(row(F.db, "sidebar_icons")).toEqual(local);
+	});
+
 	test("security boundaries (secrets, local code, NEVER_SYNCED, server-sync) cannot be bypassed by ! rules", async () => {
 		const { f } = resetBoth();
 		setRow(P.db, "device_id", "primary-device-id");

@@ -89,6 +89,7 @@ Only one extension can own the peer bridge at a time. A conflict leaves normal s
 newer app adds. Nothing has to be listed: to keep a row on one server, exclude it with `settings/<key>` in `syncignore`.
 
 **Never synced, whatever the rules say** (`NEVER_SYNCED`): this server's own state and machine-bound rows —
+`sidebar_icons` (project IDs, paths and uploaded pictures belong to the local sidebar),
 `device_id`, `default_approval`, `retention_state`, `session_retention_state`, `voice_input_test` (each server tests its
 own path to the speech service), `acp_profiles` (CLI accounts: local config folders, login state, proxy passwords),
 `acp_tty_migrated`, `acp_session_mode`. Rows keyed per session, profile or provider (`acp_catalog:<id>`,
