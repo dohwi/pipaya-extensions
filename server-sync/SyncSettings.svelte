@@ -31,7 +31,8 @@
 
 	const tabs = $derived(groups.map(group => ({
 		id: group.id,
-		label: group.title + (group.keys.some(key => dirty.includes(key)) ? (ko ? ' · 변경됨' : ' · Edited') : ''),
+		label: group.title,
+		edited: group.keys.some(key => dirty.includes(key)),
 		domId: `${uid}-tab-${group.id}`,
 		controls: `${uid}-panel-${group.id}`,
 	})));
@@ -91,13 +92,15 @@
 
 {#snippet recipientPicker(field)}
 	<div role="group" aria-labelledby={uid + field.key} class="sync-rows">
-		<div class="sync-line">
-			<span id={uid + field.key}>{field.label}</span>
-			{#if stored.role === 'primary'}
-				<Button size="sm" disabled={locked || devices === undefined} onclick={() => reload++}>{ko ? '목록 새로고침' : 'Refresh list'}</Button>
-			{/if}
+		<div class="sync-field">
+			<div class="sync-line">
+				<span id={uid + field.key}>{field.label}</span>
+				{#if stored.role === 'primary'}
+					<Button size="sm" disabled={locked || devices === undefined} onclick={() => reload++}>{ko ? '목록 새로고침' : 'Refresh list'}</Button>
+				{/if}
+			</div>
+			<p>{ko ? '음성 키와 공유 파일을 받을 기기만 선택하세요. 이름이 같으면 ID를 확인하세요.' : 'Choose recipients of voice keys and shared files. Check IDs when names match.'}</p>
 		</div>
-		<p>{ko ? '음성 키와 공유 파일을 받을 기기만 선택하세요. 이름이 같으면 ID를 확인하세요.' : 'Choose recipients of voice keys and shared files. Check IDs when names match.'}</p>
 		{#if stored.role !== 'primary'}
 			<p>{ko ? '기준 서버로 저장한 뒤 기기를 선택하세요.' : 'Save the primary role before choosing devices.'}</p>
 		{:else if selected === null}
@@ -109,10 +112,13 @@
 			{#if !devices}<p class="sync-error" role="status">{ko ? '목록을 불러오지 못했습니다. 관리자 연결을 확인하세요.' : 'Cannot load devices. Check your admin connection.'}</p>{/if}
 			{#each recipients as [id, name] (id)}
 				{@const on = selected.includes(id)}
-				<div class="sync-line">
-					<div><bdi>{name}</bdi><p dir="ltr">{id}</p></div>
-					<Switch label={`${name} · ${id}`} checked={on} disabled={locked || (!on && selected.length >= 64)}
-						onchange={checked => edit(field.key, (checked ? [...selected, id] : selected.filter(item => item !== id)).join(','))} />
+				<div class="sync-field">
+					<div class="sync-line">
+						<bdi>{name}</bdi>
+						<Switch label={`${name} · ${id}`} checked={on} disabled={locked || (!on && selected.length >= 64)}
+							onchange={checked => edit(field.key, (checked ? [...selected, id] : selected.filter(item => item !== id)).join(','))} />
+					</div>
+					<p dir="ltr">{id}</p>
 				</div>
 			{:else}
 				{#if devices}<p>{ko ? '연결된 기기가 없습니다.' : 'No paired devices.'}</p>{/if}
@@ -127,17 +133,20 @@
 		{@const value = values[field.key]}
 		{#if field.key === 'portableDevices'}
 			{@render recipientPicker(field)}
-		{:else if field.type === 'boolean'}
-			<div class="sync-line">
-				<div>{field.label}{#if field.key !== 'paused'}<p id={id}>{field.description}</p>{/if}</div>
-				<Switch label={field.label} describedby={field.key === 'paused' ? undefined : id} checked={value === true} disabled={locked} onchange={on => edit(field.key, on)} />
-			</div>
 		{:else}
 			<div class="sync-field">
-				<label for={id}>{field.label}</label>
-				{#if field.type === 'select'}
-					<Select {id} {value} options={field.options} disabled={locked} describedby={id + '-hint'} onchange={next => edit(field.key, next)} />
+				{#if field.type === 'boolean'}
+					<div class="sync-line">
+						<span>{field.label}</span>
+						<Switch label={field.label} describedby={id + '-hint'} checked={value === true} disabled={locked} onchange={on => edit(field.key, on)} />
+					</div>
+				{:else if field.type === 'select'}
+					<div class="sync-line">
+						<label for={id}>{field.label}</label>
+						<Select {id} {value} size="sm" width="min(60%, 200px)" options={field.options} disabled={locked} describedby={id + '-hint'} onchange={next => edit(field.key, next)} />
+					</div>
 				{:else}
+					<label for={id}>{field.label}</label>
 					<input {id} {value} type={field.key === 'shareCode' ? 'password' : 'text'} placeholder={field.placeholder ?? ''} disabled={locked}
 						autocomplete="off" spellcheck="false" aria-describedby={id + '-hint'} oninput={event => edit(field.key, event.currentTarget.value)} />
 				{/if}
@@ -152,8 +161,16 @@
 {:else}
 	<form class="sync-rows" onsubmit={submit}>
 		{@render controls(visible.filter(f => f.key === 'paused'))}
-		<Segmented tabs variant="underline" full={false} label={ko ? '설정 항목' : 'Settings section'} options={tabs}
-			value={active} onchange={next => active = next} />
+		<Segmented tabs variant="underline" label={ko ? '설정 항목' : 'Settings section'} options={tabs}
+			value={active} onchange={next => active = next}>
+			{#snippet option(tab)}
+				{tab.label}
+				{#if tab.edited}
+					<span class="sync-mark" aria-hidden="true"></span>
+					<span class="sr-only">{ko ? '변경됨' : 'Edited'}</span>
+				{/if}
+			{/snippet}
+		</Segmented>
 		{#each groups as group (group.id)}
 			<div role="tabpanel" id={`${uid}-panel-${group.id}`} aria-labelledby={`${uid}-tab-${group.id}`} hidden={active !== group.id}>
 				{#if active === group.id}
@@ -170,9 +187,6 @@
 									<div class="sync-rows">{@render controls(items.filter(f => f.key === 'remoteUrl' || f.key === 'followerName'))}</div>
 								</Accordion>
 							{/if}
-							<div class="sync-editor">
-								<Button size="sm" variant="ghost" disabled={locked || !!dirty.length} onclick={() => manual = true}>{ko ? '기본 편집기' : 'Standard editor'}</Button>
-							</div>
 						{:else}
 							{@render controls(items)}
 						{/if}
@@ -188,18 +202,33 @@
 				<Button size="sm" variant="ghost" disabled={locked} onclick={discard}>{ko ? '변경 취소' : 'Discard edits'}</Button>
 				<Button size="sm" variant="primary" type="submit" disabled={locked || stale}>{ko ? '설정 저장' : 'Save settings'}</Button>
 			</div>
+		{:else if active === 'connection'}
+			<div class="sync-editor">
+				<Button size="sm" variant="ghost" disabled={locked} onclick={() => manual = true}>{ko ? '기본 편집기' : 'Standard editor'}</Button>
+			</div>
 		{/if}
 	</form>
 {/if}
 
 <style>
-	.sync-rows, .sync-field { display: flex; flex-direction: column; gap: 12px; min-width: 0; font-size: var(--fs-xs); font-weight: 550; line-height: 20px; overflow-wrap: anywhere; }
-	.sync-editor { align-self: flex-start; color: var(--text-dim); }
-	.sync-actions { position: sticky; bottom: 0; padding-block: 8px; border-top: 1px solid var(--border); background: var(--bg-elev); z-index: 1; }
+	.sync-rows, .sync-field { display: flex; flex-direction: column; gap: 12px; min-width: 0; font-size: var(--fs-sm); font-weight: 550; line-height: 20px; overflow-wrap: anywhere; }
+	form.sync-rows { margin: 0; }
+	/* Keep the accordion text and expanded controls on the same line as the other fields. */
+	.sync-rows :global(.acc.line > .head), .sync-rows :global(.acc.line > .body > .inner) { padding-inline: 0; }
+	.sync-rows :global([role="tablist"] > [role="tab"]) { flex-basis: 0; min-width: max-content; padding-inline: 8px; }
+	.sync-mark { position: absolute; inset-inline-end: 1px; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+	.sync-editor, .sync-actions { border-top: 1px solid var(--border); padding-top: 12px; }
+	.sync-actions { flex-wrap: wrap; }
+	/* Align ghost text with the field labels, allowing for the button's 1px border. */
+	.sync-editor :global(button), .sync-actions :global(button:first-child) { margin-inline-start: -8px; padding-inline: calc(8px - 1px); color: var(--text-dim); }
+	@media (max-width: 640px) {
+		.sync-actions :global(button), .sync-editor :global(button) { min-height: var(--control-h); }
+	}
 	.sync-summary { margin-inline-start: auto; font-weight: 400; color: var(--text-dim); }
 	.sync-field { gap: 4px; }
-	.sync-line { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-	p { margin: 0; font-weight: 400; color: var(--text-dim); line-height: 1.5; }
+	.sync-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+	.sync-line :global(.sel) { flex: none; }
+	p { margin: 0; font-size: var(--fs-xs); font-weight: 400; color: var(--text-dim); line-height: 18px; }
 	.sync-error { color: var(--danger); }
 	input { box-sizing: border-box; width: 100%; height: var(--control-h); padding-inline: 12px; background: var(--bg-code); color: var(--text); border: 1px solid var(--border-strong); border-radius: var(--radius-control); font-size: var(--fs-lg); }
 </style>
