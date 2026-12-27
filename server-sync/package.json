@@ -1,14 +1,14 @@
 {
   "name": "pipaya-extension-server-sync",
-  "version": "0.24.2-canary.8",
+  "version": "0.24.2-canary.9",
   "description": "Keeps two pipaya servers in step, both ways, with .gitignore-style file-based sync rules (`syncignore`). The primary wins a conflict. Secrets and local code only when explicitly allowed.",
   "license": "MIT",
   "author": "dohwi",
   "pipaya": {
     "title": "Server Sync",
     "descriptions": {
-      "en": "Makes this server match a primary pipaya server. Connect with the link from the primary's Devices tab, then choose what to include or exclude in detail using .gitignore-style rules (syncignore) from the page, file, or agent. API keys, tokens, and unreviewed local extension code only travel when their security switches are turned on.",
-      "ko": "이 서버를 기준 서버와 똑같이 맞춥니다. 기준 서버의 기기 탭에서 받은 연결 링크로 연결한 뒤, 상태 패널·파일·에이전트에서 .gitignore 방식의 동기화 규칙(syncignore)으로 동기화할 항목과 제외할 항목을 세밀하게 정할 수 있습니다. API 키·토큰과 직접 만든 확장 코드는 아래 보안 스위치를 켤 때만 넘어옵니다."
+      "en": "Sync settings and files across servers. Choose what to share with syncignore.",
+      "ko": "서버 간 설정과 파일을 동기화합니다. 공유할 항목은 syncignore에서 선택하세요."
     },
     "settings": [
       {

@@ -52,6 +52,13 @@ const boot = (settings: Record<string, unknown>): Harness => {
 	return { methods, events, unload: () => { for (const fn of hooks.get("extension_unload") ?? []) fn(); } };
 };
 
+/** Every node of a panel, a tabs node's items included: the page's sections sit in one `tabs` node. */
+const panelNodes = (node: any): any[] => [
+	node,
+	...(node.children ?? []).flatMap(panelNodes),
+	...(node.type === "tabs" ? node.items.flatMap((t: any) => t.children.flatMap(panelNodes)) : []),
+];
+
 afterAll(() => {
 	while (unloads.length) unloads.pop()!();
 	restoreEnv();
@@ -493,7 +500,7 @@ describe("the page (pi.ui, app 0.8.8+)", () => {
 });
 
 describe("the primary's page says whether secrets can leave", () => {
-	test("a warning only while sharing is on", () => {
+	test("a warning only while sharing is on, above the tabs so it shows on every one", () => {
 		const page = (extra: Record<string, unknown>) => {
 			const panels: string[] = [];
 			factory({
@@ -508,6 +515,12 @@ describe("the primary's page says whether secrets can leave", () => {
 		expect(page({})).not.toContain("secrets-on");
 		expect(page({ shareSecrets: true })).toContain("secrets-on");
 		expect(page({ shareSecrets: true })).toContain("모델 API 키");
+		// the warning is a child of the page itself, not of a tab: it stays visible whichever tab is open
+		const kids = JSON.parse(page({ shareSecrets: true })).children as any[];
+		expect(kids.find((n) => n.id === "secrets-on").type).toBe("alert");
+		const tabs = kids.find((n) => n.type === "tabs" && n.id === "sync-sections");
+		expect(tabs).toBeDefined();
+		expect(tabs.items.some((t: any) => JSON.stringify(t).includes('"secrets-on"'))).toBe(false);
 	});
 });
 
@@ -523,12 +536,15 @@ describe("the primary's page lists its followers", () => {
 			log: () => {}, registerMethod: (n: string, f: (p?: unknown) => unknown) => void methods.set(n, f), emit: () => {},
 			on: (ev: string, fn: () => void) => { if (ev === "extension_unload") hooks.push(fn); },
 		});
-		// This machine ("이 기기") has its own box above the followers' list.
-		const list = () => {
-			const kids = JSON.parse(panels.at(-1)!).children as any[];
-			return { ...kids.find((c) => c.id === "followers"), self: kids.find((c) => c.id === "this-device").items[0] };
+		const panel = () => JSON.parse(panels.at(-1)!);
+		// Older hosts omit the device controls but retain the overview and rules.
+		const overview = () => {
+			const tabs = panel().children.find((n: any) => n.type === "tabs" && n.id === "sync-sections");
+			return tabs.items.find((t: any) => t.id === "overview").children as any[];
 		};
-		return { methods, list, panels: () => JSON.parse(panels.at(-1)!).children as any[], unload: () => hooks.forEach((f) => f()) };
+		// This machine ("이 기기") has its own box above the followers' list, both in the overview.
+		const list = () => ({ ...overview().find((c) => c.id === "followers"), self: overview().find((c) => c.id === "this-device").items[0] });
+		return { methods, list, panel, all: () => panelNodes(panel()), unload: () => hooks.forEach((f) => f()) };
 	};
 	const id = (n: number) => String(n).repeat(32);
 
@@ -548,17 +564,17 @@ describe("the primary's page lists its followers", () => {
 		expect(items[0].description.en).toBe("100.64.0.8:8787 · last synced just now");
 		expect(items[0].badge).toBeUndefined();
 		p.unload();
-		// a follower silent for over three intervals gets a badge and a warning box naming it
+		// A follower silent for over three intervals has a warning badge and the last sync time.
 		const file = join(data, "followers.json");
 		const stored = JSON.parse(require("node:fs").readFileSync(file, "utf8"));
 		const rows = Array.isArray(stored) ? stored : stored.followers;
 		for (const f of rows) if (f.name === "노트북") f.lastAt = Date.now() - 3_600_000;
 		writeFileSync(file, JSON.stringify(stored));
-		// the row itself says it: badge and words; tinted only on an app that draws a toned row
+		// Tint only on an app that draws a toned row.
 		const quiet = primaryPage(data);
 		const row = quiet.list().items.find((i: any) => i.title === "노트북");
 		expect(row.badge.ko).toBe("연락 없음");
-		expect(row.description.ko).toContain("닿지 않음");
+		expect(row.description.ko).toMatch(/^100\.64\.0\.9:8787 · 동기화 .+\u00a0전$/);
 		expect(row.tone).toBeUndefined();
 		quiet.unload();
 		const toned = primaryPage(data, ["list.tone"]);
@@ -569,6 +585,21 @@ describe("the primary's page lists its followers", () => {
 		const again = primaryPage(data);
 		expect(again.list().items.length).toBe(2);
 		again.unload();
+	});
+
+	test("the sections sit in one tabs node: the overview first, no peer line while peer sessions are off, no duplicate heading", () => {
+		const p = primaryPage(mkdtempSync(join(dir, "layout-")));
+		const page = p.panel();
+		const tabs = page.children.find((n: any) => n.type === "tabs" && n.id === "sync-sections");
+		expect(tabs).toBeDefined();
+		expect(tabs.items.map((t: any) => t.id)).toEqual(["overview", "scope"]);
+		// The legacy fixture has no device API. Do not show a dead tab.
+		expect(tabs.items[0].children.map((n: any) => n.id).filter(Boolean)).toEqual(["this-device", "followers"]);
+		// peer sessions are off (`peerEnabled` is unset): the page says nothing about them
+		expect(p.all().some((n: any) => n.id === "peer-status")).toBe(false);
+		// The list itself identifies the followers.
+		expect(p.all().filter((n: any) => n.id === "followers-label").length).toBe(0);
+		p.unload();
 	});
 
 	test("a pull without a usable 'from' (an older follower, junk) lists nothing; a follower's page has no list", async () => {

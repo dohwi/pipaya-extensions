@@ -537,10 +537,12 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		return { state, report, end: () => { state.stop = true; return loop; } };
 	};
 	const press = (s: Server, event: unknown) => api(s, "POST", "/server-extensions/server-sync/panel/event", { event });
+	/** The page's nodes, and those of each tab in its sections' tabs node: device boxes live in the "devices" tab. */
+	const deviceRows = (panel: any): any[] => panel.children.find((n: any) => n.id === "sync-sections").items.find((t: any) => t.id === "devices").children;
 	const boxOf = async (s: Server, label: string) => {
 		for (let i = 0; i < 100; i++) {
 			const ext = (await api(s, "GET", "/server-extensions")).json.extensions.find((e: any) => e.name === "server-sync");
-			const hit = ext.panel.children.find((n: any) => n.type === "checkbox" && JSON.stringify(n.label).includes(label));
+			const hit = deviceRows(ext.panel).find((n: any) => n.type === "checkbox" && JSON.stringify(n.label).includes(label));
 			if (hit) return hit;
 			await Bun.sleep(50);
 		}
