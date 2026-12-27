@@ -20,7 +20,7 @@
 |---|---|---|
 | [cliproxy-quota](cliproxy-quota) | client | Puts a CLIProxyAPI server's accounts (`cliproxyapi-plugin-quota-monitor`) into pipaya's own limit strip (stable v0.11.2+) |
 | [quota-monitor](quota-monitor) | client | **Legacy**. Use `cliproxy-quota` and the built-in limit strip from v0.11.2; older apps can keep this extension |
-| [server-sync](server-sync) | server | Keeps two pipaya servers in step (settings, extensions, skills, models) |
+| [server-sync](server-sync) | server | Keeps two pipaya servers in step (settings, extensions, skills, global model instructions, models) |
 
 ## Install
 

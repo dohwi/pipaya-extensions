@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import factory, { defaultRulesText, matchSyncPath, mayIncludeNamespace, mergeDevice, parseSyncRules, validDeviceFields } from "./index.ts";
@@ -113,9 +113,11 @@ describe("gitignore-style sync rules engine", () => {
 		for (const id of ["settings/guard", "settings/default_workdir", "secrets/mcp/docs", "agent-extensions/custom.ts", "extensions/demo/code", "extensions/demo/client"]) {
 			expect(matchSyncPath(defFollower, id).ignored).toBe(true);
 		}
-		for (const id of ["icons/mcp/docs.png", "subagents/demo/icon.png", "templates/review.md", "client/favModels"]) {
+		for (const id of ["icons/mcp/docs.png", "subagents/demo/icon.png", "templates/review.md", "models/review.md", "client/favModels"]) {
 			expect(matchSyncPath(defFollower, id).ignored).toBe(false);
 		}
+		const legacy = parseSyncRules(defaultRulesText("follower", { syncAgent: false }));
+		expect(matchSyncPath(legacy.rules, "models/review.md").ignored).toBe(true);
 		const partialExt = parseSyncRules("*\n!extensions/quota-monitor/settings\n!secrets/providers/cliproxy").rules;
 		expect(mayIncludeNamespace(partialExt, "extensions", "settings")).toBe(true);
 		expect(mayIncludeNamespace(partialExt, "extensions", "install")).toBe(false);
@@ -1016,6 +1018,108 @@ describe("file-based syncignore end-to-end sync, agent tool & UI", () => {
 		expect((await f.call("repair", { apply: true })).error).toBe("backup-failed");
 		expect(row(F.db, "retention")).toBeUndefined();
 		expect(f.events).toHaveLength(0);
+	});
+	const model = (side: typeof P, name: string) => join(side.home, ".agents/models", name);
+	test("global model instructions sync by filename, not by project or model selection", async () => {
+		const { f, p } = resetBoth();
+		const text = "---\r\nmodels: [alpha]\r\n---\r\n한국어\r\n";
+		write(model(P, "alpha.md"), text);
+		write(model(P, "private.md"), "stay");
+		write(model(P, "nested/child.md"), "nested");
+		write(model(P, "other.txt"), "other");
+		write(join(P.home, "work/.agents/models/project.md"), "project");
+		write(join(P.extData, "syncignore"), "models/**\n!models/alpha.md");
+		const request = { parts: ["assets"], offerAssets: ["models/absent.md"] };
+		const old = (await p.call("snapshot", request)).environment;
+		expect(old.assets["models/alpha.md"]).toBeUndefined();
+		expect(old.missingAssets).toEqual([]);
+		const snap = (await p.call("snapshot", { ...request, modelInstructions: true })).environment;
+		expect(Object.keys(snap.assets).filter(id => id.startsWith("models/"))).toEqual(["models/alpha.md"]);
+		expect(snap.assets["models/alpha.md"]).toBe(text);
+		const report = await p.runTool({ action: "inspect" });
+		expect(report.items).toContainEqual(expect.objectContaining({ path: "models/private.md", synced: false }));
+		expect(report.items).toContainEqual(expect.objectContaining({ path: "models/alpha.md", synced: true }));
+		await f.sync();
+		expect(readFileSync(model(F, "alpha.md"), "utf8")).toBe(text);
+		expect(existsSync(model(F, "private.md"))).toBe(false);
+		write(model(F, "alpha.md"), "edited");
+		await f.sync();
+		expect(readFileSync(model(P, "alpha.md"), "utf8")).toBe("edited");
+		write(join(F.extData, "syncignore.ui"), "models/alpha.md");
+		write(model(P, "alpha.md"), "changed");
+		await f.sync();
+		expect(readFileSync(model(F, "alpha.md"), "utf8")).toBe("edited");
+		write(join(F.extData, "syncignore.ui"), "# allow");
+		const compare = await f.operation({ action: "compare", paths: ["models/alpha.md"] });
+		expect(compare.items[0]).toMatchObject({ reason: "conflict", repairable: false });
+		await f.sync();
+		expect(readFileSync(model(F, "alpha.md"), "utf8")).toBe("changed");
+		rmSync(model(P, "alpha.md"));
+		await f.sync();
+		expect(existsSync(model(F, "alpha.md"))).toBe(false);
+	});
+	test("model instructions: repair and restore cover both created and replaced files", async () => {
+		const { f } = resetBoth();
+		write(model(P, "tracked.md"), "original");
+		await f.sync();
+		write(model(P, "tracked.md"), "new");
+		write(model(P, "added.md"), "added");
+		const paths = ["models/tracked.md", "models/added.md"];
+		const repair = await f.call("repair", { apply: true, paths });
+		expect(repair.applied.sort()).toEqual(paths.map(path => `asset:${path}`).sort());
+		expect(readFileSync(model(F, "tracked.md"), "utf8")).toBe("new");
+		expect(readFileSync(model(F, "added.md"), "utf8")).toBe("added");
+		await f.call("restore", { id: repair.backupId });
+		expect(readFileSync(model(F, "tracked.md"), "utf8")).toBe("original");
+		expect(existsSync(model(F, "added.md"))).toBe(false);
+	});
+	test("model instructions: legacy peers and unsafe replacements never signal a deletion", async () => {
+		const { f, p } = resetBoth();
+		const id = "models/demo.md";
+		const legacy = await p.call("push", { assets: { [id]: "unsupported" }, expectedAssets: { [id]: "" } });
+		expect(legacy.applied).toEqual([]);
+		write(model(P, "demo.md"), "original");
+		await f.sync();
+		const snapshot = primaryMethods.get("snapshot")!;
+		primaryMethods.set("snapshot", async (params: any) => {
+			const snap: any = await snapshot({ ...params, modelInstructions: false });
+			snap.environment.missingAssets.push(id);
+			return snap;
+		});
+		await f.sync();
+		expect(readFileSync(model(F, "demo.md"), "utf8")).toBe("original");
+		primaryMethods.set("snapshot", snapshot);
+		await f.sync();
+		write(model(P, "demo.md"), "invalid\0text");
+		await f.sync();
+		expect(readFileSync(model(F, "demo.md"), "utf8")).toBe("original");
+		expect(readFileSync(model(P, "demo.md"), "utf8")).toBe("invalid\0text");
+	});
+	test("model instructions reject unsafe offers, non-files and linked project roots", async () => {
+		const { f, p } = resetBoth();
+		const project = join(P.home, "project/.agents/models");
+		write(join(project, "project.md"), "project");
+		write(model(P, "bad.md"), "a\0b");
+		write(model(P, "big.md"), "x".repeat(512 * 1024 + 1));
+		mkdirSync(model(P, "dir.md"));
+		linkSync(join(project, "project.md"), model(P, "hard.md"));
+		if (process.platform !== "win32") symlinkSync(join(project, "project.md"), model(P, "link.md"));
+		const invalid = ["sub/a.md", "../x.md", "..\\x.md", "CON.md", "nul.extra.md", "x:ads.md", ".hidden.md", "x.txt", "bad.md", "big.md", "dir.md", "hard.md"];
+		if (process.platform !== "win32") invalid.push("link.md");
+		const offerAssets = invalid.map(name => `models/${name}`);
+		const snap = (await p.call("snapshot", { parts: ["assets"], modelInstructions: true, offerAssets })).environment;
+		expect(snap.missingAssets).toEqual([]);
+		expect(Object.keys(snap.assets).some(id => id.startsWith("models/"))).toBe(false);
+		const assets = Object.fromEntries(offerAssets.map(id => [id, "unexpected"]));
+		const expectedAssets = Object.fromEntries(offerAssets.map(id => [id, ""]));
+		expect((await p.call("push", { assets, expectedAssets, modelInstructions: true })).applied).toEqual([]);
+		mkdirSync(join(F.home, ".agents"), { recursive: true });
+		symlinkSync(project, model(F, ""), process.platform === "win32" ? "junction" : "dir");
+		write(model(P, "clean.md"), "safe");
+		await f.sync();
+		expect(existsSync(join(project, "clean.md"))).toBe(false);
+		expect(existsSync(model(P, "project.md"))).toBe(false);
+		expect(readFileSync(join(project, "project.md"), "utf8")).toBe("project");
 	});
 	test("assets reject stale writes, symlinks, invalid images and unknown targets", async () => {
 		const { p } = resetBoth();
