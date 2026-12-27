@@ -170,9 +170,9 @@ describe("connecting by address alone", () => {
 			expect(status()).toEqual({ state: "bridge-conflict", registered: false });
 			expect(poll).toThrow("inactive");
 			expect(methods.has("sync")).toBe(true);
-			conflict = false;
-			settings.peerEnabled = false; change();
-			settings.peerEnabled = true; change();
+			conflict = false; // no settings toggle required after a temporary registration conflict
+			for (let i = 0; i < 350 && registrations < 2; i++) await Bun.sleep(10);
+			expect(status()).toMatchObject({ state: "listening", registered: true });
 			expect(await pull(params, null, caller)).toHaveProperty("peerReady", true);
 			expect(await pull(params, null, { ...caller, device: "two" })).not.toHaveProperty("peerReady");
 			expect(await poll()).toEqual({});
@@ -368,6 +368,62 @@ describe("connecting by address alone", () => {
 			}
 		}
 	});
+
+	for (const scenario of ["recover", "ack-lost", "exhausted", "denied", "pause"] as const) test(`receipt interruption: ${scenario} never replays the work`, async () => {
+		const data = ownData();
+		let polls = 0, deliveries = 0, registrations = 0;
+		const replies: unknown[] = [];
+		const job = { id: "a".repeat(32), request: { action: "send", server: "hub", sender: "dev", name: "build", message: "once" } };
+		const remote = Bun.serve({ port: 0, async fetch(req) {
+			if (req.url.endsWith("/snapshot")) return Response.json({ result: { keys: [], settings: {} } });
+			const packet = await req.json() as { op: string };
+			if (packet.op === "reply") {
+				replies.push(packet);
+				if (scenario === "denied") return new Response(null, { status: 401 });
+				if (scenario === "ack-lost") {
+					// The primary committed the first receipt but the response was truncated.
+					return replies.length === 1 ? new Response("{") : new Response(null, { status: 400 });
+				}
+				if (replies.length === 1 || scenario === "exhausted") return new Response(null, { status: 503 });
+			} else if (packet.op === "poll") {
+				polls++;
+				if (scenario === "recover" && polls === 1) return new Response(null, { status: 503 });
+				if (polls <= (scenario === "recover" ? 3 : 2)) return Response.json({ result: job }); // repeated receipt during retry
+			}
+			return Response.json({ result: {} });
+		} });
+		const url = `http://127.0.0.1:${remote.port}`;
+		const token = "hdt_fixture";
+		const peerGrant = createHash("sha256").update(JSON.stringify([url, token])).digest("hex");
+		writeFileSync(join(data, "peer.json"), JSON.stringify({ url, token, peerGrant }));
+		const settings = { role: "follower", remoteUrl: url, peerEnabled: true, paused: false };
+		let change!: () => void;
+		const unload: (() => void)[] = [];
+		let status!: () => { peer: { state: string } };
+		try {
+			factory({
+				dataDir: data, home: data, log: () => {}, emit: () => {},
+				settings: { get: () => settings, set: (next: object) => Object.assign(settings, next), onChange: (fn: () => void) => { change = fn; } },
+				registerMethod: (name: string, fn: typeof status) => { if (name === "status") status = fn; },
+				registerPeerNetwork: () => { registrations++; return () => {}; },
+				localPeer: async () => { deliveries++; return "done"; },
+				on: (event: string, fn: () => void) => { if (event === "extension_unload") unload.push(fn); },
+			});
+			if (scenario === "recover") {
+				for (let i = 0; i < 100 && status().peer.state !== "relay-unavailable"; i++) await Bun.sleep(10);
+				expect(status().peer.state).toBe("relay-unavailable");
+			}
+			const expected = scenario === "exhausted" ? 3 : scenario === "denied" || scenario === "pause" ? 1 : 2;
+			for (let i = 0; i < 400 && replies.length < expected; i++) await Bun.sleep(10);
+			if (scenario === "pause") { await Bun.sleep(40); settings.paused = true; change(); }
+			if (scenario === "pause" || scenario === "denied") await Bun.sleep(350);
+			if (scenario === "ack-lost") await Bun.sleep(1100); // 400 must not trigger a third attempt
+			expect(status().peer.state).toBe(scenario === "pause" ? "paused" : scenario === "denied" ? "auth-required" : "polled");
+			if (scenario === "recover") expect(polls).toBeGreaterThanOrEqual(3);
+			expect([deliveries, registrations]).toEqual([1, 1]);
+			expect(replies).toEqual(Array(expected).fill({ op: "reply", id: job.id, result: "done" }));
+		} finally { for (const stop of unload) stop(); remote.stop(true); }
+	}, 7000);
 
 	test("network consent is tied to the exact pairing; client extensions cannot reconnect", async () => {
 		const data = ownData();
