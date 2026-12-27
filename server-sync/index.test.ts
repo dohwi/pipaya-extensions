@@ -322,6 +322,34 @@ describe("the page (pi.ui, app 0.8.8+)", () => {
 		return { methods, panels, last, change: () => onChange!(), dataDir, click: (id: string) => handler!({ type: "action", id }), unload: () => hooks.forEach((f) => f()) };
 	};
 
+	test("recipient choices require a primary admin, project only names and IDs, and fail closed", async () => {
+		const id = "0123456789abcdef";
+		const admin = { role: "admin", device: null };
+		const settings = { role: "primary" };
+		let reads = 0;
+		let rows: unknown[] = [{ id, name: "Desktop", other: "not public" }];
+		const h = bootWithUi(settings, { request: async (method: string, path: string) => {
+			if (method !== "GET" || path !== "/devices/tokens") return { status: 404 };
+			reads++;
+			return { status: 200, body: { tokens: rows } };
+		} });
+		const list = h.methods.get("recipientDevices") as (...args: unknown[]) => Promise<unknown>;
+		try {
+			for (const caller of [undefined, { ...admin, extension: "other" }, { role: "device", device: id }]) {
+				await expect(list({}, null, caller)).rejects.toThrow("administrator");
+			}
+			expect(reads).toBe(0);
+			expect(await list({}, null, admin)).toEqual({ devices: [{ id, name: "Desktop" }] });
+			expect(h.last()).not.toContain(id);
+			rows.push(rows[0]);
+			await expect(list({}, null, admin)).rejects.toThrow("unavailable");
+			rows = [{ id: "bad", name: "bad" }];
+			await expect(list({}, null, admin)).rejects.toThrow("unavailable");
+			settings.role = "follower";
+			await expect(list({}, null, admin)).rejects.toThrow("administrator");
+		} finally { h.unload(); }
+	});
+
 	test("the status goes to the page, not into the settings, and an old status field is dropped", () => {
 		const settings: Record<string, unknown> = { role: "primary", statusText: "● 기준 서버 — old" };
 		const h = bootWithUi(settings);
