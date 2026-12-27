@@ -11,14 +11,14 @@
   "translations": {
     "ko": {
       "CLIProxyAPI address": "CLIProxyAPI 주소",
-      "Origin only, no path or credentials": "경로·계정 없이 origin만",
       "Management key": "관리 키",
-      "Stored on the pipaya server and shared by its devices; left out of settings exports.": "pipaya 서버에 저장되어 연결된 기기가 함께 씁니다. 설정 내보내기에서는 제외됩니다.",
       "Language": "언어",
       "For this extension's status line. Auto follows the app.": "이 확장의 상태 줄 언어입니다. 자동은 앱 언어를 따릅니다.",
       "Auto (app language)": "자동 (앱 언어)",
       "Refresh interval (seconds)": "갱신 주기(초)",
-      "Empty follows the server's hint (about a minute)": "비우면 서버가 알려 준 간격(약 1분)을 따릅니다"
+      "10–900 seconds. Empty follows the server's hint (about a minute)": "10–900초. 비우면 서버가 알려 준 간격(약 1분)을 따릅니다",
+      "Use an address reachable from each device. Include the scheme and port, but no path or credentials.": "각 기기에서 접속할 주소를 입력하세요. 프로토콜과 포트는 포함하고 경로와 계정은 빼세요.",
+      "Use the CLIProxyAPI management key, not an API key. Shared by devices on this server and excluded from exports.": "API 키가 아닌 CLIProxyAPI 관리 키입니다. 이 서버의 기기가 함께 쓰며 설정 내보내기에서 제외됩니다."
     }
   },
   "permissions": [
@@ -33,15 +33,15 @@
       "key": "httpOrigin",
       "type": "string",
       "label": "CLIProxyAPI address",
-      "description": "Origin only, no path or credentials",
-      "placeholder": "http://localhost:8317",
+      "description": "Use an address reachable from each device. Include the scheme and port, but no path or credentials.",
+      "placeholder": "https://proxy.example.com:8317",
       "format": "origin"
     },
     {
       "key": "httpToken",
       "type": "string",
       "label": "Management key",
-      "description": "Stored on the pipaya server and shared by its devices; left out of settings exports.",
+      "description": "Use the CLIProxyAPI management key, not an API key. Shared by devices on this server and excluded from exports.",
       "secret": true
     },
     {
@@ -69,7 +69,7 @@
       "key": "pollSeconds",
       "type": "number",
       "label": "Refresh interval (seconds)",
-      "description": "Empty follows the server's hint (about a minute)",
+      "description": "10–900 seconds. Empty follows the server's hint (about a minute)",
       "min": 10,
       "max": 900
     }

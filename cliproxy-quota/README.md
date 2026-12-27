@@ -44,6 +44,8 @@ Configuration:
 | `language` | `auto` | Language of the status line. `auto` follows the app. |
 | `pollSeconds` | empty | Refresh interval in seconds (10–900). Empty follows the server hint (about a minute). |
 
+Nearby turn completions share one refresh. They never delay an earlier poll or shorten a failure backoff. Unchanged results are not sent to the app again.
+
 Coming from quota-monitor: settings do not carry over (a new id). Enter the address and key once, then remove quota-monitor.
 
 ## Permissions and security
