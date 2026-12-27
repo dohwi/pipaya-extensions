@@ -3511,6 +3511,26 @@ export default (pi: any) => {
 	const providerRows = async (rules: readonly SyncRule[] = []): Promise<Record<string, Record<string, unknown>>> =>
 		Object.fromEntries(Object.entries(await storedProviders()).filter(([id, v]) => !localProvider(v) && !isIgnoredPath(rules, `providers/${id}`)).map(([id, v]) => [id, providerTransfer(id, v, rules)]));
 
+	// Fetch on explicit expansion only. Never put the administrator's device list on the
+	// shared status panel or expose any other device-token metadata to the component.
+	pi.registerMethod("recipientDevices", async (_params: unknown, _ctx: unknown, caller?: PeerCaller) => {
+		if (caller?.role !== "admin" || caller.extension !== undefined || caller.device !== null || role() !== "primary" || !hasApi)
+			throw new Error("Primary administrator required");
+		const unavailable = "Device list unavailable";
+		try {
+			const res = await own("GET", "/devices/tokens");
+			if (!res.ok || gone || role() !== "primary" || !Array.isArray(res.body?.tokens)) throw new Error(unavailable);
+			const seen = new Set<string>();
+			const devices = res.body.tokens.map((row: unknown) => {
+				if (!plain(row) || typeof row.id !== "string" || !/^[a-f0-9]{16}$/.test(row.id) || seen.has(row.id) || typeof row.name !== "string")
+					throw new Error(unavailable);
+				seen.add(row.id);
+				return { id: row.id, name: row.name.slice(0, 120) };
+			});
+			return { devices };
+		} catch { throw new Error(unavailable); }
+	});
+
 	pi.registerMethod("status", () => status());
 
 	/**

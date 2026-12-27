@@ -25,7 +25,7 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		mkdirSync(join(data, "extensions", "server-sync"), { recursive: true });
 		mkdirSync(join(dir, "home"), { recursive: true });
 		mkdirSync(join(dir, "work"), { recursive: true });
-		for (const f of ["index.ts", "package.json"]) copyFileSync(join(import.meta.dir, f), join(data, "extensions", "server-sync", f));
+		for (const f of ["index.ts", "package.json", "SyncSettings.svelte"]) copyFileSync(join(import.meta.dir, f), join(data, "extensions", "server-sync", f));
 		// Connecting schedules an automatic pull after just 3 s even with a 15 s interval.
 		// Start the regular interval only after the initial pull; the 3 s tick races the manual tests.
 		if (name === "follower") writeFileSync(join(data, "extensions/server-sync/settings.json"), JSON.stringify({ intervalSeconds: 15, paused: true }));
@@ -98,6 +98,19 @@ run("two real servers (needs PIPAYA_APP=<pipaya>/server)", () => {
 		expect(r.json.result.lastError).toBeNull();
 		expect((await api(F, "PUT", "/extensions/server-sync/settings", { settings: { paused: false }, keys: ["paused"] })).status).toBe(200);
 		expect(r.json.result.applied.sort()).toEqual(["compaction", "default_model", "delegate_policy", "disabled_tools", "mcp_servers", "retention", "system_model"]);
+	});
+
+	test("the extension ships its own settings component and admin-only device choices", async () => {
+		const ui = await api(P, "GET", "/server-extensions/server-sync/ui");
+		expect(ui.status).toBe(200);
+		expect(ui.json.replaces["extension.settings"]).toBe("SyncSettings");
+		expect(ui.json.components.SyncSettings).toContain("recipientDevices");
+		const path = "/server-extensions/server-sync/methods/recipientDevices";
+		const response = await api(P, "POST", path, {});
+		expect(response.status).toBe(200);
+		expect(response.json.result.devices.length).toBeGreaterThan(0);
+		for (const row of response.json.result.devices) expect(Object.keys(row).sort()).toEqual(["id", "name"]);
+		expect((await api(F, "POST", path, {})).status).not.toBe(200);
 	});
 
 	test("the follower's own routes now answer what the primary's do", async () => {

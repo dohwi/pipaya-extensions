@@ -1,6 +1,6 @@
 {
   "name": "pipaya-extension-server-sync",
-  "version": "0.24.2-canary.7",
+  "version": "0.24.2-canary.8",
   "description": "Keeps two pipaya servers in step, both ways, with .gitignore-style file-based sync rules (`syncignore`). The primary wins a conflict. Secrets and local code only when explicitly allowed.",
   "license": "MIT",
   "author": "dohwi",
@@ -32,7 +32,7 @@
         "key": "shareCode",
         "type": "string",
         "label": "연결 링크",
-        "description": "기준 서버의 기기 탭에서 복사한 일회용 링크를 2분 안에 저장하세요. 서버를 바꿀 때는 ‘연결 세부 정보’에서 이전 주소를 지우세요.",
+        "description": "기준 서버의 기기 탭에서 복사한 일회용 링크를 2분 안에 저장하세요. 서버를 바꿀 때는 이전 주소를 지우세요.",
         "default": "",
         "when": {
           "key": "role",
@@ -41,7 +41,6 @@
       },
       {
         "key": "remoteUrl",
-        "section": "연결 세부 정보",
         "type": "string",
         "label": "기준 서버 주소",
         "description": "연결 링크를 사용하면 주소가 자동으로 채워집니다. 코드만 입력할 때는 주소도 입력하세요.",
@@ -54,7 +53,6 @@
       },
       {
         "key": "followerName",
-        "section": "연결 세부 정보",
         "type": "string",
         "label": "기준 서버에 보일 이름",
         "description": "기준 서버의 기기 탭에 이 이름으로 표시됩니다. 비우면 이 PC 이름과 주소를 씁니다.",
@@ -74,7 +72,6 @@
       },
       {
         "key": "syncLocalExtensions",
-        "section": "동기화 권한",
         "type": "boolean",
         "label": "직접 만든 확장도 복사",
         "default": false,
@@ -86,7 +83,6 @@
       },
       {
         "key": "syncSecrets",
-        "section": "동기화 권한",
         "type": "boolean",
         "label": "API 키·토큰도 가져오기",
         "default": false,
@@ -98,7 +94,6 @@
       },
       {
         "key": "shareSecrets",
-        "section": "동기화 권한",
         "type": "boolean",
         "label": "비밀값 내보내기 허용",
         "default": false,
@@ -110,7 +105,6 @@
       },
       {
         "key": "allowMcpSecretPatterns",
-        "section": "동기화 권한",
         "type": "boolean",
         "label": "MCP 비밀값 패턴 허용",
         "default": false,
@@ -118,7 +112,6 @@
       },
       {
         "key": "syncPortableFiles",
-        "section": "동기화 권한",
         "type": "boolean",
         "label": "공유 파일 동기화",
         "default": false,
@@ -126,8 +119,6 @@
       },
       {
         "key": "portableDevices",
-        "section": "동기화 권한",
-        "picker": "paired-devices",
         "type": "string",
         "label": "음성 키·파일 수신 허용 기기",
         "default": "",
@@ -135,11 +126,10 @@
           "key": "role",
           "equals": "primary"
         },
-        "description": "선택한 기기에만 음성 키와 공유 파일을 보냅니다. 이름이 같으면 기기 ID를 확인하세요."
+        "description": "선택한 기기에만 음성 키와 공유 파일을 보냅니다. 직접 입력할 때는 16자리 기기 ID를 쉼표로 구분하세요."
       },
       {
         "key": "peerEnabled",
-        "section": "세션 연결 권한",
         "type": "boolean",
         "label": "서버 간 세션 연결",
         "description": "먼저 연결을 저장한 뒤 양쪽 서버에서 켜세요. 다시 페어링하면 꺼집니다. 허용한 서버끼리 세션 목록을 보고 메시지를 보낼 수 있으며, 메시지를 받으면 에이전트가 실행될 수 있습니다.",
@@ -147,7 +137,6 @@
       },
       {
         "key": "peerPrimary",
-        "section": "세션 연결 권한",
         "type": "string",
         "label": "기준 서버 별칭",
         "description": "다른 서버에서 이 서버를 부를 이름입니다. 글자, 숫자, 밑줄, 하이픈만 사용하세요(최대 30자).",
@@ -159,7 +148,6 @@
       },
       {
         "key": "peerAuto",
-        "section": "세션 연결 권한",
         "type": "boolean",
         "label": "동기화 팔로워 자동 연결",
         "description": "모든 페어링 기기를 신뢰할 때만 켜세요. 일반 기기 토큰으로도 동기화와 폴링을 흉내 내 세션을 보고 메시지로 에이전트를 실행할 수 있습니다. 허용할 팔로워 목록은 비워 두세요.",
@@ -171,7 +159,6 @@
       },
       {
         "key": "peerAllowlist",
-        "section": "세션 연결 권한",
         "type": "string",
         "label": "허용할 팔로워",
         "description": "별칭=기기ID 형식으로 쉼표로 구분하세요. 예: desktop=기기ID,맥북=다른기기ID. 토큰은 입력하지 마세요. 자동 연결이 꺼져 있으면 빈 목록은 모두 차단합니다.",
@@ -183,7 +170,6 @@
       },
       {
         "key": "peerRead",
-        "section": "세션 연결 권한",
         "type": "boolean",
         "label": "다른 서버에서 대화 읽기 허용",
         "description": "허용한 서버에서 이 서버의 최근 대화 내용을 읽을 수 있습니다. 대화에 민감한 정보가 포함될 수 있습니다.",
@@ -195,7 +181,6 @@
       },
       {
         "key": "peerCreate",
-        "section": "세션 연결 권한",
         "type": "boolean",
         "label": "다른 서버에서 세션 만들기 허용",
         "description": "허용한 서버에서 이 서버의 기본 설정으로 새 세션을 시작할 수 있습니다. 세션 관리도 허용하면 작업 폴더와 모델 등을 지정할 수 있습니다.",
@@ -207,7 +192,6 @@
       },
       {
         "key": "peerManage",
-        "section": "세션 연결 권한",
         "type": "boolean",
         "label": "다른 서버에서 세션 관리 허용",
         "description": "허용한 서버가 여기 있는 세션을 닫거나 실행을 중단하고 설정을 바꿀 수 있습니다. 삭제는 요청한 세션이 직접 만든 세션만 가능합니다. 기준 서버에서 자동 연결을 켜면 페어링한 모든 기기에 이 권한이 부여됩니다.",
@@ -220,15 +204,12 @@
     ],
     "translations": {
       "en": {
-        "동기화 권한": "Sync permissions",
-        "연결 세부 정보": "Connection details",
         "역할": "Role",
         "기준 서버": "Primary",
         "팔로워": "Follower",
         "기준 서버 주소": "Primary server address",
         "연결 링크를 사용하면 주소가 자동으로 채워집니다. 코드만 입력할 때는 주소도 입력하세요.": "A connection link fills this in automatically. If you only have a code, enter the address too.",
         "연결 링크": "Connection link",
-        "기준 서버의 기기 탭에서 복사한 일회용 링크를 2분 안에 저장하세요. 서버를 바꿀 때는 ‘연결 세부 정보’에서 이전 주소를 지우세요.": "Save the single-use link from Devices on the primary within 2 minutes. When switching servers, clear the old address in Connection details.",
         "기준 서버에 보일 이름": "Name shown on the primary",
         "예: 집 데스크톱": "e.g. Home desktop",
         "기준 서버의 기기 탭에 이 이름으로 표시됩니다. 비우면 이 PC 이름과 주소를 씁니다.": "How the primary's Devices tab lists this server. Empty: this computer's name and address.",
@@ -260,9 +241,15 @@
         "다른 서버에서 세션 관리 허용": "Allow remote session management",
         "허용한 서버가 여기 있는 세션을 닫거나 실행을 중단하고 설정을 바꿀 수 있습니다. 삭제는 요청한 세션이 직접 만든 세션만 가능합니다. 기준 서버에서 자동 연결을 켜면 페어링한 모든 기기에 이 권한이 부여됩니다.": "Allowed servers can close, stop and change sessions here. They can delete only sessions created by the same calling session. Automatic discovery on the primary extends this permission to every paired device.",
         "동기화할 항목은 syncignore에서 선택합니다. 양쪽에서 같은 항목을 바꾸면 기준 서버의 값을 사용합니다.": "Choose what to sync in syncignore. If both sides change the same item, the primary wins.",
-        "선택한 기기에만 음성 키와 공유 파일을 보냅니다. 이름이 같으면 기기 ID를 확인하세요.": "Only selected devices receive voice keys and shared files. Check the ID if names match.",
-        "세션 연결 권한": "Cross-server sessions and permissions"
+        "기준 서버의 기기 탭에서 복사한 일회용 링크를 2분 안에 저장하세요. 서버를 바꿀 때는 이전 주소를 지우세요.": "Save the single-use link from Devices on the primary within 2 minutes. Clear the previous address when switching servers.",
+        "선택한 기기에만 음성 키와 공유 파일을 보냅니다. 직접 입력할 때는 16자리 기기 ID를 쉼표로 구분하세요.": "Only selected devices receive voice keys and shared files. For manual entry, separate 16-character device IDs with commas."
       }
+    },
+    "components": {
+      "SyncSettings": "SyncSettings.svelte"
+    },
+    "replaces": {
+      "extension.settings": "SyncSettings"
     }
   },
   "type": "module",
