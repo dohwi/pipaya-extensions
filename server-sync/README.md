@@ -1,6 +1,6 @@
 # server-sync
 
-An extension that keeps one pipaya server (the **follower**) and another (the **primary**) in step, both ways: its settings and, box by box, what is installed there — extensions, their settings, skill files, helper roles, the global AGENTS.md and model providers — so two servers you use behave the same without configuring each by hand.
+An extension that keeps one pipaya server (the **follower**) and another (the **primary**) in step, both ways: its settings and, box by box, what is installed there — extensions, their settings, skill files, helper roles, global AGENTS.md, global model instructions and model providers — so two servers you use behave the same without configuring each by hand.
 
 The settings form is available in English and Korean.
 
@@ -89,6 +89,7 @@ Only one extension can own the peer bridge at a time. A conflict leaves normal s
 newer app adds. Nothing has to be listed: to keep a row on one server, exclude it with `settings/<key>` in `syncignore`.
 
 **Never synced, whatever the rules say** (`NEVER_SYNCED`): this server's own state and machine-bound rows —
+`sidebar_icons` (project IDs, paths and uploaded pictures belong to the local sidebar),
 `device_id`, `default_approval`, `retention_state`, `session_retention_state`, `voice_input_test` (each server tests its
 own path to the speech service), `acp_profiles` (CLI accounts: local config folders, login state, proxy passwords),
 `acp_tty_migrated`, `acp_session_mode`. Rows keyed per session, profile or provider (`acp_catalog:<id>`,
@@ -160,6 +161,7 @@ other; when both changed the same item, the primary's value wins. The follower k
 |---|---|---|
 | Settings rows (앱 설정) | yes, removals too | |
 | Extension settings values | yes, without tokens or keys | tokens/keys with the secrets option |
+| Global model instructions | yes, including tracked removals | |
 | Skill text, legacy helper roles, AGENTS.md | yes, new and edited ones (a removed file comes back) | |
 | Model connections | yes, without the API key | API keys with the secrets option |
 | Extension installs and code, the apps' extension list and on/off | | yes |
@@ -201,6 +203,7 @@ app never clobber hand-edited server rules (and server file edits never wipe cli
 | `extensions/<id>` | Server extension install, settings, client list/states, and local code (or target one aspect via `extensions/<id>/{install,settings,client,code}`) |
 | `skills/<name>[/<file>]` | `~/.agents/skills/<name>` folders and individual files inside them (excluded local files are never pruned) |
 | `subagents/<name>[/<file>]` | `SUBAGENT.md`, `icon.png`, Markdown, text and raster references; legacy `<name>.md` and `<name>.png` |
+| `models/<filename>.md` | Global model instructions, including the `.md` suffix |
 | `templates/<name>` | Global prompt templates (`templates/<name>.md` also works) |
 | `icons/{tools,mcp,server,client}/<name>.png` | Tool and extension logos; excluding the MCP or extension excludes its icon too |
 | `client/favModels`, `client/favSkills` | Model and skill favorites; not the sidebar or folders |
@@ -255,6 +258,16 @@ not synced. This extension's own settings are never copied.
 **Skills, subagents, AGENTS.md**: each skill folder on the primary is made identical here (text files up to 512 KB, 200 files
 and 2 MB per skill; files it lacks are removed from that folder unless excluded by local `syncignore`); helper roles and AGENTS.md are made identical. A skill
 or role only here, and a symlinked skill folder, stay.
+
+**Model Instructions / 모델별 지침**
+
+Both servers need a Server Sync extension that supports model instructions. Only regular UTF-8 `.md` files directly under `~/.agents/models/` sync, by filename, as assets. Project `<directory>/.agents/models/` files never become global. The extension copies text without evaluating rules or checking which models are installed. Applying the instructions requires a compatible Pipaya app. Keep secrets out of these files.
+
+Use `models/deepseek.md` in `syncignore` to exclude one file or `models/**` to exclude all. To share only one file, put `!models/deepseek.md` after `models/**`. Both servers must allow the file. Use `/` even on Windows. Existing rules are not rewritten for this feature. Normal asset limits, backups, conflict handling and tracked deletions apply. Use portable filenames (up to 100 characters including `.md`, starting with an ASCII letter or digit, then ASCII letters, digits, spaces, `.`, `_` or `-`). Hidden files, Windows device names, links and subdirectories are excluded.
+
+양쪽 서버에 모델별 지침을 지원하는 Server Sync가 필요합니다. `~/.agents/models/` 바로 아래의 UTF-8 일반 `.md` 파일만 파일별로 동기화합니다. 프로젝트의 `<directory>/.agents/models/` 파일은 전역 지침으로 동기화하지 않습니다. 확장은 모델 설치 여부나 지침 조건을 판단하지 않고 텍스트를 복사합니다. 지침을 적용하려면 이 기능을 지원하는 Pipaya가 필요합니다. 파일에 비밀값을 넣지 마세요.
+
+`syncignore`에 `models/deepseek.md`를 쓰면 해당 파일만, `models/**`를 쓰면 전체를 제외합니다. 하나만 공유하려면 `models/**` 다음 줄에 `!models/deepseek.md`를 쓰세요. 양쪽 모두 허용해야 하며 Windows에서도 `/`를 씁니다. 이 기능 때문에 기존 규칙을 다시 쓰지 않습니다. 일반 에셋과 동일한 크기 제한·백업·충돌 처리·추적 파일 삭제 정책이 적용됩니다. 파일명은 `.md` 포함 100자 이내로 영문자나 숫자로 시작하고 영문자·숫자·공백·`.`·`_`·`-`만 사용하세요. 숨김 파일, Windows 장치 예약어, 링크, 하위 폴더는 제외합니다.
 
 **Assets (0.22.0 on both servers)**: global templates, packaged roles, icons and skill images (PNG, JPEG, GIF, WebP) sync by file. Icons are PNG up to 512×512 and 64 KiB. Other assets are limited to 512 KiB each, 1,000 files and 8 MiB total. Tracked deletions are mirrored; the first sync keeps follower-only files. Asset changes are backed up. Favorites use `/client-settings`; referenced logo bytes are read from `model_icons` and uploaded through `POST /configuration/icons` before the provider is saved.
 
@@ -345,7 +358,7 @@ item below names the route.
 | Model connections | `GET /configuration` (`providers`) | `PUT /configuration/providers/:id` |
 | Model API keys | the `credentials` table (see below); which ones exist: `GET /providers` | `PUT /providers/:id/credential` |
 | Connection code, address | `POST /pairing`, `pi.server.info().urls` (a Tailscale address first) | |
-| `~/.agents/{skills,subagents,AGENTS.md}`, `~/.agents/extensions`, an unlisted extension's code | the files themselves | the files themselves |
+| `~/.agents/{skills,subagents,models,AGENTS.md}`, `~/.agents/extensions`, an unlisted extension's code | the files themselves | the files themselves |
 
 A route checks what it is given. A value this server's route refuses (a model it does not have, a folder outside its
 workspace) is not written: this server keeps its own value, the page says which item and why, and the next sync tries
