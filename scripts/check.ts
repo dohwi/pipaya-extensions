@@ -106,7 +106,7 @@ export function checkLanguages(where: string, meta: Record<string, any>, fields:
 	const titleKeys = title ? [title] : [];
 	for (const f of fields) {
 		if (!f || typeof f !== "object") continue;
-		for (const k of ["label", "description", "placeholder"]) if (typeof f[k] === "string" && f[k].trim()) texts.push(f[k]);
+		for (const k of ["label", "description", "placeholder", "section"]) if (typeof f[k] === "string" && f[k].trim()) texts.push(f[k]);
 		for (const o of Array.isArray(f.options) ? f.options : []) if (typeof o?.label === "string") texts.push(o.label);
 	}
 	for (const text of texts) {

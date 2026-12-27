@@ -7,6 +7,19 @@ import factory, { defaultRulesText, matchSyncPath, mayIncludeNamespace, mergeDev
 import { isolateServerEnv } from "./test-env.ts";
 
 describe("gitignore-style sync rules engine", () => {
+	test("fast paths respect segment boundaries, mixed wildcards and the exact winning rule", () => {
+		const { rules } = parseSyncRules("*\n!skills/dev\nskills/dev/tmp*\n!skills/dev/tmp?/keep\n/secrets\n!secrets/mcp/demo\nsecrets/**");
+		for (const [path, index] of [
+			["skills/developer", 0], ["skills/dev/a", 1], ["skills/dev/tmp/sub", 2],
+			["skills/dev/tmp12/keep", 2], ["skills/dev/tmp1/keep/note", 3],
+			["skills/dev/secrets", 1], ["secrets", 4], ["secrets/mcp/demo", 6],
+		] as const) {
+			const result = matchSyncPath(rules, path);
+			expect(result.matchedBy).toBe(rules[index]);
+			expect(result.ignored).toBe(!rules[index]!.negate);
+		}
+	});
+
 	test("parses comments, blank lines, CRLF, escapes, negation and last-rule-wins", () => {
 		const { rules, warnings } = parseSyncRules([
 			"# comment",
