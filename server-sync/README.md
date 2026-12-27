@@ -402,7 +402,10 @@ Both sides install this same extension; only the role differs. The follower hold
 
 The form follows the role: a **primary** shows only the role; a **follower** also shows the address, the link field
 and what to pull. The app's link (Devices tab → [연결 링크 복사], app 0.8.7+; or Add phone → [링크 복사])
-(`pipaya://connect?u=…&c=…`) can be pasted into the link field alone — it carries the address too.
+(`pipaya://connect?u=…&c=…` or `pipaya-canary://connect?u=…&c=…`) carries the address. Leave the address field
+empty or match it to the link, including the port. A mismatch stops redemption, not an existing sync.
+The **Peer sessions** line reports the relay separately from settings sync. Listening alone does not mean a follower
+is online. After pairing, enable peer access on both servers if wanted; a new pairing resets that consent.
 
 ### The page (app 0.8.8+)
 
