@@ -59,6 +59,9 @@ const SELF_ID = "server-sync";
  */
 const NEVER_SYNCED = new Set([
 	"device_id", "default_approval", "retention_state", "session_retention_state",
+	// Sidebar projects, absolute folder paths and uploaded image IDs belong to this server.
+	// Another server can prune them on startup and then push the empty map back.
+	"sidebar_icons",
 	// the last voice connection test: each server tests its own path to the speech service
 	"voice_input_test",
 	// CLI accounts: local config folders, login state and proxy passwords
