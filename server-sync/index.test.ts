@@ -306,6 +306,25 @@ describe("this extension's own settings", () => {
 	});
 });
 
+describe("standard editor without trusted UI", () => {
+	test("a configured primary still opens with three rows; every other setting has one reachable section", async () => {
+		const { pipaya } = await Bun.file(join(import.meta.dir, "package.json")).json();
+		const fields = pipaya.settings;
+		const selector = fields.find((field: any) => field.key === "editorSection");
+		expect(selector.default).toBe("basic");
+		const sections = new Set(selector.options.map((option: any) => option.value));
+		const always = fields.filter((field: any) => !field.when).map((field: any) => field.key);
+		expect(always).toEqual(["role", "paused", "editorSection"]);
+		expect(fields).toHaveLength(19);
+		for (const field of fields.filter((field: any) => field.when)) {
+			expect(field.when.key).toBe(selector.key);
+			expect(field.when.equals).not.toBe(selector.default);
+			expect(sections.has(field.when.equals)).toBe(true);
+			if (field.type === "boolean") expect(field.default).toBe(false);
+		}
+	});
+});
+
 describe("the page (pi.ui, app 0.8.8+)", () => {
 	const bootWithUi = (settings: Record<string, unknown>, api?: unknown) => {
 		const dataDir = mkdtempSync(join(dir, "ui-"));
