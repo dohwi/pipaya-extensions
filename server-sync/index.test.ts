@@ -312,6 +312,7 @@ describe("standard editor without trusted UI", () => {
 		const fields = pipaya.settings;
 		const selector = fields.find((field: any) => field.key === "editorSection");
 		expect(selector.default).toBe("basic");
+		expect(selector.presentation).toBe("tabs");
 		const sections = new Set(selector.options.map((option: any) => option.value));
 		const always = fields.filter((field: any) => !field.when).map((field: any) => field.key);
 		expect(always).toEqual(["role", "paused", "editorSection"]);
