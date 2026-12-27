@@ -2548,7 +2548,7 @@ export default (pi: any) => {
 	const rulesButton = (open: boolean): unknown[] =>
 		open ? [] : [{
 			type: "button", id: "rules-open", variant: "secondary", disabled: pulling || busy,
-			label: { ko: "클라이언트 규칙 편집", en: "Edit client rules" },
+			label: { ko: "규칙 편집", en: "Edit rules" },
 		}];
 
 	const UI_TEXTAREA_MAX = 16_000;
@@ -2632,12 +2632,16 @@ export default (pi: any) => {
 					? { ko: "기본 제외", en: "Built-in" }
 					: null;
 
-	/** The rules section: what syncs, what is left out and the rules behind it, with its own buttons at the foot. */
-	const rulesListNodes = (rules: readonly SyncRule[], hidden: boolean, actions: readonly unknown[]): unknown[] => {
-		const foot = actions.length ? [{ type: "stack", id: "rules-actions-bar", direction: "horizontal", gap: "small", children: actions }] : [];
-		if (hidden) return foot;
-		const serverParsed = parseSyncRules(readServerRulesText());
-		const clientParsed = parseSyncRules(readClientRulesText());
+	/** Reuse the display-only lists across heartbeats, never the policy used to apply changes. */
+	let scopeCache: { live: RulesInspection | null; server: string; client: string; nodes: unknown[] } | undefined;
+	const scopeNodes = (current: ReturnType<typeof policy>) => {
+		const { serverContent: server, clientContent: client } = current;
+		if (scopeCache && scopeCache.live === liveInspection && scopeCache.server === server && scopeCache.client === client) return scopeCache.nodes;
+		const nodes = rulesListNodes(current);
+		scopeCache = { live: liveInspection, server, client, nodes };
+		return nodes;
+	};
+	const rulesListNodes = ({ rules, server: serverParsed, client: clientParsed, serverContent, clientContent }: ReturnType<typeof policy>): unknown[] => {
 		const formatRuleBlock = (list: readonly SyncRule[], empty: Text, id: string) => {
 			const shown = list.slice(0, 20);
 			const body = shown.length
@@ -2657,21 +2661,19 @@ export default (pi: any) => {
 		);
 		const clientRawNode = formatRuleBlock(
 			clientParsed.rules,
-			{ ko: "클라이언트 UI 추가 규칙 없음 — 상단 ‘클라이언트 규칙 편집’에서 추가할 수 있습니다.", en: "No client UI overrides yet — click ‘Edit client rules’ above to add overrides." },
+			{ ko: "클라이언트 UI 추가 규칙 없음 — ‘규칙 편집’에서 추가할 수 있습니다.", en: "No client UI overrides yet — click ‘Edit rules’ to add overrides." },
 			"client-rules-list",
 		);
 		const live = liveInspection;
-		if (!live) {
+		if (!live || live.serverContent !== serverContent || live.clientContent !== clientContent) {
 			const title: Text = {
 				ko: `동기화 규칙 · 서버 ${serverParsed.rules.length}개 · 클라이언트 ${clientParsed.rules.length}개`,
 				en: `Sync rules · Server ${serverParsed.rules.length} · Client ${clientParsed.rules.length}`,
 			};
 			return [
-				{ type: "divider", id: "rules-sep" },
 				{ type: "text", id: "rules-list-title", size: "small", tone: "neutral", text: title },
 				serverRawNode,
 				...(clientParsed.rules.length ? [clientRawNode] : []),
-				...foot,
 			];
 		}
 		const excluded = live.items.filter((i) => !i.synced);
@@ -2679,11 +2681,10 @@ export default (pi: any) => {
 		const catItems = categoryListItems(live.items, "cat");
 		const moreRow = (prefix: string) => (n: number) => ({ id: `${prefix}-more`, title: { ko: `외 ${n}개`, en: `+${n} more` } });
 		return [
-			{ type: "divider", id: "rules-sep" },
 			{
 				type: "text", id: "rules-title", size: "body",
 				text: {
-					ko: `동기화 항목 ${live.syncedCount} / ${live.items.length}`,
+					ko: `전체 ${live.items.length}개 중 ${live.syncedCount}개 동기화`,
 					en: `Synced items ${live.syncedCount} / ${live.items.length}`,
 				},
 			},
@@ -2760,7 +2761,6 @@ export default (pi: any) => {
 					},
 				],
 			},
-			...foot,
 		];
 	};
 
@@ -2842,15 +2842,30 @@ export default (pi: any) => {
 		const problem = pairingProblem(settings());
 		const peer = peerStatus();
 		const tone = ["off", "paused", "listening", "polling", "polled", "waiting-for-sync"].includes(peer.state) ? "neutral" : "warning";
-		const peerLine = { type: "text", id: "peer-status", size: "small", tone, text: peerSummary(peer) };
+		const peerLine = peer.state === "off" ? [] : [{ type: "text", id: "peer-status", size: "small", tone, text: peerSummary(peer) }];
 		const backups = listBackups();
 		const restoreCard = restoreCardNodes(backups);
 		const rulesCard = rulesCardNodes();
 		const confirming = restoreCard.length > 0;
 		// Rules and backups act on what the section below shows: their buttons sit at its foot, not with the connection's.
-		const ruleActions = [...rulesButton(editingRules), ...backupButton(backups, confirming)];
-		const rules = activeRules();
-		const extEnabled = mayIncludeNamespace(rules, "extensions");
+		const current = policy();
+		const { rules } = current;
+		const sections = (overview: unknown[]) => {
+			const device = devicesCard(rules);
+			const actions = [...rulesButton(editingRules), ...backupButton(backups, confirming)];
+			const scope = editingRules || confirming ? [...rulesCard, ...restoreCard] : scopeNodes(current);
+			const tabs = {
+				type: "tabs", id: "sync-sections", items: [
+					{ id: "overview", label: { ko: "연결", en: "Connections" }, children: overview },
+					...(device.controls.length ? [{ id: "devices", label: { ko: "기기 설정", en: "Devices" }, children: device.controls }] : []),
+					{ id: "scope", label: { ko: "동기화 항목", en: "Sync scope" }, children: [
+						...scope,
+						...(actions.length ? [{ type: "stack", id: "rules-actions-bar", direction: "horizontal", gap: "small", children: actions }] : []),
+					] },
+				],
+			};
+			return [...device.warnings, tabs];
+		};
 		if (role() === "primary") {
 			const url = publicUrl();
 			const flist = followerList();
@@ -2858,45 +2873,44 @@ export default (pi: any) => {
 			const primaryActions: unknown[] = isPaused()
 				? [{ type: "button", id: "resume-sync", variant: "primary", disabled: pulling || busy, label: { ko: "동기화 다시 시작", en: "Resume sync" } }]
 				: [];
-			// One list of machines: this one first, then each follower, every row the same shape (name, address and
-			// facts, a badge only for what needs a look). No summary badge or run-on status line above it.
-			// An app that draws a toned row (`list.tone`) shades a silent follower's row; an older one would refuse the
-			// whole page over the unknown field, so it only gets the badge and the words.
+			// Keep silent devices identifiable even on clients without tinted list rows.
 			const rowTone = Array.isArray(pi.ui?.features) && pi.ui.features.includes("list.tone");
 			const self = {
 				id: "self", title: { ko: "이 기기", en: "This device" },
 				description: {
-					ko: [url ? hostOf(url) : "이 기기에서만 접속", secretsOn ? "API 키 공유 켜짐" : "API 키 공유 안 함"].join(" · "),
-					en: [url ? hostOf(url) : "this machine only", secretsOn ? "sharing API keys" : "API keys not shared"].join(" · "),
+					ko: [url ? hostOf(url) : "이 기기에서만 접속", secretsOn ? "" : "API 키 공유 안 함"].filter(Boolean).join(" · "),
+					en: [url ? hostOf(url) : "this machine only", secretsOn ? "" : "API keys not shared"].filter(Boolean).join(" · "),
 				},
 				badge: isPaused() ? { ko: "일시 중지", en: "Paused" } : { ko: "기준 서버", en: "Primary" },
 			};
+			const followers = {
+				type: "list", id: "followers", items: flist.map((f, i) => {
+					const when = ago(f.lastAt);
+					const where = f.url ? `${hostOf(f.url)} · ` : "";
+					const silent = followerSilent(f);
+					return {
+						id: `f${i}`, title: f.name,
+						description: {
+							ko: `${where}${silent ? "동기화" : "마지막 동기화"} ${when.ko.replace(" 전", "\u00a0전")}`,
+							en: `${where}last synced ${when.en}`,
+						},
+						...(silent ? { badge: { ko: "연락 없음", en: "No contact" }, ...(rowTone ? { tone: "warning" } : {}) } : {}),
+					};
+				}),
+				emptyText: { ko: "연결된 팔로워가 없습니다. 기기 탭에서 ‘연결 링크 복사’를 선택하세요.", en: "No followers yet. Select Copy connection link in Devices." },
+			};
 			return {
 				type: "stack", id: "status", gap: "small", children: [
-					// This machine stands in its own box above the followers: same row shape, read apart at a glance.
-					{ type: "list", id: "this-device", items: [self] },
-					peerLine,
-					{ type: "text", id: "followers-label", size: "small", tone: "neutral", text: { ko: `팔로워 ${flist.length}대`, en: `Followers ${flist.length}` } },
-					{ type: "list", id: "followers", items: flist.map((f, i) => {
-						const when = ago(f.lastAt);
-						const where = f.url ? `${hostOf(f.url)} · ` : "";
-						const silent = followerSilent(f);
-						// A silent follower says so in its own row: the badge, and the line says what is likely wrong.
-						return {
-							id: `f${i}`, title: f.name,
-							description: silent
-								? { ko: `${where}마지막 동기화 ${when.ko} · pipaya가 꺼졌거나 이 서버에 닿지 않음`, en: `${where}last synced ${when.en} · pipaya off or cannot reach this server` }
-								: { ko: `${where}마지막 동기화 ${when.ko}`, en: `${where}last synced ${when.en}` },
-							...(silent ? { badge: { ko: "연락 없음", en: "Not checking in" }, ...(rowTone ? { tone: "warning" } : {}) } : {}),
-						};
-					}),
-					emptyText: { ko: "연결된 팔로워가 없습니다. 기기 탭 → [연결 링크 복사]로 연결하세요.", en: "No followers yet. Connect via Devices → [Copy connection link]." } },
-					...(secretsOn ? [{ type: "alert", id: "secrets-on", tone: "warning", text: { ko: "비밀값 내보내기가 켜져 있습니다. 요청한 기기에 규칙에서 허용한 모델 API 키, 확장 토큰, MCP 인증 정보를 건네줍니다.", en: "Sharing secrets is on. Requesting devices can receive permitted model API keys, extension tokens and MCP credentials." } }] : []),
-					...(primaryActions.length ? [{ type: "stack", id: "actions", direction: "horizontal", gap: "small", children: primaryActions }] : []),
-					...devicesCard(),
-					...rulesListNodes(rules, editingRules || confirming, ruleActions),
-					...rulesCard,
-					...restoreCard,
+					...(secretsOn ? [{ type: "alert", id: "secrets-on", tone: "warning", text: {
+						ko: "비밀값 공유 켜짐 · 규칙에서 허용한 모델 API 키, 확장 토큰, MCP 인증 정보를 전송합니다.",
+						en: "Sharing allowed model API keys, extension tokens and MCP credentials.",
+					} }] : []),
+					...sections([
+						{ type: "list", id: "this-device", items: [self] },
+						followers,
+						...peerLine,
+						...primaryActions,
+					]),
 				],
 			};
 		}
@@ -2936,18 +2950,19 @@ export default (pi: any) => {
 			description: { ko: [hostOf(url), ...facts.ko].join(" · "), en: [hostOf(url), ...facts.en].join(" · ") },
 			badge: stateLabel,
 		});
+		const overview: unknown[] = [
+			{ type: "list", id: "this-device", items: machines },
+			...peerLine,
+		];
 		const children: unknown[] = [
-			{ type: "list", id: "this-device", items: machines.slice(0, 1) },
-			...(machines.length > 1 ? [{ type: "list", id: "machines", items: machines.slice(1) }] : []),
-			peerLine,
 			...(problem ? [{ type: "alert", id: "link-error", tone: "danger", text: problem }]
 				: lastError ? [{ type: "alert", id: "error", tone: "danger", title: errorTitle(lastError), text: lastError }] : []),
 		];
 		if (!token) {
-			children.push({ type: "text", id: "how", size: "small", tone: "neutral", text: { ko: "기준 서버의 기기 탭 → [연결 링크 복사]로 받은 링크를 아래 ‘연결 링크’에 붙여넣고 저장하세요.", en: "Paste the link from the primary's Devices tab → [Copy connection link] into ‘Connection link’ below, then save." } });
+			overview.push({ type: "text", id: "how", size: "small", tone: "neutral", text: { ko: "기준 서버의 기기 탭 → [연결 링크 복사]로 받은 링크를 아래 ‘연결 링크’에 붙여넣고 저장하세요.", en: "Paste the link from the primary's Devices tab → [Copy connection link] into ‘Connection link’ below, then save." } });
 		} else {
 			if (lastApplied.length) {
-				children.push({
+				overview.push({
 					type: "text", id: "recent", size: "small", tone: "neutral",
 					text: {
 						ko: `최근 반영: ${lastApplied.slice(0, 3).map((k) => keyLabel(k).ko).join(", ")}${lastApplied.length > 3 ? ` 외 ${lastApplied.length - 3}개` : ""}`,
@@ -2955,7 +2970,7 @@ export default (pi: any) => {
 					},
 				});
 			}
-			children.push({ type: "stack", id: "actions", direction: "horizontal", gap: "small", children: [
+			overview.push({ type: "stack", id: "actions", direction: "horizontal", gap: "small", children: [
 				isPaused()
 					? { type: "button", id: "resume-sync", variant: "primary", disabled: pulling || busy, label: { ko: "동기화 다시 시작", en: "Resume sync" } }
 					: { type: "button", id: "sync", variant: "primary", disabled: pulling || busy, label: pulling ? { ko: "동기화 중…", en: "Syncing…" } : { ko: "지금 동기화", en: "Sync now" } },
@@ -2964,10 +2979,8 @@ export default (pi: any) => {
 					: { ko: "연결 해제", en: "Disconnect" } },
 			] });
 		}
-		children.push(...devicesCard());
-		children.push(...rulesListNodes(rules, editingRules || confirming, ruleActions));
-		children.push(...rulesCard);
-		children.push(...restoreCard);
+		children.push(...sections(overview));
+		const extEnabled = mayIncludeNamespace(rules, "extensions");
 		if (token && needsInput.length && extEnabled) {
 			// The alert carries the sentence; the list under it names each extension and what it lacks (an alert's text
 			// is one paragraph, so a list inside it would run together).
@@ -3734,12 +3747,11 @@ export default (pi: any) => {
 		showStatus();
 		if (groups.some((g) => remaining[g])) throw new Error("some device settings were not restored; retry with the device open");
 	};
-	const devicesCard = (): unknown[] => {
-		if (!hasApi) return [];
+	const devicesCard = (rules: readonly SyncRule[]) => {
+		if (!hasApi) return { warnings: [], controls: [] };
 		const { devices, unreadable } = readDevices();
 		// Devices with the app open now, and those already turned on or restorable.
 		const ids = [...new Set([...Object.keys(devices), ...reports.filter((r) => r.live).map((r) => r.deviceId)])].slice(0, 20);
-		const rules = activeRules();
 		const plainName = (id: string) => deviceNames[id] || devices[id]?.name || id.slice(0, 8);
 		// Two browsers of one kind have the same name: tell them apart by the start of their id.
 		const name = (id: string) => ids.some((x) => x !== id && plainName(x) === plainName(id)) ? `${plainName(id)} (${id.slice(0, 4)})` : plainName(id);
@@ -3749,12 +3761,7 @@ export default (pi: any) => {
 		const conflicts = ids.filter((id) => devices[id]?.on && shortcutConflicts.has(id)).map(name).join(", ");
 		const canRestore = (id: string) => reports.some((r) => r.deviceId === id && r.live) &&
 			Object.entries(devices[id]?.before ?? {}).some(([g, fields]) => Object.keys(fields).length && !isIgnoredPath(rules, `device/${g}`));
-		return [
-			{ type: "divider", id: "devices-sep" },
-			{ type: "text", id: "devices-title", size: "body", text: { ko: "기기 설정 동기화", en: "Device settings sync" } },
-			{ type: "text", id: "devices-hint", size: "small", tone: "neutral", text: ids.length
-				? { ko: "공유값이 없으면 첫 기기의 설정을 씁니다. 기기 동기화를 다시 켜면 꺼 둔 동안 바꾼 설정도 공유값으로 덮어씁니다. 두 서버에서 같은 그룹을 바꾸면 기준 서버의 그룹 전체를 적용합니다.", en: "The first device supplies missing settings. Turning sync back on replaces local edits made while it was off with shared values. If both servers edit the same group, the primary wins the entire group." }
-				: { ko: "이 서버에 앱을 연 기기가 여기에 표시됩니다.", en: "Devices that open the app on this server appear here." } },
+		const warnings = [
 			...(unreadable || reportFailed ? [{ type: "alert", id: "device-read-error", tone: "warning", text: {
 				ko: "기기 설정을 동기화할 수 없습니다. 서버와 기기 백업 파일을 확인하세요.", en: "Device sync failed. Check the server and device backup file.",
 			} }] : []),
@@ -3764,6 +3771,11 @@ export default (pi: any) => {
 			...(conflicts ? [{ type: "alert", id: "device-shortcut-conflict", tone: "warning", text: {
 				ko: `${conflicts}: 같은 단축키를 여러 동작에 쓸 수 없어 단축키 동기화를 보류했습니다. 다른 키를 지정하세요.`, en: `${conflicts}: Duplicate shortcut: sync paused. Assign different keys to the conflicting actions.`,
 			} }] : []),
+		];
+		const controls = [
+			{ type: "text", id: "devices-hint", size: "small", tone: "neutral", text: ids.length
+				? { ko: "처음에는 첫 기기의 설정을 씁니다. 다시 켜면 공유 설정으로 덮어씁니다. 충돌 시 기준 서버의 그룹을 적용합니다.", en: "The first device fills missing settings. Re-enabling overwrites local edits. On conflict, the primary wins the entire group." }
+				: { ko: "이 서버에 접속한 기기가 여기에 표시됩니다.", en: "Devices appear here when they connect." } },
 			...ids.map((id) => ({ type: "checkbox", id: deviceNode(id), label: name(id), checked: devices[id]?.on === true })),
 			...(anyOn ? [
 				{ type: "text", id: "devices-groups", size: "small", tone: "neutral", text: { ko: "맞출 항목", en: "What to share" } },
@@ -3774,6 +3786,7 @@ export default (pi: any) => {
 				label: { ko: `${name(id)}: 끄고 이전 설정 복원`, en: `${name(id)}: turn off and restore` },
 			})),
 		];
+		return { warnings, controls };
 	};
 	const restoring = new Set<string>();
 	/** The page's checkboxes and restore buttons. Returns whether the event was one of them. */
@@ -5561,8 +5574,10 @@ export default (pi: any) => {
 				|| prev.ignoredCount !== next.ignoredCount
 				|| prev.items.length !== next.items.length
 				|| JSON.stringify(prev.items) !== JSON.stringify(next.items);
-			liveInspection = next;
-			if (changed && !editingRules) showStatus();
+			if (changed) {
+				liveInspection = next;
+				if (!editingRules) showStatus();
+			}
 		} catch { /* ignore transient read failures */ } finally {
 			refreshingInspection = false;
 		}

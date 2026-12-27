@@ -718,7 +718,11 @@ describe("device opt-in and recovery", () => {
 			return fallback(method, path, body);
 		} });
 		await Bun.sleep(0);
-		const node = (id: string) => JSON.parse(panels.at(-1)!).children.find((n: any) => n.label === id).id;
+		// The device boxes sit in the page's "devices" tab: look inside the tabs node too, not only beside it.
+		const tabs = (panel: any) => panel.children.find((n: any) => n.id === "sync-sections").items;
+		expect(tabs(JSON.parse(panels.at(-1)!)).map((t: any) => t.id)).toEqual(["overview", "devices", "scope"]);
+		const deviceRows = (panel: any): any[] => tabs(panel).find((t: any) => t.id === "devices").children;
+		const node = (id: string) => deviceRows(JSON.parse(panels.at(-1)!)).find((n: any) => n.label === id).id;
 		const turn = (id: string, value = true) => h.event({ type: "change", id: node(id), value });
 		const restore = () => h.event({ type: "action", id: `restore-${node("d2")}` });
 		const state = () => JSON.parse(readFileSync(join(h.dataDir, "device-prefs.json"), "utf8"));
