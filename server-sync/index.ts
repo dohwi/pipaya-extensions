@@ -405,6 +405,30 @@ const EXTENSION_RUNTIME = new Set(["settings.json", "settings.at"]);
 type PeerState = "off" | "paused" | "unsupported" | "invalid-policy" | "empty-allowlist" | "bridge-conflict" |
 	"pairing-required" | "consent-required" | "grant-write-failed" | "denied" | "auth-required" | "relay-unavailable" |
 	"waiting-for-sync" | "polling" | "polled" | "listening" | "device-check-failed";
+/** A working settings pull is not proof that the session relay is connected. */
+export function peerSummary(peer: Status["peer"]): Text {
+	const line = (ko: string, en: string) => ({ ko: `서버 간 세션 · ${ko}`, en: `Peer sessions · ${en}` });
+	switch (peer.state) {
+		case "listening": return peer.recentPolls
+			? line(`최근 응답 ${peer.recentPolls}대`, `${peer.recentPolls} recently active`)
+			: peer.recentPulls ? line("동기화 요청 수신 · 팔로워의 세션 연결 설정 확인", "Sync received; check peer access on followers")
+			: line("수신 대기 중 · 최근 응답 없음", "Listening; no recent peers");
+		case "off": return line("꺼짐 · 페어링 후 양쪽에서 켜세요", "Off; enable on both servers after pairing");
+		case "paused": return line("동기화 일시 중지됨", "Sync paused");
+		case "pairing-required": case "auth-required": return line("기준 서버의 새 링크로 연결하세요", "Pair with a fresh link from the primary");
+		case "consent-required": return line("이 서버에서 세션 연결을 다시 승인하세요", "Renew peer consent on this server");
+		case "waiting-for-sync": return line("기준 서버와 동기화 대기 중", "Waiting for a sync with the primary");
+		case "relay-unavailable": return line("응답 없음 · 자동 재연결 중", "Relay unavailable; retrying automatically");
+		case "denied": case "empty-allowlist": case "invalid-policy": return line("기준 서버의 허용 목록을 확인하세요", "Check the primary's allowlist");
+		case "grant-write-failed": return line("권한 저장 실패", "Could not save consent");
+		case "device-check-failed": return line("기기 확인 실패", "Device check failed");
+		case "bridge-conflict": return line("다른 확장이 연결을 사용 중입니다", "Peer bridge registration failed");
+		case "unsupported": return line("서버 업데이트 필요", "Update the server");
+		case "polling": return line("기준 서버 연결 중", "Connecting to primary");
+		case "polled": return line("기준 서버 응답 확인", "Primary responded");
+	}
+}
+
 interface Status {
 	portable: Record<string, string>;
 	role: "primary" | "follower";
@@ -2277,6 +2301,8 @@ export default (pi: any) => {
 
 	/** The one line the page shows, in Korean and English (the app shows the reader's): a dot for the state, then what happened last. */
 	const statusText = (): Text => {
+		const problem = pairingProblem(settings());
+		if (problem) return { ko: `✕ 연결 실패 — ${problem.ko}`, en: `✕ Cannot connect — ${problem.en}` };
 		if (role() === "primary") {
 			const url = publicUrl();
 			return url
@@ -2771,6 +2797,8 @@ export default (pi: any) => {
 
 	/** The extension's page (`pi.ui`): the state, the numbers that matter and what can be done now. */
 	const panel = () => {
+		const problem = pairingProblem(settings());
+		const peerLine = { type: "text", id: "peer-status", size: "small", tone: "neutral", text: peerSummary(peerStatus()) };
 		const backups = listBackups();
 		const restoreCard = restoreCardNodes(backups);
 		const rulesCard = rulesCardNodes();
@@ -2803,6 +2831,7 @@ export default (pi: any) => {
 				type: "stack", id: "status", gap: "small", children: [
 					// This machine stands in its own box above the followers: same row shape, read apart at a glance.
 					{ type: "list", id: "this-device", items: [self] },
+					peerLine,
 					{ type: "text", id: "followers-label", size: "small", tone: "neutral", text: { ko: `팔로워 ${flist.length}대`, en: `Followers ${flist.length}` } },
 					{ type: "list", id: "followers", items: flist.map((f, i) => {
 						const when = ago(f.lastAt);
@@ -2830,7 +2859,8 @@ export default (pi: any) => {
 		const { url, token } = cfg();
 		const pasted = String(settings().shareCode ?? "").trim();
 		const waiting = !token && !!pasted && !lastError;
-		const stateLabel: Text = !url && !pairingLink(pasted) && !token
+		const stateLabel: Text = problem ? { ko: "링크 확인 필요", en: "Check link" }
+			: !url && !pairingLink(pasted) && !token
 			? { ko: "연결 안 됨", en: "Not connected" }
 			: lastError ? { ko: "연결 실패", en: "Failed" }
 			: isPaused() ? { ko: "일시 중지됨", en: "Paused" }
@@ -2863,6 +2893,8 @@ export default (pi: any) => {
 		const children: unknown[] = [
 			{ type: "list", id: "this-device", items: machines.slice(0, 1) },
 			...(machines.length > 1 ? [{ type: "list", id: "machines", items: machines.slice(1) }] : []),
+			peerLine,
+			...(problem ? [{ type: "alert", id: "link-error", tone: "danger", text: problem }] : []),
 		];
 		if (!token) {
 			children.push({ type: "text", id: "how", size: "small", tone: "neutral", text: { ko: "기준 서버의 기기 탭 → [연결 링크 복사]로 받은 링크를 아래 ‘연결 링크’에 붙여넣고 저장하세요.", en: "Paste the link from the primary's Devices tab → [Copy connection link] into ‘Connection link’ below, then save." } });
@@ -2942,7 +2974,7 @@ export default (pi: any) => {
 			clientRulesFile: clientRulesFile(),
 			lastSyncAt,
 			lastApplied,
-			lastError,
+			lastError: pairingProblem(settings())?.en ?? lastError,
 			peer: peerStatus(),
 			status: statusText(),
 			...(role() === "primary" ? { followers: followerList().map((f) => ({ name: f.name, url: f.url, lastSyncAt: f.lastAt })) } : {}),
@@ -4087,11 +4119,14 @@ export default (pi: any) => {
 		if (!/^https?:\/\/[^\s]+$/.test(url)) throw new Error(`not an http(s) address: ${url}`);
 		const typed = String(input.token ?? "").trim();
 		const given = String(input.code ?? "").trim();
-		const token = typed || (given ? await redeemPeerCode(url, given) : "");
+		const problem = pairingProblem({ role: "follower", remoteUrl: url, shareCode: given });
+		if (!typed && problem) throw new Error(problem.en);
+		const code = pairingLink(given)?.code ?? given;
+		const token = typed || (code ? await redeemPeerCode(url, code) : "");
 		if (!token) throw new Error("a peer address and its code are required");
 		if (!resetPermissions()) throw new Error("Could not reset peer permissions");
-		writePeer({ url, token, peerEpoch: randomBytes(16).toString("hex"), code: given && !typed ? codeDigest(given) : "" });
-		pi.settings.set({ ...withoutToken(settings()), ...peerOff, role: "follower", remoteUrl: url });
+		writePeer({ url, token, peerEpoch: randomBytes(16).toString("hex"), code: code && !typed ? codeDigest(code) : "" });
+		pi.settings.set({ ...withoutToken(settings()), ...peerOff, role: "follower", remoteUrl: url, shareCode: "" });
 		const applied = await pull();
 		return { applied, ...status() };
 	});
@@ -5666,7 +5701,7 @@ export default (pi: any) => {
 		operations.length = Math.min(operations.length, 40);
 	};
 	const safeStatus = () => ({ portable: lastPortable, role: role(), paused: isPaused(), busy, lastSyncAt, lastApplied, failures, peer: peerStatus(),
-		lastError: !lastError ? null : /refused the token/.test(lastError) ? "auth-required" : "sync-failed",
+		lastError: pairingProblem(settings()) ? "invalid-pairing-link" : !lastError ? null : /refused the token/.test(lastError) ? "auth-required" : "sync-failed",
 		...(role() === "primary" ? { followers: followerList().map(f => ({ name: f.name, lastSyncAt: f.lastAt, silent: followerSilent(f) })) }
 			: { configured: !!cfg().url && !!cfg().token, intervalSeconds: cfg().interval }) });
 
@@ -6076,7 +6111,8 @@ export default (pi: any) => {
 		const raw = String(s.shareCode ?? "").trim();
 		// The app's "연결 링크 복사" / "링크 복사" link carries the address and the code together: either is enough to paste.
 		const link = pairingLink(raw);
-		const url = String(s.remoteUrl ?? "").trim().replace(/\/+$/, "") || link?.url || "";
+		const url = pairingAddress(s.remoteUrl) || link?.url || "";
+		if (pairingProblem(s)) return;
 		const pasted = link?.code ?? raw;
 		if (!url || !pasted) return;
 		// The link already redeemed, sent back by a form that still shows it: connected already, nothing to redeem.
@@ -6088,8 +6124,12 @@ export default (pi: any) => {
 		const key = `${url} ${pasted}`;
 		if (rejected?.key === key && Date.now() < rejected.until) return;
 		fetching = true;
+		const address = pairingAddress(s.remoteUrl);
+		const stale = () => gone || role() !== "follower" || pairingAddress(settings().remoteUrl) !== address || String(settings().shareCode ?? "").trim() !== raw;
+		let superseded = false;
 		try {
 			const token = await redeemPeerCode(url, pasted);
+			if (stale()) { superseded = true; return; }
 			rejected = null;
 			lastError = null;
 			if (!resetPermissions()) throw new Error("Could not reset peer permissions");
@@ -6103,11 +6143,13 @@ export default (pi: any) => {
 				void pull().catch(() => { /* recorded in the status */ }).finally(() => { busy = false; showStatus(); });
 			}
 		} catch (e) {
+			if (stale()) { superseded = true; return; }
 			lastError = e instanceof Error ? e.message : String(e);
 			if (e instanceof CodeRejected) rejected = { key, until: e.retryAt };
 			log(lastError);
 		} finally {
 			fetching = false;
+			if (superseded && !gone) void fillPeerToken();
 			// Say so on the page now, not at the next 30 s tick.
 			showStatus();
 		}
@@ -6556,6 +6598,7 @@ export default (pi: any) => {
 			poll();
 		};
 		armPeers();
+		showStatus();
 		pi.on("extension_unload", stopPeers);
 	}
 	const peerPolicy = () => {
@@ -6606,16 +6649,41 @@ class CodeRejected extends Error {
 	}
 }
 
-/** `pipaya://connect?u=<address>&c=<code>` (the app's "링크 복사"), split into the address and the code; null for anything else. */
+function pairingAddress(value: unknown): string {
+	return String(value ?? "").trim().replace(/\/+$/, "");
+}
+
+// Keep input errors independent of background pulls: the old primary can still be healthy.
+function pairingProblem(s: Record<string, unknown>): Text | undefined {
+	if (s.role !== "follower") return;
+	const raw = String(s.shareCode ?? "").trim();
+	if (!raw) return;
+	const link = pairingLink(raw);
+	const configured = pairingAddress(s.remoteUrl);
+	if (link && configured && configured !== link.url) return {
+		ko: "저장된 주소와 링크의 서버가 다릅니다. 상대 서버 주소를 비우거나 해당 서버의 링크를 복사하세요.",
+		en: "Connection link address mismatch. Clear the server address or copy a link from that server.",
+	};
+	if (!link && /[:/?#]/.test(raw)) return {
+		ko: "연결 링크 형식을 확인하세요. 기준 서버에서 링크를 다시 복사하세요.",
+		en: "Invalid connection link. Copy a new link from the primary.",
+	};
+}
+
+/** Accept links from both channels, like the app. Never treat a malformed link as a bare code. */
 export function pairingLink(input: string): { url: string; code: string } | null {
-	if (!input.startsWith("pipaya://")) return null;
+	if (!/^pipaya(?:-canary)?:\/\//.test(input)) return null;
 	try {
 		const link = new URL(input);
-		if (link.hostname !== "connect") return null;
+		if (link.host !== "connect" || link.username || link.password || link.pathname || link.hash ||
+			link.searchParams.getAll("u").length !== 1 || link.searchParams.getAll("c").length !== 1) return null;
 		const u = (link.searchParams.get("u") ?? "").trim().replace(/\/+$/, "");
 		const code = (link.searchParams.get("c") ?? "").trim();
+		if (/^https?:/i.test(u) && !/^https?:\/\/[^/]/i.test(u)) return null;
 		const url = /^https?:\/\//i.test(u) ? u : u ? `http://${u}` : "";
-		return url && code ? { url, code } : null;
+		if (!url || !code || /[\\?#\s]/.test(url) || (!/^https?:\/\//i.test(u) && u.includes("://"))) return null;
+		const target = new URL(url);
+		return target.hostname && !target.username && !target.password ? { url, code } : null;
 	} catch {
 		return null;
 	}

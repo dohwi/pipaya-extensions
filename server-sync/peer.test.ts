@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import factory, { pairingLink } from "./index.ts";
+import factory, { pairingLink, peerSummary } from "./index.ts";
 import { isolateServerEnv } from "./test-env.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "server-sync-peer-"));
@@ -22,6 +22,7 @@ const seed = (file: string, rows: Record<string, unknown>) => {
 };
 
 interface Harness {
+	change(): void;
 	methods: Map<string, (params?: unknown) => unknown>;
 	settings: Record<string, unknown>;
 	/** The token the follower keeps in its own data folder ("" when none). */
@@ -39,13 +40,14 @@ const unloads: (() => void)[] = [];
 const on = (event: string, fn: () => void) => { if (event === "extension_unload") unloads.push(fn); };
 const boot = (file: string, dataDir: string, token: string, settings: Record<string, unknown>): Harness => {
 	const methods = new Map<string, (params?: unknown) => unknown>();
+	let change: () => void = () => {};
 	const data = ownData();
 	const pi = {
 		dataDir: data, home: data,
 		settings: {
 			get: () => settings,
 			set: (next: Record<string, unknown>) => { for (const k of Object.keys(settings)) delete settings[k]; Object.assign(settings, next); return settings; },
-			onChange: () => () => {},
+			onChange: (fn: () => void) => { change = fn; return () => {}; },
 		},
 		log: () => {},
 		registerMethod: (name: string, fn: (params?: unknown) => unknown) => void methods.set(name, fn),
@@ -57,7 +59,7 @@ const boot = (file: string, dataDir: string, token: string, settings: Record<str
 	process.env.PIPAYA_DATA_DIR = dataDir;
 	process.env.PIPAYA_TOKEN = token;
 	factory(pi);
-	return { methods, settings, token: () => tokenIn(data) };
+	return { methods, settings, change, token: () => tokenIn(data) };
 };
 
 /** A tiny stand-in for a pipaya server: only the two methods this extension calls. */
@@ -929,5 +931,73 @@ describe("connecting by address alone", () => {
 		seed(followerDb, {});
 		const follower = boot(followerDb, dir, "follower-admin-token", { role: "primary" });
 		await expect(Promise.resolve(follower.methods.get("connect")!({ url: `http://127.0.0.1:${server!.port}` }))).rejects.toThrow(/code are required/);
+	});
+
+	test("Canary links redeem once after correcting the primary; malformed links never redeem", async () => {
+		seed(followerDb, {});
+		redeemCalls = 0;
+		const url = `http://127.0.0.1:${server!.port}`;
+		const link = `pipaya-canary://connect?u=${encodeURIComponent(url)}&c=the-code`;
+		expect(pairingLink(link)).toEqual({ url, code: "the-code" });
+		const h = boot(followerDb, followerDir, "follower-admin-token", { role: "follower", remoteUrl: url, syncExtensions: false });
+		const status = () => h.methods.get("status")!() as { lastError: string | null; status: { ko: string } };
+		for (const bad of [link.replace("pipaya-canary:", "https:"), link.replace("connect", "open"), link + "&c=x",
+			link.replace("&c=the-code", ""), "pipaya-canary://connect?c=x", "pipaya://connect?u=ftp://host&c=x", "pipaya://connect?u=https:/host&c=x"]) {
+			expect(pairingLink(bad)).toBeNull();
+			h.settings.shareCode = bad;
+			h.change();
+			expect(status().lastError).toMatch(/^Invalid connection link/);
+		}
+		h.settings.shareCode = link.replace(encodeURIComponent(url), encodeURIComponent(`${url}/other`));
+		h.change();
+		await Bun.sleep(20);
+		expect(status().lastError).toMatch(/address mismatch/);
+		expect(status().status.ko).toContain("저장된 주소");
+		expect(redeemCalls).toBe(0);
+		expect(h.token()).toBe("");
+		Object.assign(h.settings, { remoteUrl: "", shareCode: link });
+		h.change();
+		for (let i = 0; i < 100 && !status().status.ko.startsWith("● 연결됨"); i++) await Bun.sleep(10);
+		expect(status().status.ko).toMatch(/^● 연결됨/);
+		expect(h.settings.remoteUrl).toBe(url);
+		expect(h.settings.shareCode).toBe("");
+		expect(redeemCalls).toBe(1);
+		expect(status().lastError).toBeNull();
+	});
+
+	test("connect rejects an address mismatch and clears stale input on success", async () => {
+		seed(followerDb, {});
+		const url = `http://127.0.0.1:${server!.port}`;
+		const code = `pipaya-canary://connect?u=${encodeURIComponent(url)}&c=the-code`;
+		const h = boot(followerDb, followerDir, "follower-admin-token", { role: "primary", shareCode: "pipaya://bad", syncExtensions: false });
+		const connect = h.methods.get("connect")!;
+		await expect(Promise.resolve(connect({ url: url + "/other", code }))).rejects.toThrow("address mismatch");
+		expect(h.token()).toBe("");
+		await connect({ url, code });
+		expect(h.settings.shareCode).toBe("");
+		expect(h.token()).toBe("device-token-from-pairing");
+	});
+
+	test("an in-flight reply cannot overwrite a changed primary", async () => {
+		redeemCalls = 0;
+		seed(followerDb, {});
+		const url = `http://127.0.0.1:${server!.port}`;
+		const h = boot(followerDb, followerDir, "follower-admin-token", { role: "follower", remoteUrl: url, shareCode: "the-code" });
+		h.settings.remoteUrl = "https://new.invalid";
+		h.settings.shareCode = "";
+		h.change();
+		await Bun.sleep(50);
+		expect(redeemCalls).toBe(1);
+		expect(h.settings.remoteUrl).toBe("https://new.invalid");
+		expect(h.token()).toBe("");
+	});
+
+	test("listening does not imply a peer is online; relay problems are distinct from sync", () => {
+		const p = { state: "listening" as const, registered: true, recentPolls: 0 };
+		expect(peerSummary(p).ko).toContain("수신 대기");
+		expect(peerSummary({ ...p, recentPulls: 1 }).ko).toContain("팔로워");
+		expect(peerSummary({ ...p, recentPolls: 2 }).ko).toContain("2대");
+		expect(peerSummary({ ...p, state: "relay-unavailable" }).ko).toContain("재연결");
+		expect(peerSummary({ registered: false, state: "consent-required" }).ko).toContain("승인");
 	});
 });
