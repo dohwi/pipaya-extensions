@@ -497,3 +497,71 @@ test("poll failures back off; a registration refusal or normal lease expiry cann
 		expect(count).toBe(2);
 	} finally { setSystemTime(); }
 });
+
+test("a sleeping primary expires unsent work and rejects late replies before delayed timers fire", async () => {
+	const { primary, b, received } = fixture();
+	await b.poll();
+	const sent = primary.handle(send).catch(e => e.message);
+	const queued = primary.handle(send).catch(e => e.message);
+	await next();
+	const caller = { deviceId: "two" };
+	const job = await primary.relay({ op: "poll" }, caller) as { id: string; ttlMs: number };
+	expect(job.ttlMs).toBeGreaterThan(0);
+	try {
+		setSystemTime(Date.now() + 13_000);
+		await expect(primary.relay({ op: "reply", id: job.id, result: "late" }, caller)).rejects.toThrow("Unknown");
+		await b.poll();
+		expect(await sent).toContain("delivery uncertain");
+		expect(await queued).toContain("Not delivered");
+		expect(received).toHaveLength(0);
+	} finally { setSystemTime(); }
+	const fresh = primary.handle(send);
+	await next(); await b.poll();
+	expect(await fresh).toBe("done");
+	expect(received).toHaveLength(1);
+});
+
+test("a stale handoff cannot start work on resume, and a parked wait does not consume a fresh claim's budget", async () => {
+	let now = Date.now(), polls = 0, deliveries = 0, replies = 0;
+	const follower = createPeerNetwork({
+		config: () => ({ role: "follower", peerEnabled: true }), devices: async () => [],
+		local: async () => String(++deliveries),
+		remote: async params => {
+			if ((params as { op: string }).op === "reply") { replies++; return {}; }
+			polls++;
+			if (polls === 1 || polls === 3) setSystemTime(now += 5000);
+			if (polls === 3) return { available: true };
+			return { id: (polls <= 2 ? "a" : "b").repeat(32), ttlMs: 1000, request: send };
+		},
+	});
+	try {
+		setSystemTime(now);
+		await follower.poll(); await follower.poll(); // expired job and duplicate
+		expect([deliveries, replies]).toEqual([0, 0]);
+		await follower.poll(() => {});
+		expect([deliveries, replies]).toEqual([1, 1]);
+	} finally { setSystemTime(); }
+});
+
+test("a changed pairing or expired job drops the result without repeating the local call", async () => {
+	for (const change of ["pair", "expire"]) {
+		let pairing = "a".repeat(64), calls = 0, replies = 0;
+		const follower = createPeerNetwork({
+			config: () => ({ role: "follower", peerEnabled: true }), devices: async () => [], pairing: () => pairing,
+			remote: async params => {
+				if ((params as { op: string }).op === "reply") replies++;
+				return { id: "a".repeat(32), ttlMs: 1000, request: send, source: { id: "primary" } };
+			},
+			local: async () => {
+				calls++;
+				if (change === "pair") pairing = "b".repeat(64);
+				else setSystemTime(Date.now() + 2000);
+				return "old result";
+			},
+		});
+		try {
+			await follower.poll(); await follower.poll();
+			expect([calls, replies]).toEqual([1, 0]);
+		} finally { setSystemTime(); }
+	}
+});

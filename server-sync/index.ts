@@ -6560,7 +6560,7 @@ export default (pi: any) => {
 		let release: (() => void) | undefined;
 		let pollTimer: ReturnType<typeof setTimeout> | undefined;
 		let lifetime = new AbortController();
-		let registration = 0;
+		let registration = 0, registrationFailures = 0;
 		let state: PeerState = "off";
 		// Publish transitions immediately, not on every idle heartbeat or only at the 30 s page refresh.
 		const reportState = (next: PeerState) => {
@@ -6610,25 +6610,33 @@ export default (pi: any) => {
 				if (current === registration) reportState("device-check-failed");
 				throw new Error("Cannot verify peer devices");
 			},
-			remote: async params => {
+			remote: async (params, receiptTimeout) => {
 				// Never fall back to a legacy admin token, follow redirects or send to an edited address.
 				const current = registration;
 				const pair = checkPair();
+				// Bound a dead receive connection below the 10s presence window. A reply is
+				// already keyed by the primary's job ID: only that receipt can be retried.
+				const op = plain(params) ? params.op : undefined;
+				const timeout = op === "poll" ? 8000 : receiptTimeout ?? 15_000;
+				let transient = false;
 				try {
 					const res = await fetch(`${pair.url}/server-extensions/server-sync/methods/peerRelay`, {
-						method: "POST", redirect: "error", signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(15_000)]),
+						method: "POST", redirect: "error", signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(timeout)]),
 						headers: { authorization: `Bearer ${pair.token}`, "content-type": "application/json" },
 						body: JSON.stringify(params),
 					});
+					transient = [502, 503, 504].includes(res.status);
 					if (current === registration && (res.status === 401 || res.status === 403)) suspend("auth-required", pair);
 					if (res.ok) {
 						const { result } = await res.json() as { result: unknown };
-						if (current === registration && checkPair().peerGrant === pair.peerGrant) {
+						const active = current === registration && checkPair();
+						if (active && active.peerGrant === pair.peerGrant && active.peerEpoch === pair.peerEpoch) {
 							if (plain(result) && result.denied === true) suspend("denied", pair);
 							else return result;
 						}
 					}
-				} catch { /* do not expose the address, credentials or remote errors */ }
+				} catch { transient = true; } // Never expose addresses, credentials or remote errors.
+				if (op === "reply" && transient && current === registration) throw new ReceiptInterrupted();
 				throw new Error("Peer relay unavailable or request denied; delivery uncertain. Check pairing and permissions; do not retry blindly.");
 			},
 		});
@@ -6676,9 +6684,17 @@ export default (pi: any) => {
 				});
 				if (typeof drop !== "function") throw new Error("Missing peer release");
 				release = drop;
+				registrationFailures = 0;
 			} catch {
 				state = "bridge-conflict";
-				log("Peer network inactive: could not register the peer bridge");
+				if (!registrationFailures) log("Peer network inactive: could not register the peer bridge");
+				// Re-run the full grant and policy checks; never retain or evict another provider.
+				pollTimer = setTimeout(() => {
+					if (current !== registration || gone || release) return;
+					armPeers?.();
+					if (release) showStatus();
+				}, Math.min(30_000, 1500 * 2 ** Math.min(registrationFailures++, 5)));
+				pollTimer.unref?.();
 				return;
 			}
 			if (role() === "primary") {
@@ -7017,12 +7033,15 @@ export function peerCadence() {
 	};
 }
 
+const PEER_JOB_MS = 12_000;
+class ReceiptInterrupted extends Error {}
+
 export function createPeerNetwork(io: {
 	config(): PeerConfig;
 	manage?: boolean;
 	pairing?(): string;
 	local(request: PeerRequest, source?: { id: string }): Promise<string>;
-	remote(params: unknown): Promise<unknown>;
+	remote(params: unknown, receiptTimeout?: number): Promise<unknown>;
 	devices(): Promise<string[]>;
 }) {
 	const online = new Map<string, number>();
@@ -7047,7 +7066,7 @@ export function createPeerNetwork(io: {
 	const labels = new Map<string, string>();
 	let fullOnly = false;
 	const pending = new Map<string, {
-		from: string | null; to: string; request: PeerRequest; sent: boolean;
+		from: string | null; to: string; request: PeerRequest; sent: boolean; expires: number;
 		finish(value?: string, reason?: PeerReason): void;
 	}>();
 	let generation = 0;
@@ -7069,7 +7088,16 @@ export function createPeerNetwork(io: {
 		fullOnly = false;
 		for (const job of pending.values()) job.finish();
 	}
+	// Timers can be delayed by sleep. Check the wall clock again before handing
+	// out queued work or accepting a late reply, including after async lookups.
+	function expireJobs() {
+		const now = Date.now();
+		for (const job of pending.values()) {
+			if (job.expires <= now) job.finish(undefined, job.sent ? undefined : "unavailable");
+		}
+	}
 	function directory(cfg: PeerConfig) {
+		expireJobs();
 		const dir = peerDirectory(cfg);
 		if (!dir.auto) return dir;
 		const now = Date.now();
@@ -7177,8 +7205,8 @@ export function createPeerNetwork(io: {
 				if (value === undefined) reject(new PeerFailure(reason));
 				else resolve(value);
 			};
-			const timer = setTimeout(() => finish(undefined, pending.get(id)?.sent ? undefined : "unavailable"), 12_000);
-			pending.set(id, { from, to, request, sent: false, finish });
+			const timer = setTimeout(() => finish(undefined, pending.get(id)?.sent ? undefined : "unavailable"), PEER_JOB_MS);
+			pending.set(id, { from, to, request, sent: false, expires: Date.now() + PEER_JOB_MS, finish });
 			waiting.get(to)?.(true);
 		});
 	}
@@ -7220,9 +7248,9 @@ export function createPeerNetwork(io: {
 			const job = pending.get(params.id);
 			if (!job?.sent || job.to !== id) throw new Error("Unknown peer request");
 			const devices = await io.devices();
-			const current = enabled(epoch, "primary");
+			const current = directory(enabled(epoch, "primary"));
 			if (pending.get(params.id) !== job) throw new Error("Unknown peer request");
-			if (!devices.includes(id) || directory(current).names.get(id) !== names.get(id)) {
+			if (!devices.includes(id) || current.names.get(id) !== names.get(id)) {
 				job.finish();
 				throw new Error("Peer device revoked");
 			}
@@ -7256,8 +7284,10 @@ export function createPeerNetwork(io: {
 			if (job.to !== id || job.sent) continue;
 			if (job.from !== null && !devices.includes(job.from)) { job.finish(); continue; }
 			if (job.request.action === "manage" && params.manage !== true) { job.finish(undefined, "unsupported"); continue; }
+			const ttlMs = job.expires - Date.now();
+			if (ttlMs <= 0) { job.finish(undefined, "unavailable"); continue; }
 			job.sent = true; // at most once, even if the HTTP response is lost
-			return { id: key, request: job.request, source: { id: job.from ?? "primary" } };
+			return { id: key, request: job.request, source: { id: job.from ?? "primary" }, ttlMs: Math.min(ttlMs, PEER_JOB_MS) };
 		}
 		return params.wait === false ? { ready: true } : {};
 	}
@@ -7266,7 +7296,7 @@ export function createPeerNetwork(io: {
 		const epoch = generation;
 		enabled(epoch, "follower");
 		polling = epoch;
-		const started = Date.now();
+		let started = Date.now();
 		let job: unknown;
 		try {
 			const poll = { op: "poll", ...(io.manage ? { manage: true } : {}) };
@@ -7274,6 +7304,7 @@ export function createPeerNetwork(io: {
 			job = await io.remote({ ...poll, ...(running >= parallel ? { busy: true } : onDispatch ? { wait } : {}) });
 			if (park && plain(job) && job.available === true && Object.keys(job).length === 1) {
 				enabled(epoch, "follower");
+				started = Date.now();
 				job = await io.remote(poll);
 			}
 		} finally { if (polling === epoch) polling = undefined; }
@@ -7286,13 +7317,38 @@ export function createPeerNetwork(io: {
 		if (job.waited === true && Object.keys(job).length === 1) return Date.now() - started >= 1000 ? "waited" : "polled";
 		if (typeof job.id !== "string" || !/^[0-9a-f]{32}$/.test(job.id)) throw new Error("Invalid peer job");
 		const now = Date.now();
+		// Relative budget avoids depending on synchronized clocks. Count the full
+		// claim round trip conservatively, but not time spent parked before a wake.
+		const ttl = job.ttlMs === undefined ? PEER_JOB_MS : job.ttlMs;
+		if (typeof ttl !== "number" || !Number.isSafeInteger(ttl) || ttl > PEER_JOB_MS) throw new Error("Invalid peer job lifetime");
+		const remaining = () => ttl - Math.max(0, Date.now() - started);
 		for (const [id, until] of seen) if (until <= now) seen.delete(id);
 		if (seen.has(job.id)) return "polled";
 		if (seen.size >= 512) seen.delete(seen.keys().next().value!);
 		seen.set(job.id, now + 30_000);
+		if (remaining() <= 0) return "polled"; // do not start stale work after waking up
+		const pairing = io.pairing?.();
+		const receiptId = job.id;
+		// Never repeat deliver(). A duplicate receipt cannot complete a different job.
+		const sendReceipt = async (reply: { result: string } | { failed: boolean; reason?: PeerReason }) => {
+			const delays = [250, 1000];
+			for (let attempt = 0; ; attempt++) {
+				enabled(epoch, "follower");
+				const budget = remaining();
+				if (budget <= 0 || pairing !== io.pairing?.()) return;
+				const delay = delays[attempt];
+				// Leave the last attempt all remaining time for a slow uplink.
+				const timeout = delay ? Math.min(3000, budget) : budget;
+				try { await io.remote({ op: "reply", id: receiptId, ...reply }, timeout); return; }
+				catch (err) {
+					if (!(err instanceof ReceiptInterrupted) || !delay || remaining() <= delay) throw err;
+					await Bun.sleep(delay);
+				}
+			}
+		};
 		if (running >= parallel) {
 			// A legacy relay may ignore busy. Never start extra work or replay a handed-off job.
-			await io.remote({ op: "reply", id: job.id, failed: true, reason: "limited" });
+			await sendReceipt({ failed: true, reason: "limited" });
 			return "polled";
 		}
 		running++;
@@ -7305,13 +7361,11 @@ export function createPeerNetwork(io: {
 				// Only the authenticated primary may supply this sibling field. Old jobs have none.
 				if (job.source !== undefined) {
 					if (!plain(job.source) || typeof job.source.id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(job.source.id)) throw new PeerFailure("invalid");
-					const digest = io.pairing?.();
-					if (digest && /^[a-f0-9]{64}$/.test(digest)) source = { id: `${digest}:${job.source.id}` };
+					if (pairing && /^[a-f0-9]{64}$/.test(pairing)) source = { id: `${pairing}:${job.source.id}` };
 				}
 				reply = { result: await deliver(request, cfg, source) };
 			} catch (err) { reply = { failed: true, reason: err instanceof PeerFailure ? err.reason : undefined }; }
-			enabled(epoch, "follower");
-			await io.remote({ op: "reply", id: job.id, ...reply });
+			await sendReceipt(reply);
 			return "polled";
 		} finally { running--; }
 	}
