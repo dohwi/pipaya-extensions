@@ -522,12 +522,12 @@ describe("the page (pi.ui, app 0.8.8+)", () => {
 
 describe("the primary's page says whether secrets can leave", () => {
 	test("a warning only while sharing is on, above the tabs so it shows on every one", () => {
-		const page = (extra: Record<string, unknown>) => {
+		const page = (extra: Record<string, unknown>, features?: string[]) => {
 			const panels: string[] = [];
 			factory({
 				dataDir: mkdtempSync(join(dir, "pri-")),
 				settings: { get: () => ({ role: "primary", ...extra }), set: () => ({}), onChange: () => () => {} },
-				ui: { setPanel: (n: unknown) => void panels.push(JSON.stringify(n)), onEvent: () => {} },
+				ui: { features, setPanel: (n: unknown) => void panels.push(JSON.stringify(n)), onEvent: () => {} },
 				log: () => {}, registerMethod: () => {}, emit: () => {}, on,
 			});
 			return panels.at(-1)!;
@@ -539,6 +539,12 @@ describe("the primary's page says whether secrets can leave", () => {
 		// the warning is a child of the page itself, not of a tab: it stays visible whichever tab is open
 		const kids = JSON.parse(page({ shareSecrets: true })).children as any[];
 		expect(kids.find((n) => n.id === "secrets-on").type).toBe("alert");
+		expect(kids.find(n => n.id === "secrets-on")).not.toHaveProperty("inlineIcon");
+		const flags = ["alert.inlineIcon"];
+		expect(page({}, flags)).not.toContain("secrets-on");
+		const warning = JSON.parse(page({ shareSecrets: true }, flags)).children[0];
+		expect(warning).toMatchObject({ type: "alert", id: "secrets-on", tone: "warning", inlineIcon: "lock", title: { ko: "비밀값 공유 켜짐" } });
+		expect(warning.text.en).toContain("sharing rules");
 		const tabs = kids.find((n) => n.type === "tabs" && n.id === "sync-sections");
 		expect(tabs).toBeDefined();
 		expect(tabs.items.some((t: any) => JSON.stringify(t).includes('"secrets-on"'))).toBe(false);
