@@ -2899,12 +2899,22 @@ export default (pi: any) => {
 				}),
 				emptyText: { ko: "연결된 팔로워가 없습니다. 기기 탭에서 ‘연결 링크 복사’를 선택하세요.", en: "No followers yet. Select Copy connection link in Devices." },
 			};
+			const inlineWarning = Array.isArray(pi.ui?.features) && pi.ui.features.includes("alert.inlineIcon");
+			const sharingNotice = inlineWarning ? {
+				inlineIcon: "lock", title: { ko: "비밀값 공유 켜짐", en: "Secret sharing is on" },
+				text: {
+					ko: "공유 규칙에 따라 모델 API 키, 확장 토큰, MCP 인증 정보 중 허용된 항목만 전송합니다.",
+					en: "Only model API keys, extension tokens and MCP credentials allowed by your sharing rules are sent.",
+				},
+			} : {
+				text: {
+					ko: "비밀값 공유 켜짐 · 규칙에서 허용한 모델 API 키, 확장 토큰, MCP 인증 정보를 전송합니다.",
+					en: "Sharing allowed model API keys, extension tokens and MCP credentials.",
+				},
+			};
 			return {
 				type: "stack", id: "status", gap: "small", children: [
-					...(secretsOn ? [{ type: "alert", id: "secrets-on", tone: "warning", text: {
-						ko: "비밀값 공유 켜짐 · 규칙에서 허용한 모델 API 키, 확장 토큰, MCP 인증 정보를 전송합니다.",
-						en: "Sharing allowed model API keys, extension tokens and MCP credentials.",
-					} }] : []),
+					...(secretsOn ? [{ type: "alert", id: "secrets-on", tone: "warning", ...sharingNotice }] : []),
 					...sections([
 						{ type: "list", id: "this-device", items: [self] },
 						followers,
